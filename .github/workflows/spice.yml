@@ -1,0 +1,140 @@
+name: spice
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "comma-separated: gate,vortex,bench,cluster"
+        default: "gate,vortex,bench,cluster"
+      spice_image:
+        description: "Spice runtime image"
+        default: "spiceai/spiceai:2.4.3"
+      bench_engines:
+        description: "engines for the bench job"
+        default: "spice-cayenne,spice-direct,comet,spark,sail"
+      bench_sf:
+        description: "scale factor for the bench and cluster jobs"
+        default: "10"
+
+permissions:
+  contents: write
+  packages: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SUITES: ${{ github.event.inputs.suites || 'gate,vortex,bench,cluster' }}
+  SPICE_IMAGE: ${{ github.event.inputs.spice_image || 'spiceai/spiceai:2.4.3' }}
+  BENCH_SF: ${{ github.event.inputs.bench_sf || '10' }}
+
+jobs:
+  gate:
+    if: contains(github.event.inputs.suites || 'gate', 'gate')
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with: {pull-sail: "false"}
+      - uses: ./.github/actions/spice-image
+      - name: Spark reference + TPC-H sf1 + reference results
+        run: |
+          nohup bash -c 'while true; do sleep 900; python -m harness.services token; done' > out/token-refresher.log 2>&1 &
+          python -m harness.services spark
+          python -m harness.data --sf 1
+          python -m harness.ref_tpch tpch_sf1
+      - name: Functional gate
+        continue-on-error: true
+        run: python -m harness.spice.suite_gate
+      - name: Diagnostics
+        if: always()
+        run: |
+          docker logs spice > out/spice.log 2>&1 || true
+          docker logs poc-polaris-1 > out/polaris.log 2>&1 || true
+      - uses: ./.github/actions/publish
+        if: always()
+        with: {name: spice-gate}
+
+  vortex:
+    if: contains(github.event.inputs.suites || 'vortex', 'vortex')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with: {pull-sail: "false"}
+      - uses: ./.github/actions/spice-image
+      - name: Spark reference + TPC-H sf1
+        run: |
+          nohup bash -c 'while true; do sleep 900; python -m harness.services token; done' > out/token-refresher.log 2>&1 &
+          python -m harness.services spark
+          python -m harness.data --sf 1
+          python -m harness.ref_tpch tpch_sf1
+      - name: Vortex / Cayenne suite
+        continue-on-error: true
+        run: python -m harness.spice.suite_vortex
+      - name: Diagnostics
+        if: always()
+        run: |
+          for c in $(docker ps -a --format '{{.Names}}' | grep spice); do docker logs $c > out/$c.log 2>&1 || true; done
+      - uses: ./.github/actions/publish
+        if: always()
+        with: {name: spice-vortex}
+
+  bench:
+    if: contains(github.event.inputs.suites || 'bench', 'bench')
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/spice-image
+      - name: Load data with Spark
+        run: |
+          nohup bash -c 'while true; do sleep 900; python -m harness.services token; done' > out/token-refresher.log 2>&1 &
+          python -m harness.services spark --memory 10g
+          python -m harness.data --sf $BENCH_SF
+          python -m harness.services stop-spark
+          rm -rf /tmp/tpch
+          df -h /
+      - name: Benchmark
+        continue-on-error: true
+        run: python -m harness.spice.suite_bench --sf $BENCH_SF --reps 3 --engines "${{ github.event.inputs.bench_engines || 'spice-cayenne,spice-direct,comet,spark,sail' }}"
+      - name: Diagnostics
+        if: always()
+        run: |
+          for c in $(docker ps -a --format '{{.Names}}' | grep -E 'spice|sail'); do docker logs --tail 2000 $c > out/$c.log 2>&1 || true; done
+          df -h / > out/disk.txt
+      - uses: ./.github/actions/publish
+        if: always()
+        with: {name: "spice-bench-sf${{ env.BENCH_SF }}"}
+
+  cluster:
+    if: contains(github.event.inputs.suites || 'cluster', 'cluster')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with: {pull-sail: "false"}
+      - uses: ./.github/actions/spice-image
+      - name: Spark reference + TPC-H data
+        run: |
+          nohup bash -c 'while true; do sleep 900; python -m harness.services token; done' > out/token-refresher.log 2>&1 &
+          python -m harness.services spark --memory 10g
+          python -m harness.data --sf 1 $BENCH_SF
+          python -m harness.ref_tpch tpch_sf1
+          python -m harness.services stop-spark
+          rm -rf /tmp/tpch
+      - name: Distributed / HA suite
+        continue-on-error: true
+        run: python -m harness.spice.suite_cluster --sf $BENCH_SF
+      - name: Diagnostics
+        if: always()
+        run: |
+          for c in $(docker ps -a --format '{{.Names}}' | grep spice); do docker logs --tail 3000 $c > out/$c.log 2>&1 || true; done
+      - uses: ./.github/actions/publish
+        if: always()
+        with: {name: spice-cluster}

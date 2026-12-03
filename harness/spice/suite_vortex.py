@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import statistics
 import time
+from pathlib import Path
 
 import requests
 
@@ -286,6 +287,40 @@ def s3_bytes(bucket, prefix):
     return sum(o["Size"] for o in c.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents", []))
 
 
+# --------------------------------------------------------------------------- Vortex as an exchange format with Spark
+
+def interop() -> dict:
+    import re
+    import subprocess
+    import sys
+
+    meta = requests.get("https://repo1.maven.org/maven2/dev/vortex/vortex-spark-3.5_2.12/maven-metadata.xml",
+                        timeout=60).text
+    ver = (re.findall(r"<release>([^<]+)</release>", meta) or re.findall(r"<version>([^<]+)</version>", meta))[-1]
+    sh(f"sudo chmod -R a+rwX {sp.SPICE_DIR}", check=False)
+    out_dir = sp.SPICE_DIR / "spice-vxread" / "data" / "orders"
+    sh(f"sudo rm -rf {out_dir.parent.parent}", check=False)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    src = next((p for p in (Path("/tmp/tpch/sf1/orders.parquet"), Path("/tmp/tpch/sf1/orders")) if p.exists()), None)
+    r = subprocess.run([sys.executable, "-m", "harness.spice.vortex_spark", str(sp.SPICE_DIR / "spice"), str(out_dir),
+                        str(src), ver], capture_output=True, text=True, timeout=1800)
+    line = next((l for l in r.stdout.splitlines() if l.startswith("RESULT ")), None)
+    out = json.loads(line[7:]) if line else {"ok": False, "stdout": r.stdout[-3000:], "stderr": r.stderr[-5000:]}
+    if (out.get("spark_writes_vortex_orders") or {}).get("ok"):
+        pod = sp.pod(datasets=[{"from": "file:/app/data/orders/", "name": "orders_from_spark",
+                                "params": {"file_format": "vortex"}}])
+        try:
+            sp.start_spice("spice-vxread", pod, flight=50075, http=8098, keep_data=True, ready_timeout=600)
+            f = sp.flight(50075)
+            out["spice_reads_spark_vortex"] = f.try_rows("SELECT count(*), sum(o_totalprice) FROM orders_from_spark")
+            f.close()
+        except Exception as e:  # noqa: BLE001
+            out["spice_reads_spark_vortex"] = {"ok": False, "error": sp.err(e), "logs": sp.logs("spice-vxread", 60)[-3000:]}
+        sp.stop_container("spice-vxread")
+    out["ok"] = bool((out.get("spark_reads_cayenne_lineitem") or {}).get("ok"))
+    return out
+
+
 # --------------------------------------------------------------------------- main
 
 def main():
@@ -301,6 +336,7 @@ def main():
     st.run("restart_reuses_vortex", restart, "spice", sp.cayenne())
     f.close()
     sp.stop_container("spice")
+    st.run("vortex_interop_with_spark", interop)
 
     st.run("ingest_cayenne_zstd", ingest, "spice-zstd", "tpch_sf1",
            sp.cayenne(params={"cayenne_compression_strategy": "zstd"}), 8094, 50074)

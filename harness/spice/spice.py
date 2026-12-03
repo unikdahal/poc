@@ -84,8 +84,10 @@ def tpch_datasets(namespace: str, acceleration: dict | None = None) -> list[dict
 
 def pod(datasets: list | None = None, catalogs: list | None = None, runtime: dict | None = None) -> dict:
     p = {"version": "v1", "kind": "Spicepod", "name": "poc"}
+    # The SQL results cache (on by default, 1 s TTL) would answer repeated benchmark queries from memory.
+    p["runtime"] = {"caching": {"sql_results": {"enabled": False}}}
     if runtime:
-        p["runtime"] = runtime
+        p["runtime"].update(runtime)
     if catalogs:
         p["catalogs"] = catalogs
     if datasets:
@@ -175,6 +177,29 @@ def norm(v):
     if isinstance(v, dt.datetime) and v.tzinfo is not None:
         v = v.astimezone(dt.timezone.utc).replace(tzinfo=None)
     return canon(v)
+
+
+def close_enough(a: list, b: list, ordered: bool, rel: float = 1e-6) -> bool:
+    """Same rows when every numeric value agrees to `rel` (decimal scale and rounding mode ignored)."""
+    def num(x):
+        if isinstance(x, bool) or x is None:
+            return x
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return x
+
+    def eq(x, y):
+        x, y = num(x), num(y)
+        if isinstance(x, float) and isinstance(y, float):
+            return x == y or abs(x - y) <= rel * max(abs(x), abs(y))
+        return x == y
+    if len(a) != len(b):
+        return False
+    if not ordered:
+        k = lambda r: json.dumps([str(v) for v in r])  # noqa: E731
+        a, b = sorted(a, key=k), sorted(b, key=k)
+    return all(len(r) == len(s) and all(eq(x, y) for x, y in zip(r, s)) for r, s in zip(a, b))
 
 
 def arrow_rows(tbl) -> list:

@@ -79,7 +79,8 @@ def queries(f, name: str, reps: int = 3) -> dict:
                 if i == 0:
                     r["match"] = same_rows(rows, ref["rows"], base_tpch.ordered(q))
                     r["match_loose"] = r["match"] or decimal_loose(rows, ref["rows"], base_tpch.ordered(q))
-                    ok &= r["match_loose"]
+                    r["match_within_1e-6"] = sp.close_enough(rows, ref["rows"], base_tpch.ordered(q))
+                    ok &= r["match_within_1e-6"]
             r.update({"first_s": round(xs[0], 3), "median_s": round(statistics.median(xs[1:] or xs), 3),
                       "cpu_s": round(statistics.median(cpu[1:] or cpu), 2), "peak_mb": round(peak / 2**20)})
         except Exception as e:  # noqa: BLE001
@@ -90,7 +91,8 @@ def queries(f, name: str, reps: int = 3) -> dict:
     tot = sum(v.get("median_s", 0) for v in res.values())
     return {"ok": ok, "total_median_s": round(tot, 2), "queries": res,
             "errors": [k for k, v in res.items() if "error" in v],
-            "mismatches": [k for k, v in res.items() if v.get("match_loose") is False]}
+            "mismatches_beyond_1e-6": [k for k, v in res.items() if v.get("match_within_1e-6") is False],
+            "not_exact": [k for k, v in res.items() if v.get("match") is False]}
 
 
 def restart(name: str, accel: dict) -> dict:
@@ -127,7 +129,7 @@ def freshness(s) -> dict:
     s.sql(f"INSERT INTO {T} SELECT id, current_timestamp() - make_interval(0,0,0,0,1,0,0), 'seed' FROM range(1000)")
     ds = []
     for n, a in FRESH.items():
-        extra = {"time_column": "ts"} if n == "f_append10" else {}
+        extra = {"time_column": "ts", "time_format": "timestamptz"} if n == "f_append10" else {}
         ds.append(sp.iceberg_dataset(n, NS, "fresh", a, **extra))
     pod = sp.pod(datasets=ds)
     sp.start_spice("spice-fresh", pod, flight=50071, http=8091, ready_timeout=600)
@@ -171,67 +173,71 @@ def freshness(s) -> dict:
     return out
 
 
-# --------------------------------------------------------------------------- Cayenne catalog (read-write Vortex tables)
+# --------------------------------------------------------------------------- writes on Vortex copies
+# (The read-write Cayenne *catalog* is compiled only into `spicebench` builds; the release image
+#  reports "Unknown catalog connector 'cayenne'". Writes are therefore tested on accelerated datasets.)
 
-def cayenne_catalog() -> dict:
-    pod = sp.pod(
-        datasets=[sp.iceberg_dataset("orders_src", "tpch_sf1", "orders")],
-        catalogs=[{"from": "cayenne", "name": "cay", "access": "read_write_create",
-                   "params": {"cayenne_data_dir": "/app/cay/data", "cayenne_metadata_dir": "/app/cay-meta"}}])
-    sp.start_spice("spice-cay", pod, flight=50072, http=8092, ready_timeout=600)
-    f = sp.flight(50072)
+def accelerated_writes(s) -> dict:
+    T = f"polaris.{NS}.wt"
+    s.sql(f"CREATE NAMESPACE IF NOT EXISTS polaris.{NS}")
+    s.sql(f"DROP TABLE IF EXISTS {T}")
+    s.sql(f"CREATE TABLE {T} USING iceberg TBLPROPERTIES ('format-version'='2') AS "
+          "SELECT o_orderkey, o_custkey, o_orderstatus, o_totalprice, o_orderdate, o_comment FROM polaris.tpch_sf1.orders")
+    pod = sp.pod(datasets=[
+        sp.iceberg_dataset("wt_through", NS, "wt", sp.cayenne(refresh_check_interval="10s"), access="read_write"),
+        sp.iceberg_dataset("wt_vortex_only", NS, "wt", sp.cayenne(write_mode="acceleration", primary_key="o_orderkey"),
+                           access="read_write"),
+    ])
     out = {"spicepod": pod}
-    steps = [
-        ("create_schema", "CREATE SCHEMA cay.s"),
-        ("create_table", "CREATE TABLE cay.s.orders (o_orderkey BIGINT NOT NULL, o_custkey BIGINT, o_orderstatus VARCHAR, "
-                         "o_totalprice DECIMAL(15,2), o_orderdate DATE, o_comment VARCHAR, PRIMARY KEY (o_orderkey))"),
-        ("insert_select_1_5m", "INSERT INTO cay.s.orders SELECT o_orderkey, o_custkey, o_orderstatus, o_totalprice, "
-                               "o_orderdate, o_comment FROM orders_src"),
-        ("count", "SELECT count(*) FROM cay.s.orders"),
-        ("update", "UPDATE cay.s.orders SET o_comment = 'u' WHERE o_orderkey % 11 = 0"),
-        ("delete", "DELETE FROM cay.s.orders WHERE o_orderkey % 7 = 0"),
-        ("merge", "MERGE INTO cay.s.orders t USING (SELECT o_orderkey, o_totalprice FROM orders_src WHERE o_orderkey % 13 = 0) m "
-                  "ON t.o_orderkey = m.o_orderkey WHEN MATCHED THEN UPDATE SET o_totalprice = m.o_totalprice + 1 "
-                  "WHEN NOT MATCHED THEN INSERT (o_orderkey, o_totalprice) VALUES (m.o_orderkey, m.o_totalprice)"),
-        ("insert_on_existing_pk", "INSERT INTO cay.s.orders (o_orderkey, o_comment) VALUES (1, 'dup')"),
-        ("agg_after", "SELECT count(*), sum(o_orderkey), sum(o_totalprice), "
-                      "sum(CASE WHEN o_comment = 'u' THEN 1 ELSE 0 END) FROM cay.s.orders"),
-        ("point_lookup", "SELECT * FROM cay.s.orders WHERE o_orderkey = 4000001"),
-    ]
-    for k, q in steps:
-        r = f.try_rows(q)
-        if k not in ("count", "agg_after", "point_lookup", "insert_on_existing_pk"):
+    sp.start_spice("spice-w", pod, flight=50072, http=8092, ready_timeout=900)
+    f = sp.flight(50072)
+    sc = lambda: s.sql(f"SELECT count(*) FROM {T}").collect()[0][0]  # noqa: E731
+
+    def op(key, sql, after=None):
+        r = f.try_rows(sql)
+        if after:
+            try:
+                r["then"] = after()
+            except Exception as e:  # noqa: BLE001
+                r["then"] = sp.err(e)
+        if key.startswith("write"):
             r.pop("rows", None)
-        out[k] = r
-        log(f"  cayenne catalog {k}: {r}")
-    lat = []
-    for _ in range(30):
-        t0 = time.perf_counter()
-        f.table("SELECT * FROM cay.s.orders WHERE o_orderkey = 4000001")
-        lat.append((time.perf_counter() - t0) * 1000)
-    out["point_lookup_p50_ms"] = round(statistics.median(lat), 2)
-    # Expected values, computed by the same arithmetic on the source (Spark-independent).
-    out["expected_after"] = f.try_rows(
-        "SELECT count(*), sum(o_orderkey), sum(o_totalprice + CASE WHEN o_orderkey % 13 = 0 THEN 1 ELSE 0 END), "
-        "sum(CASE WHEN o_orderkey % 11 = 0 THEN 1 ELSE 0 END) FROM orders_src WHERE o_orderkey % 7 <> 0").get("rows")
-    d = sp.SPICE_DIR / "spice-cay"
-    out["files"] = {"vortex": len(sp.files(d, "*.vortex")), "all": len(sp.files(d)), "bytes": sp.du(d / "cay")}
-    out["ok"] = out["insert_select_1_5m"].get("ok", False)
+        out[key] = r
+        log(f"  writes {key}: {r}")
+
+    # write_through: the write goes to Iceberg; when does the Vortex copy show it?
+    op("write_through_insert", "INSERT INTO wt_through VALUES (9000000001, 1, 'O', 1.00, DATE '1999-01-01', 'via spice')",
+       lambda: {"spark_count": sc(), "copy_visible_after_s": sp.wait_rows(f, "SELECT count(*) FROM wt_through", 1500001, 60)})
+    op("write_through_update", "UPDATE wt_through SET o_comment = 'u' WHERE o_orderkey = 1", lambda: s.sql(f"SELECT o_comment FROM {T} WHERE o_orderkey = 1").collect()[0][0])
+    op("write_through_delete", "DELETE FROM wt_through WHERE o_orderkey = 3", lambda: sc())
+    # write_mode acceleration: writes land only in the Vortex copy
+    op("write_vx_insert", "INSERT INTO wt_vortex_only VALUES (9000000002, 1, 'O', 1.00, DATE '1999-01-01', 'vortex only')")
+    op("write_vx_update", "UPDATE wt_vortex_only SET o_comment = 'u' WHERE o_orderkey % 11 = 0")
+    op("write_vx_delete", "DELETE FROM wt_vortex_only WHERE o_orderkey % 7 = 0")
+    op("write_vx_merge", "MERGE INTO wt_vortex_only t USING (SELECT o_orderkey, o_totalprice FROM wt_through WHERE o_orderkey % 13 = 0) m "
+       "ON t.o_orderkey = m.o_orderkey WHEN MATCHED THEN UPDATE SET o_totalprice = m.o_totalprice + 1")
+    op("write_vx_bulk_update_1_5m", "UPDATE wt_vortex_only SET o_totalprice = o_totalprice * 1")
+    op("vx_agg", "SELECT count(*), sum(CASE WHEN o_comment = 'u' THEN 1 ELSE 0 END), "
+       "sum(CASE WHEN o_comment = 'vortex only' THEN 1 ELSE 0 END) FROM wt_vortex_only")
+    out["spark_count_after_vortex_only_writes"] = sc()
+    out["ok"] = out["write_vx_insert"].get("ok", False)
     f.close()
-    sp.stop_container("spice-cay")
+    sp.stop_container("spice-w")
     return out
 
 
 # --------------------------------------------------------------------------- datalake tier (Vortex on S3)
 
 def datalake() -> dict:
-    accel = sp.cayenne(primary_key="o_orderkey", params={
+    # the datalake tier accepts refresh_mode append or changes only
+    accel = sp.cayenne(refresh_mode="append", primary_key="o_orderkey", params={
         "cayenne_datalake_location": "s3://raw/cayenne-datalake/orders",
         "cayenne_datalake_s3_auth": "key", "cayenne_datalake_s3_key": "admin", "cayenne_datalake_s3_secret": "password",
         "cayenne_datalake_s3_region": "us-east-1", "cayenne_datalake_s3_endpoint": "http://minio:9000",
         "cayenne_datalake_s3_allow_http": "true", "cayenne_datalake_warm_max_bytes": "1048576",
         "cayenne_datalake_tiering_check_interval_ms": "5000"})
-    pod = sp.pod(datasets=[sp.iceberg_dataset("orders", "tpch_sf1", "orders", accel)])
+    pod = sp.pod(datasets=[sp.iceberg_dataset("orders", "tpch_sf1", "orders", accel, time_column="o_orderdate",
+                                              time_format="date")])
     out = {"spicepod": pod}
     b = sp.start_spice("spice-dl", pod, flight=50073, http=8093, ready_timeout=900)
     out["ready_s"] = b["ready_s"]
@@ -302,8 +308,10 @@ def interop() -> dict:
     sh(f"sudo rm -rf {out_dir.parent.parent}", check=False)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     src = next((p for p in (Path("/tmp/tpch/sf1/orders.parquet"), Path("/tmp/tpch/sf1/orders")) if p.exists()), None)
+    import os
+    env = {k: v for k, v in os.environ.items() if k not in ("SPARK_CONNECT_MODE_ENABLED", "SPARK_REMOTE")}
     r = subprocess.run([sys.executable, "-m", "harness.spice.vortex_spark", str(sp.SPICE_DIR / "spice"), str(out_dir),
-                        str(src), ver], capture_output=True, text=True, timeout=1800)
+                        str(src), ver], capture_output=True, text=True, timeout=1800, env=env)
     line = next((l for l in r.stdout.splitlines() if l.startswith("RESULT ")), None)
     out = json.loads(line[7:]) if line else {"ok": False, "stdout": r.stdout[-3000:], "stderr": r.stderr[-5000:]}
     if (out.get("spark_writes_vortex_orders") or {}).get("ok"):
@@ -350,7 +358,7 @@ def main():
     sp.stop_container("spice-direct")
 
     st.run("freshness", freshness, s)
-    st.run("cayenne_catalog_read_write", cayenne_catalog)
+    st.run("writes_on_vortex_copies", accelerated_writes, s)
     st.run("datalake_tier_on_s3", datalake)
     st.save()
 

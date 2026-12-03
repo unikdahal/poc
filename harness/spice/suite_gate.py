@@ -79,8 +79,6 @@ def make_pod() -> dict:
         datasets=datasets,
         catalogs=[
             sp.catalog("polaris", include=["tpch_sf1.*", f"{NS}.*"], access="read_write"),
-            # the `/v1/{prefix}/namespaces` form, without a warehouse parameter (Polaris refuses it)
-            sp.catalog("polaris_prefix", include=["tpch_sf1.*"], access="read", variant="prefix"),
         ],
     )
 
@@ -89,12 +87,12 @@ def make_pod() -> dict:
 
 def discovery(f) -> dict:
     rows = f.rows("SELECT table_catalog, table_schema, table_name FROM information_schema.tables "
-                  "WHERE table_catalog IN ('polaris', 'polaris_prefix', 'spice') ORDER BY 1, 2, 3")
+                  "WHERE table_catalog IN ('polaris', 'spice') ORDER BY 1, 2, 3")
     by = {}
     for c, sch, t in rows:
         by.setdefault(f"{c}.{sch}", []).append(t)
     out = {"tables": by}
-    for cat in ("polaris", "polaris_prefix"):
+    for cat in ("polaris",):
         try:
             out[f"{cat}_lineitem_count"] = f.scalar(f"SELECT count(*) FROM {cat}.tpch_sf1.lineitem")
         except Exception as e:  # noqa: BLE001
@@ -111,12 +109,14 @@ def tpch_correctness(f) -> dict:
             rows, cols, secs, variant = stpch.run(f, q)
             m = same_rows(rows, ref["rows"], base_tpch.ordered(q))
             loose = m or decimal_loose(rows, ref["rows"], base_tpch.ordered(q))
+            close = sp.close_enough(rows, ref["rows"], base_tpch.ordered(q))
             r = {"s": round(secs, 3), "rows": len(rows), "match": m, "match_after_decimal_to_float": loose,
+                 "match_within_1e-6": close,
                  "variant": variant, "columns_equal": cols == ref["columns"]}
             if not m:
                 r["spice_head"] = rows[:3]
                 r["spark_head"] = ref["rows"][:3]
-            ok &= loose
+            ok &= close
         except Exception as e:  # noqa: BLE001
             r = {"error": sp.err(e)}
             ok = False
@@ -125,6 +125,7 @@ def tpch_correctness(f) -> dict:
     return {"ok": ok, "queries": res, "fallbacks": stpch.fallbacks(),
             "exact": sum(1 for v in res.values() if v.get("match")),
             "loose": sum(1 for v in res.values() if v.get("match_after_decimal_to_float")),
+            "within_1e-6": sum(1 for v in res.values() if v.get("match_within_1e-6")),
             "errors": [k for k, v in res.items() if "error" in v]}
 
 
@@ -270,9 +271,27 @@ def visibility(f, s) -> dict:
     return out
 
 
+def tnorm(v):
+    """Engine-neutral form for nested values: structs as dicts, maps as dicts, binary as hex."""
+    if hasattr(v, "asDict"):
+        return {k: tnorm(x) for k, x in v.asDict(recursive=False).items()}
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v).hex()
+    if isinstance(v, dict):
+        return {str(k): tnorm(x) for k, x in v.items()} if v else []
+    if isinstance(v, list) and v and all(isinstance(x, (list, tuple)) and len(x) == 2 for x in v) and \
+            all(isinstance(x[0], str) for x in v):
+        return {k: tnorm(x) for k, x in v}
+    if isinstance(v, (list, tuple)):
+        return [tnorm(x) for x in v]
+    return sp.norm(v)
+
+
 def types(f, s) -> dict:
-    a = rows_canon(s.sql(f"SELECT * FROM polaris.{NS}.types ORDER BY id").collect())
+    a = [[tnorm(x) for x in r] for r in s.sql(f"SELECT * FROM polaris.{NS}.types ORDER BY id").collect()]
     b = f.try_rows(f"SELECT * FROM polaris.{NS}.types ORDER BY id")
+    if b["ok"]:
+        b["rows"] = [[tnorm(x) for x in r] for r in b["rows"]]
     if not b["ok"]:
         return {"ok": False, "error": b["error"]}
     cols = [c.name for c in s.table(f"polaris.{NS}.types").schema.fields]

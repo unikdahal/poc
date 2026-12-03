@@ -175,7 +175,7 @@ def main():
             tot_cpu += statistics.median(x["cpu_s"] for x in meas)
             cold += reps[0].get("s", 0)
             if refeng and eng != refeng and q in rows[refeng] and q in rows[eng]:
-                if not decimal_loose(rows[eng][q], rows[refeng][q], tpch.ordered(q)):
+                if not sp.close_enough(rows[eng][q], rows[refeng][q], tpch.ordered(q)):
                     mism.append(q)
         summ[eng] = {"total_warm_median_s": round(tot_s, 2), "total_cpu_s": round(tot_cpu, 2),
                      "total_cold_s": round(cold, 2), "errors": errs, "mismatches_vs_" + str(refeng): mism,

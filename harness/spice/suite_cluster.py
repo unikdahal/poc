@@ -29,7 +29,7 @@ from harness.spice import tpch as stpch
 from harness.spice.steps import Steps
 
 NODES = {
-    "spice-s1": {"role": "scheduler", "flight": 50051, "http": 8090, "cpus": "1.5", "memory": "3g"},
+    "spice-s1": {"role": "scheduler", "flight": 50051, "http": 8090, "cpus": "2", "memory": "4g"},
     "spice-s2": {"role": "scheduler", "flight": 50081, "http": 8095, "cpus": "1", "memory": "3g"},
     "spice-e1": {"role": "executor", "flight": 50082, "http": 8096, "cpus": "2", "memory": "5g"},
     "spice-e2": {"role": "executor", "flight": 50083, "http": 8097, "cpus": "2", "memory": "5g"},
@@ -40,7 +40,8 @@ STATE = {"s3_endpoint": "http://minio:9000", "s3_auth": "key", "s3_key": "admin"
 
 def cluster_pod(ns: str, run: str) -> dict:
     ds = sp.tpch_datasets(ns)
-    ds.append(sp.iceberg_dataset("orders_vx", ns, "orders", sp.cayenne()))
+    # In cluster mode an accelerated dataset must be partitioned: each executor holds some partitions.
+    ds.append(sp.iceberg_dataset("orders_vx", ns, "orders", sp.cayenne(partition_by=["bucket(4, o_orderkey)"])))
     return sp.pod(datasets=ds, runtime={"state": {"location": f"s3://raw/spice-state/{run}/", "params": STATE}})
 
 
@@ -332,8 +333,14 @@ def vortex_async() -> dict:
     sync = f.try_rows("SELECT count(*), sum(o_totalprice) FROM orders_vx")
     asy = run_async("SELECT count(*), sum(o_totalprice) FROM orders_vx")
     join = run_async("SELECT o_orderstatus, count(*) FROM orders_vx o JOIN lineitem l ON o.o_orderkey = l.l_orderkey GROUP BY 1")
+    sync_join = f.try_rows("SELECT o_orderstatus, count(*) FROM orders_vx o JOIN lineitem l ON o.o_orderkey = l.l_orderkey GROUP BY 1")
+    plan = f.try_rows("EXPLAIN SELECT o_orderstatus, count(*) FROM orders_vx o JOIN lineitem l ON o.o_orderkey = l.l_orderkey GROUP BY 1")
     f.close()
-    return {"sync": sync, "async": {k: v for k, v in asy.items()}, "async_join_with_iceberg": join}
+    where = {n: {"vortex_files": len(sp.files(sp.SPICE_DIR / n, "*.vortex")), "bytes": sp.du(sp.SPICE_DIR / n)}
+             for n in NODES}
+    return {"sync": sync, "async": {k: v for k, v in asy.items()}, "async_join_with_iceberg": join,
+            "sync_join_with_iceberg": sync_join, "sync_join_plan": "\n".join(str(r[-1]) for r in plan.get("rows", []))[:6000],
+            "vortex_files_by_node": where}
 
 
 def main():

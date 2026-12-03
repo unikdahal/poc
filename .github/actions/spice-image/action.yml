@@ -1,0 +1,15 @@
+name: spice-image
+description: Pull the Spice runtime image (Docker Hub, then GHCR) and record its version.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        IMG="$SPICE_IMAGE"
+        if ! docker pull -q "$IMG"; then
+          IMG="ghcr.io/${SPICE_IMAGE#docker.io/}"; docker pull -q "$IMG"
+        fi
+        echo "SPICE_IMAGE=$IMG" >> "$GITHUB_ENV"
+        mkdir -p out
+        { echo "spice image: $IMG"; docker image inspect -f '{{index .RepoDigests 0}} created={{.Created}}' "$IMG";
+          docker run --rm "$IMG" --version 2>&1 | tail -3; } | tee out/spice-version.txt

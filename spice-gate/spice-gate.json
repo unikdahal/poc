@@ -1,0 +1,1270 @@
+{
+  "spark_setup": {
+    "tables": {
+      "mor_v2": {
+        "ok": true,
+        "snapshots": [
+          [
+            "append",
+            null,
+            null,
+            null
+          ],
+          [
+            "delete",
+            "3",
+            "3",
+            null
+          ],
+          [
+            "overwrite",
+            "3",
+            "3",
+            null
+          ],
+          [
+            "overwrite",
+            "4",
+            "4",
+            null
+          ]
+        ]
+      },
+      "cow_v2": {
+        "ok": true,
+        "snapshots": [
+          [
+            "append",
+            null,
+            null,
+            null
+          ],
+          [
+            "overwrite",
+            null,
+            null,
+            null
+          ],
+          [
+            "overwrite",
+            null,
+            null,
+            null
+          ],
+          [
+            "overwrite",
+            null,
+            null,
+            null
+          ]
+        ]
+      },
+      "dv_v3": {
+        "ok": true,
+        "snapshots": [
+          [
+            "append",
+            null,
+            null,
+            null
+          ],
+          [
+            "delete",
+            "3",
+            null,
+            "3"
+          ],
+          [
+            "overwrite",
+            "3",
+            null,
+            "3"
+          ],
+          [
+            "overwrite",
+            "4",
+            null,
+            "4"
+          ]
+        ]
+      }
+    },
+    "ok": true,
+    "step_s": 26.51
+  },
+  "boot": {
+    "container": "spice",
+    "image": "spiceai/spiceai:2.4.3",
+    "port_open_s": 0.34,
+    "ready_s": 1.37,
+    "ok": true,
+    "step_s": 1.41,
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        }
+      },
+      "catalogs": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces",
+          "name": "polaris",
+          "access": "read_write_create",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "include": [
+            "tpch_sf1.*",
+            "gate.*"
+          ]
+        }
+      ],
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+          "name": "nation",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+          "name": "region",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+          "name": "part",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+          "name": "supplier",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+          "name": "partsupp",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+          "name": "customer",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+          "name": "lineitem",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/gate/tables/vis_ds",
+          "name": "vis_ds",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        }
+      ]
+    },
+    "datasets": [
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+        "name": "nation",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+        "name": "region",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+        "name": "part",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+        "name": "supplier",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+        "name": "partsupp",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+        "name": "customer",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+        "name": "orders",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+        "name": "lineitem",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/gate/tables/vis_ds",
+        "name": "vis_ds",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      }
+    ]
+  },
+  "discovery": {
+    "tables": {
+      "polaris.gate": [
+        "cow_v2",
+        "dv_v3",
+        "mor_v2",
+        "types",
+        "vis_cat",
+        "vis_ds",
+        "w"
+      ],
+      "polaris.information_schema": [
+        "columns",
+        "df_settings",
+        "parameters",
+        "routines",
+        "schemata",
+        "tables",
+        "views"
+      ],
+      "polaris.tpch_sf1": [
+        "customer",
+        "lineitem",
+        "nation",
+        "orders",
+        "part",
+        "partsupp",
+        "region",
+        "supplier"
+      ],
+      "spice.information_schema": [
+        "columns",
+        "df_settings",
+        "parameters",
+        "routines",
+        "schemata",
+        "tables",
+        "views"
+      ],
+      "spice.public": [
+        "customer",
+        "lineitem",
+        "nation",
+        "orders",
+        "part",
+        "partsupp",
+        "region",
+        "supplier",
+        "vis_ds"
+      ],
+      "spice.runtime": [
+        "task_history"
+      ]
+    },
+    "polaris_lineitem_count": 6001215,
+    "ok": true,
+    "step_s": 0.55
+  },
+  "tpch_sf1_correctness": {
+    "ok": false,
+    "queries": {
+      "q1": {
+        "s": 0.397,
+        "rows": 4,
+        "match": false,
+        "match_after_decimal_to_float": false,
+        "match_within_1e-6": false,
+        "variant": "as-is",
+        "columns_equal": true,
+        "spice_head": [
+          [
+            "A",
+            "F",
+            "37734107.00",
+            "56586554400.73",
+            "53758257134.8700",
+            "55909065222.827692",
+            "25.522005",
+            "38273.129734",
+            "0.049985",
+            1478493
+          ],
+          [
+            "N",
+            "F",
+            "991417.00",
+            "1487504710.38",
+            "1413082168.0541",
+            "1469649223.194375",
+            "25.516471",
+            "38284.467760",
+            "0.050093",
+            38854
+          ],
+          [
+            "N",
+            "O",
+            "75396543.00",
+            "113079064593.93",
+            "107426582622.5314",
+            "111727460991.182524",
+            "25.501459",
+            "38246.861584",
+            "0.049997",
+            2956558
+          ]
+        ],
+        "spark_head": [
+          [
+            "A",
+            "F",
+            "37734107.00",
+            "56586554400.73",
+            "53758257134.8700",
+            "55909065222.827692",
+            "25.522006",
+            "38273.129735",
+            "0.049985",
+            1478493
+          ],
+          [
+            "N",
+            "F",
+            "991417.00",
+            "1487504710.38",
+            "1413082168.0541",
+            "1469649223.194375",
+            "25.516472",
+            "38284.467761",
+            "0.050093",
+            38854
+          ],
+          [
+            "N",
+            "O",
+            "75396543.00",
+            "113079064593.93",
+            "107426582622.5314",
+            "111727460991.182524",
+            "25.501459",
+            "38246.861585",
+            "0.049998",
+            2956558
+          ]
+        ]
+      },
+      "q2": {
+        "s": 0.218,
+        "rows": 100,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q3": {
+        "s": 0.266,
+        "rows": 10,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q4": {
+        "s": 0.135,
+        "rows": 5,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q5": {
+        "s": 0.313,
+        "rows": 5,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q6": {
+        "s": 0.129,
+        "rows": 1,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q7": {
+        "s": 0.326,
+        "rows": 4,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q8": {
+        "s": 0.394,
+        "rows": 2,
+        "match": false,
+        "match_after_decimal_to_float": false,
+        "match_within_1e-6": false,
+        "variant": "as-is",
+        "columns_equal": true,
+        "spice_head": [
+          [
+            1995,
+            "0.03475999"
+          ],
+          [
+            1996,
+            "0.04568933"
+          ]
+        ],
+        "spark_head": [
+          [
+            1995,
+            "0.034760"
+          ],
+          [
+            1996,
+            "0.045689"
+          ]
+        ]
+      },
+      "q9": {
+        "s": 0.51,
+        "rows": 175,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q10": {
+        "s": 0.423,
+        "rows": 20,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q11": {
+        "s": 0.19,
+        "rows": 665,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q12": {
+        "s": 0.335,
+        "rows": 2,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q13": {
+        "s": 0.464,
+        "rows": 42,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q14": {
+        "s": 0.193,
+        "rows": 1,
+        "match": false,
+        "match_after_decimal_to_float": false,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true,
+        "spice_head": [
+          [
+            16.5604695
+          ]
+        ],
+        "spark_head": [
+          [
+            "16.560469"
+          ]
+        ]
+      },
+      "q15": {
+        "s": 0.303,
+        "rows": 1,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "cte",
+        "columns_equal": true
+      },
+      "q16": {
+        "s": 0.189,
+        "rows": 18267,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q17": {
+        "s": 0.545,
+        "rows": 1,
+        "match": false,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true,
+        "spice_head": [
+          [
+            309821.034
+          ]
+        ],
+        "spark_head": [
+          [
+            "309821.034286"
+          ]
+        ]
+      },
+      "q18": {
+        "s": 0.835,
+        "rows": 9,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": false
+      },
+      "q19": {
+        "s": 0.423,
+        "rows": 1,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q20": {
+        "s": 0.313,
+        "rows": 162,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q21": {
+        "s": 0.529,
+        "rows": 100,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      },
+      "q22": {
+        "s": 0.097,
+        "rows": 7,
+        "match": true,
+        "match_after_decimal_to_float": true,
+        "match_within_1e-6": true,
+        "variant": "as-is",
+        "columns_equal": true
+      }
+    },
+    "fallbacks": {
+      "q15_as_is_error": "INVALID_ARGUMENT: [FlightSQL] DDL operation 'CreateView' is not allowed. DDL operations are only supported on catalogs configured with 'access: read_write_create'. (InvalidArgument; Prepare)",
+      "15": "cte"
+    },
+    "exact": 18,
+    "loose": 19,
+    "within_1e-6": 20,
+    "errors": [],
+    "step_s": 7.64
+  },
+  "spark_row_level_changes_read_by_spice": {
+    "mor_v2": {
+      "spark": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "spice": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "match": true,
+      "spark_snapshots": [
+        [
+          "append",
+          null,
+          null,
+          null
+        ],
+        [
+          "delete",
+          "3",
+          "3",
+          null
+        ],
+        [
+          "overwrite",
+          "3",
+          "3",
+          null
+        ],
+        [
+          "overwrite",
+          "4",
+          "4",
+          null
+        ]
+      ]
+    },
+    "cow_v2": {
+      "spark": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "spice": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "match": true,
+      "spark_snapshots": [
+        [
+          "append",
+          null,
+          null,
+          null
+        ],
+        [
+          "overwrite",
+          null,
+          null,
+          null
+        ],
+        [
+          "overwrite",
+          null,
+          null,
+          null
+        ],
+        [
+          "overwrite",
+          null,
+          null,
+          null
+        ]
+      ]
+    },
+    "dv_v3": {
+      "spark": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "spice": [
+        [
+          1285715,
+          3857133642877,
+          "194395784356.70",
+          116884
+        ]
+      ],
+      "match": true,
+      "spark_snapshots": [
+        [
+          "append",
+          null,
+          null,
+          null
+        ],
+        [
+          "delete",
+          "3",
+          null,
+          "3"
+        ],
+        [
+          "overwrite",
+          "3",
+          null,
+          "3"
+        ],
+        [
+          "overwrite",
+          "4",
+          null,
+          "4"
+        ]
+      ]
+    },
+    "ok": true,
+    "step_s": 2.3
+  },
+  "spice_writes_iceberg": {
+    "insert_values": {
+      "ok": true,
+      "s": 0.067,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "spark_sees": 3
+    },
+    "insert_select_100k": {
+      "ok": true,
+      "s": 0.162,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "spark_sees": 100003
+    },
+    "delete_eq": {
+      "ok": true,
+      "s": 0.222,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "spark_sees": 100002
+    },
+    "delete_range": {
+      "ok": true,
+      "s": 0.193,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "spark_sees": 2
+    },
+    "update": {
+      "ok": false,
+      "s": 0.058,
+      "error": "INVALID_ARGUMENT: [FlightSQL] Unsupported Query. UPDATE not supported for Base table (InvalidArgument; DoGet: endpoint 0: [])",
+      "spark_sees": "a"
+    },
+    "merge": {
+      "ok": false,
+      "s": 0.006,
+      "error": "INVALID_ARGUMENT: [FlightSQL] Operation is not allowed: MergeInto (InvalidArgument; Prepare)",
+      "spark_sees": [
+        [
+          1,
+          "a"
+        ]
+      ]
+    },
+    "create_table": {
+      "ok": true,
+      "s": 0.211,
+      "names": [
+        "result"
+      ],
+      "types": [
+        "string"
+      ],
+      "spark_sees": 8
+    },
+    "ctas": {
+      "ok": true,
+      "s": 0.192,
+      "names": [
+        "result"
+      ],
+      "types": [
+        "string"
+      ],
+      "spark_sees": 0
+    },
+    "drop_table": {
+      "ok": true,
+      "s": 0.029,
+      "names": [
+        "result"
+      ],
+      "types": [
+        "string"
+      ]
+    },
+    "spice_count": {
+      "ok": true,
+      "s": 20.651,
+      "rows": [
+        [
+          2
+        ]
+      ],
+      "names": [
+        "count(*)"
+      ],
+      "types": [
+        "int64"
+      ]
+    },
+    "spark_count_final": 2,
+    "snapshots_as_spark_sees_them": [
+      {
+        "op": "append",
+        "added-data-files": "1",
+        "added-equality-delete-files": null,
+        "added-position-delete-files": null,
+        "engine": null
+      },
+      {
+        "op": "append",
+        "added-data-files": "4",
+        "added-equality-delete-files": null,
+        "added-position-delete-files": null,
+        "engine": null
+      },
+      {
+        "op": "delete",
+        "added-data-files": null,
+        "added-equality-delete-files": "1",
+        "added-position-delete-files": null,
+        "engine": null
+      },
+      {
+        "op": "delete",
+        "added-data-files": null,
+        "added-equality-delete-files": "1",
+        "added-position-delete-files": null,
+        "engine": null
+      }
+    ],
+    "file_content_types": {
+      "0": 5,
+      "2": 2
+    },
+    "spark_compaction": {
+      "ok": true,
+      "s": 1.7,
+      "result": [
+        [
+          5,
+          1,
+          2586130,
+          0,
+          0
+        ]
+      ]
+    },
+    "spice_count_after_compaction": 2,
+    "spark_count_after_compaction": 2,
+    "ok": true,
+    "step_s": 28.42
+  },
+  "concurrent_spark_and_spice_writers": {
+    "ok": true,
+    "attempted": 24,
+    "acknowledged": 23,
+    "rows_added": 23,
+    "errors": [
+      "spark: (org.apache.iceberg.exceptions.CommitFailedException) Commit failed: Requirement failed: branch main has changed: expected id 4997275992100005254 != 7716225459982087168"
+    ],
+    "error_count": 1,
+    "wall_s": 3.7,
+    "step_s": 3.85
+  },
+  "visibility_while_running": {
+    "catalog_new_rows_s": 0.03,
+    "dataset_new_rows_s": 0.03,
+    "catalog_new_column_s": 16.15,
+    "dataset_new_column_s": null,
+    "dataset_after_column_add_count": {
+      "ok": true,
+      "s": 0.022,
+      "rows": [
+        [
+          4
+        ]
+      ],
+      "names": [
+        "count(*)"
+      ],
+      "types": [
+        "int64"
+      ]
+    },
+    "catalog_new_table_s": 59.77,
+    "catalog_dropped_table_query": {
+      "ok": false,
+      "s": 0.01,
+      "error": "INTERNAL: [FlightSQL] TableNotFound => Tried to load a table that does not exist (Internal; DoGet: endpoint 0: [])"
+    },
+    "ok": true,
+    "step_s": 197.37
+  },
+  "types": {
+    "ok": true,
+    "column_diffs": {},
+    "spice_arrow_types": {
+      "id": "int32",
+      "b": "bool",
+      "i8": "int32",
+      "i16": "int32",
+      "i32": "int32",
+      "i64": "int64",
+      "f32": "float",
+      "f64": "double",
+      "d38": "decimal128(38, 10)",
+      "d9": "decimal128(9, 2)",
+      "s": "string",
+      "bin": "large_binary",
+      "d": "date32[day]",
+      "ts": "timestamp[us, tz=+00:00]",
+      "tsntz": "timestamp[us]",
+      "arr": "list<element: int32>",
+      "m": "map<string, int32>",
+      "st": "struct<a: int32, b: string>",
+      "arrst": "list<element: struct<q: double>>"
+    },
+    "step_s": 0.48
+  },
+  "flight_sql_probes": {
+    "vendor": {
+      "vendor_name": "Spice.ai",
+      "vendor_version": "2.4.3",
+      "vendor_arrow_version": "1.3",
+      "driver_name": "ADBC Flight SQL Driver - Go",
+      "driver_version": "(unknown or development build)",
+      "driver_arrow_version": "v18.8.0",
+      "driver_adbc_version": "1001000"
+    },
+    "get_objects_polaris": {
+      "polaris": {
+        "gate": 9,
+        "tpch_sf1": 8
+      }
+    },
+    "get_table_schema": "l_orderkey: int64\n  -- field metadata --\n  ARROW:FLIGHT:SQL:TYPE_NAME: 'BIGINT'\n  PARQUET:field_id: '1'\nl_partkey: int64\n  -- field metadata --\n  ARROW:FLIGHT:SQL:TYPE_NAME: 'BIGINT'\n  PARQUET:field_id: '2'\nl_suppkey: int64\n  -- field metadata --\n  ARROW:FLIGHT:SQL:TYPE_NAME: 'BIGINT'\n  PARQUET:field_id: '3'\nl_linenumber: int32\n  -- field metadata --\n  ARROW:FLIGHT:SQL:TYPE_NAME: 'INTEGER'\n  PARQUET:field_id: '4'\nl_quantity: decimal128(15, 2)\n  -- field metadata --\n  ARROW:FLIGHT:SQL:TYPE_NAME: 'DECIMAL'\n  PARQUET:field_id: '5'\nl_extendedprice: decimal128(15, 2)\n  -- field metadata --\n  ARROW:",
+    "prepared_param": [
+      [
+        1004
+      ]
+    ],
+    "prepared_param_qmark": [
+      [
+        1004
+      ]
+    ],
+    "stream_lineitem": {
+      "rows": 6001215,
+      "s": 1.77,
+      "rows_per_s": 3392664
+    },
+    "ok": true,
+    "step_s": 1.89
+  },
+  "dialect_corpus": {
+    "ok": true,
+    "counts": {
+      "mismatch": 12,
+      "by_category": {
+        "decimal": {
+          "mismatch": 2,
+          "match": 1,
+          "spice_error": 1
+        },
+        "rounding": {
+          "spice_error": 3,
+          "value_repr_differs": 1,
+          "mismatch": 1
+        },
+        "arithmetic": {
+          "spice_error": 3,
+          "mismatch": 1,
+          "match": 1
+        },
+        "cast": {
+          "spice_error": 5,
+          "mismatch": 2,
+          "match": 2
+        },
+        "types": {
+          "spice_error": 1
+        },
+        "string": {
+          "mismatch": 4,
+          "spice_error": 4,
+          "match": 1
+        },
+        "regex": {
+          "spice_error": 3,
+          "mismatch": 1
+        },
+        "datetime": {
+          "spice_error": 8,
+          "mismatch": 1,
+          "match": 3
+        },
+        "nulls": {
+          "spice_error": 5,
+          "match": 3
+        },
+        "aggregate": {
+          "match": 3,
+          "spice_error": 8
+        },
+        "window": {
+          "match": 7,
+          "value_repr_differs": 1
+        },
+        "join": {
+          "spice_error": 3,
+          "match": 1
+        },
+        "subquery": {
+          "match": 3,
+          "spice_error": 1
+        },
+        "complex": {
+          "spice_error": 7
+        },
+        "misc": {
+          "spice_error": 6,
+          "match": 2
+        }
+      },
+      "match": 27,
+      "spice_error": 58,
+      "value_repr_differs": 2
+    },
+    "total": 99,
+    "step_s": 18.86
+  },
+  "overhead": {
+    "select_1": {
+      "n": 200,
+      "p50_ms": 3.44,
+      "p95_ms": 4.01,
+      "max_ms": 5.32
+    },
+    "point_lookup_orders": {
+      "n": 30,
+      "p50_ms": 31.05,
+      "p95_ms": 35.28,
+      "max_ms": 42.69
+    },
+    "count_lineitem": {
+      "n": 20,
+      "p50_ms": 480.4,
+      "p95_ms": 502.91,
+      "max_ms": 523.55
+    },
+    "catalog_point_lookup": {
+      "n": 30,
+      "p50_ms": 31.07,
+      "p95_ms": 36.05,
+      "max_ms": 44.68
+    },
+    "ok": true,
+    "step_s": 12.26
+  },
+  "spice_log_tail": "2026-12-03T22:00:26.643385Z  INFO spiced: Starting runtime v2.4.3+models\n2026-12-03T22:00:26.648978Z  INFO cpu_budget: CPU budget: 4 cores (source: cgroup CPU limit; host reports 4, declared CPU request unset, cgroup share weight 100, cgroup limit 4 cores) \u2192 4 main worker threads, 3 per dedicated runtime pool, 4 target partitions\n2026-12-03T22:00:26.649030Z  INFO cpu_budget: CPU budget derived sizing: main_runtime_worker_threads=4, dedicated_runtime_worker_threads=3, target_partitions=4, scan_split_concurrency=4, vortex_parallelism=4, max_concurrent_queries=16, cayenne_encode_permits=2, cayenne_write_concurrency_ceiling=4, cayenne_compaction_permits=4, cayenne_upload_concurrency=4, cayenne_max_concurrent_file_scans=4, metastore_pool_connections=4, embedding_pool_threads=4, duckdb_threads=4, cluster_executor_concurrent_tasks=4\n2026-12-03T22:00:26.656426Z  INFO runtime::init::caching: Initialized search results cache; max size: 128.00 MiB, item ttl: 1s, shards: 16\n2026-12-03T22:00:26.656574Z  INFO runtime::init::caching: Initialized embeddings cache; max size: 128.00 MiB, item ttl: 1s, shards: 16\n2026-12-03T22:00:26.656956Z  INFO runtime_resources: Memory budgets sized from the cgroup memory limit: 12884901888 bytes (host total: 16759427072 bytes)\n2026-12-03T22:00:26.657461Z  INFO runtime::datafusion::builder: runtime.query.max_concurrent_queries not set; sized from the CPU budget max_concurrent_queries=16\n2026-12-03T22:00:26.657730Z  INFO runtime::datafusion::builder: runtime.query.target_partitions not set; sized from the CPU budget target_partitions=4\n2026-12-03T22:00:26.657765Z  INFO runtime::datafusion::builder: runtime.query.eager_aggregation not set; defaulting to spiced default eager_aggregation=true\n2026-12-03T22:00:26.661674Z  INFO runtime::flight: Spice Runtime Flight listening on 0.0.0.0:50051\n2026-12-03T22:00:26.662419Z  INFO runtime::init::task_history: Task history enabled: retention_period=28800s, retention_check_interval=900s\n2026-12-03T22:00:26.662862Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"http://localhost\"\n2026-12-03T22:00:26.662880Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"http://127.0.0.1\"\n2026-12-03T22:00:26.662885Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"http://[::1]\"\n2026-12-03T22:00:26.662890Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"https://localhost\"\n2026-12-03T22:00:26.662894Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"https://127.0.0.1\"\n2026-12-03T22:00:26.662899Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin=\"https://[::1]\"\n2026-12-03T22:00:26.662978Z  INFO runtime::init::catalog: Registering catalog 'polaris' for iceberg\n2026-12-03T22:00:26.663437Z  INFO runtime::http: Spice Runtime HTTP listening on 0.0.0.0:8090\n2026-12-03T22:00:26.663881Z  INFO runtime::init::dataset: Loading datasets: 9 tasks dispatched, 0 skipped at accelerator init (of 9 total; localpod datasets may be chained).\n2026-12-03T22:00:26.663974Z  INFO runtime::init::dataset: Dataset customer initializing...\n2026-12-03T22:00:26.664019Z  INFO runtime::init::dataset: Dataset orders initializing...\n2026-12-03T22:00:26.664279Z  INFO runtime::init::dataset: Dataset region initializing...\n2026-12-03T22:00:26.664293Z  INFO runtime::init::dataset: Dataset lineitem initializing...\n2026-12-03T22:00:26.664475Z  INFO runtime::init::dataset: Dataset vis_ds initializing...\n2026-12-03T22:00:26.664655Z  INFO runtime::init::dataset: Dataset part initializing...\n2026-12-03T22:00:26.664822Z  INFO runtime::init::dataset: Dataset nation initializing...\n2026-12-03T22:00:26.665244Z  INFO runtime::init::dataset: Dataset supplier initializing...\n2026-12-03T22:00:26.665453Z  INFO runtime::init::dataset: Dataset partsupp initializing...\n2026-12-03T22:00:26.677849Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.678079Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.678102Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.678870Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.715826Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.716302Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.731627Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.740018Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.751562Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.761349Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning\n2026-12-03T22:00:26.828198Z  INFO runtime::init::dataset: Dataset supplier registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier). duration_ms=0\n2026-12-03T22:00:26.829508Z  INFO runtime::init::dataset: Dataset customer registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer). duration_ms=0\n2026-12-03T22:00:26.830468Z  INFO runtime::init::dataset: Dataset part registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part). duration_ms=0\n2026-12-03T22:00:26.838527Z  INFO runtime::init::dataset: Dataset nation registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation). duration_ms=0\n2026-12-03T22:00:26.840046Z  INFO runtime::init::dataset: Dataset orders registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders). duration_ms=0\n2026-12-03T22:00:26.848750Z  INFO runtime::init::dataset: Dataset partsupp registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp). duration_ms=0\n2026-12-03T22:00:26.859026Z  INFO runtime::init::dataset: Dataset region registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region). duration_ms=0\n2026-12-03T22:00:26.859357Z  INFO runtime::init::dataset: Dataset vis_ds registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/gate/tables/vis_ds). duration_ms=0\n2026-12-03T22:00:26.865733Z  INFO runtime::init::dataset: Dataset lineitem registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem). duration_ms=0\n2026-12-03T22:00:26.985657Z  WARN runtime::datafusion: Access mode 'read_write_create' is enabled for catalog polaris. DDL operations are allowed. This feature is currently in preview.\n2026-12-03T22:00:26.985776Z  INFO runtime::init::catalog: Registered catalog 'polaris' with 2 schemas and 15 tables\n2026-12-03T22:00:27.086932Z  INFO runtime: All components are loaded. Spice runtime is ready!\n2026-12-03T22:00:55.423693Z  WARN opendal::layers::retry: Reading file 'http://minio:9000/warehouse/poc/gate/w/data/01a23dec-7d36-78a1-9dc9-d14e8439e4c7-00000.parquet' (S3) was interrupted, so Spice will retry in 1s (attempt 1). Cause: The connection closed before the response completed. If this continues, check network access to S3 and any proxy timeouts. See: https://spiceai.org/docs/troubleshooting\n2026-12-03T22:00:55.503528Z  WARN opendal::layers::retry: will retry Read (attempt 1) after 1s because: Unexpected (temporary) at read => io operation timeout reached\n\nContext:\n   timeout: 10\n\n2026-12-03T22:00:56.664549Z  INFO runtime::init::dataset: Dataset load summary (after 30s): 10/10 ready, 0 unhealthy, 0 still initializing.\n"
+}

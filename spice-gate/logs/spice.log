@@ -1,0 +1,58 @@
+2026-12-03T22:00:26.643385Z  INFO spiced: Starting runtime v2.4.3+models
+2026-12-03T22:00:26.648978Z  INFO cpu_budget: CPU budget: 4 cores (source: cgroup CPU limit; host reports 4, declared CPU request unset, cgroup share weight 100, cgroup limit 4 cores) → 4 main worker threads, 3 per dedicated runtime pool, 4 target partitions
+2026-12-03T22:00:26.649030Z  INFO cpu_budget: CPU budget derived sizing: main_runtime_worker_threads=4, dedicated_runtime_worker_threads=3, target_partitions=4, scan_split_concurrency=4, vortex_parallelism=4, max_concurrent_queries=16, cayenne_encode_permits=2, cayenne_write_concurrency_ceiling=4, cayenne_compaction_permits=4, cayenne_upload_concurrency=4, cayenne_max_concurrent_file_scans=4, metastore_pool_connections=4, embedding_pool_threads=4, duckdb_threads=4, cluster_executor_concurrent_tasks=4
+2026-12-03T22:00:26.656426Z  INFO runtime::init::caching: Initialized search results cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T22:00:26.656574Z  INFO runtime::init::caching: Initialized embeddings cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T22:00:26.656956Z  INFO runtime_resources: Memory budgets sized from the cgroup memory limit: 12884901888 bytes (host total: 16759427072 bytes)
+2026-12-03T22:00:26.657461Z  INFO runtime::datafusion::builder: runtime.query.max_concurrent_queries not set; sized from the CPU budget max_concurrent_queries=16
+2026-12-03T22:00:26.657730Z  INFO runtime::datafusion::builder: runtime.query.target_partitions not set; sized from the CPU budget target_partitions=4
+2026-12-03T22:00:26.657765Z  INFO runtime::datafusion::builder: runtime.query.eager_aggregation not set; defaulting to spiced default eager_aggregation=true
+2026-12-03T22:00:26.661674Z  INFO runtime::flight: Spice Runtime Flight listening on 0.0.0.0:50051
+2026-12-03T22:00:26.662419Z  INFO runtime::init::task_history: Task history enabled: retention_period=28800s, retention_check_interval=900s
+2026-12-03T22:00:26.662862Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://localhost"
+2026-12-03T22:00:26.662880Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://127.0.0.1"
+2026-12-03T22:00:26.662885Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://[::1]"
+2026-12-03T22:00:26.662890Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://localhost"
+2026-12-03T22:00:26.662894Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://127.0.0.1"
+2026-12-03T22:00:26.662899Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://[::1]"
+2026-12-03T22:00:26.662978Z  INFO runtime::init::catalog: Registering catalog 'polaris' for iceberg
+2026-12-03T22:00:26.663437Z  INFO runtime::http: Spice Runtime HTTP listening on 0.0.0.0:8090
+2026-12-03T22:00:26.663881Z  INFO runtime::init::dataset: Loading datasets: 9 tasks dispatched, 0 skipped at accelerator init (of 9 total; localpod datasets may be chained).
+2026-12-03T22:00:26.663974Z  INFO runtime::init::dataset: Dataset customer initializing...
+2026-12-03T22:00:26.664019Z  INFO runtime::init::dataset: Dataset orders initializing...
+2026-12-03T22:00:26.664279Z  INFO runtime::init::dataset: Dataset region initializing...
+2026-12-03T22:00:26.664293Z  INFO runtime::init::dataset: Dataset lineitem initializing...
+2026-12-03T22:00:26.664475Z  INFO runtime::init::dataset: Dataset vis_ds initializing...
+2026-12-03T22:00:26.664655Z  INFO runtime::init::dataset: Dataset part initializing...
+2026-12-03T22:00:26.664822Z  INFO runtime::init::dataset: Dataset nation initializing...
+2026-12-03T22:00:26.665244Z  INFO runtime::init::dataset: Dataset supplier initializing...
+2026-12-03T22:00:26.665453Z  INFO runtime::init::dataset: Dataset partsupp initializing...
+2026-12-03T22:00:26.677849Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.678079Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.678102Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.678870Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.715826Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.716302Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.731627Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.740018Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.751562Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.761349Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T22:00:26.828198Z  INFO runtime::init::dataset: Dataset supplier registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier). duration_ms=0
+2026-12-03T22:00:26.829508Z  INFO runtime::init::dataset: Dataset customer registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer). duration_ms=0
+2026-12-03T22:00:26.830468Z  INFO runtime::init::dataset: Dataset part registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part). duration_ms=0
+2026-12-03T22:00:26.838527Z  INFO runtime::init::dataset: Dataset nation registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation). duration_ms=0
+2026-12-03T22:00:26.840046Z  INFO runtime::init::dataset: Dataset orders registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders). duration_ms=0
+2026-12-03T22:00:26.848750Z  INFO runtime::init::dataset: Dataset partsupp registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp). duration_ms=0
+2026-12-03T22:00:26.859026Z  INFO runtime::init::dataset: Dataset region registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region). duration_ms=0
+2026-12-03T22:00:26.859357Z  INFO runtime::init::dataset: Dataset vis_ds registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/gate/tables/vis_ds). duration_ms=0
+2026-12-03T22:00:26.865733Z  INFO runtime::init::dataset: Dataset lineitem registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem). duration_ms=0
+2026-12-03T22:00:26.985657Z  WARN runtime::datafusion: Access mode 'read_write_create' is enabled for catalog polaris. DDL operations are allowed. This feature is currently in preview.
+2026-12-03T22:00:26.985776Z  INFO runtime::init::catalog: Registered catalog 'polaris' with 2 schemas and 15 tables
+2026-12-03T22:00:27.086932Z  INFO runtime: All components are loaded. Spice runtime is ready!
+2026-12-03T22:00:55.423693Z  WARN opendal::layers::retry: Reading file 'http://minio:9000/warehouse/poc/gate/w/data/01a23dec-7d36-78a1-9dc9-d14e8439e4c7-00000.parquet' (S3) was interrupted, so Spice will retry in 1s (attempt 1). Cause: The connection closed before the response completed. If this continues, check network access to S3 and any proxy timeouts. See: https://spiceai.org/docs/troubleshooting
+2026-12-03T22:00:55.503528Z  WARN opendal::layers::retry: will retry Read (attempt 1) after 1s because: Unexpected (temporary) at read => io operation timeout reached
+
+Context:
+   timeout: 10
+
+2026-12-03T22:00:56.664549Z  INFO runtime::init::dataset: Dataset load summary (after 30s): 10/10 ready, 0 unhealthy, 0 still initializing.

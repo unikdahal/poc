@@ -78,7 +78,7 @@ def make_pod() -> dict:
     return sp.pod(
         datasets=datasets,
         catalogs=[
-            sp.catalog("polaris", include=["tpch_sf1.*", f"{NS}.*"], access="read_write"),
+            sp.catalog("polaris", include=["tpch_sf1.*", f"{NS}.*"], access="read_write_create"),
         ],
     )
 

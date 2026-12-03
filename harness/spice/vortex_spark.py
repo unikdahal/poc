@@ -17,11 +17,18 @@ from pathlib import Path
 
 def main():
     cay, out_dir, orders_parquet, ver = sys.argv[1:5]
+    import urllib.request
+
     from pyspark.sql import SparkSession
 
-    res = {"vortex_spark": f"dev.vortex:vortex-spark-3.5_2.12:{ver}"}
+    # the shaded `-all` jar: the plain artifact expects relocated Arrow classes it does not bring
+    res = {"vortex_spark": f"dev.vortex:vortex-spark-3.5_2.12:{ver}:all"}
+    jar = f"/tmp/vortex-spark-3.5_2.12-{ver}-all.jar"
+    if not Path(jar).exists():
+        urllib.request.urlretrieve(f"https://repo1.maven.org/maven2/dev/vortex/vortex-spark-3.5_2.12/{ver}/"
+                                   f"vortex-spark-3.5_2.12-{ver}-all.jar", jar)
     spark = (SparkSession.builder.master("local[4]").appName("vortex-interop")
-             .config("spark.jars.packages", res["vortex_spark"])
+             .config("spark.jars", jar)
              .config("spark.driver.memory", "6g").config("spark.ui.enabled", "false").getOrCreate())
     files = [str(p) for p in Path(cay).rglob("*.vortex")]
     li = [f for f in files if "lineitem" in f]

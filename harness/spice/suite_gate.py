@@ -79,7 +79,8 @@ def make_pod() -> dict:
         datasets=datasets,
         catalogs=[
             sp.catalog("polaris", include=["tpch_sf1.*", f"{NS}.*"], access="read_write"),
-            sp.catalog("polaris_wh", include=["tpch_sf1.*"], access="read", variant="warehouse"),
+            # the `/v1/{prefix}/namespaces` form, without a warehouse parameter (Polaris refuses it)
+            sp.catalog("polaris_prefix", include=["tpch_sf1.*"], access="read", variant="prefix"),
         ],
     )
 
@@ -88,12 +89,12 @@ def make_pod() -> dict:
 
 def discovery(f) -> dict:
     rows = f.rows("SELECT table_catalog, table_schema, table_name FROM information_schema.tables "
-                  "WHERE table_catalog IN ('polaris', 'polaris_wh', 'spice') ORDER BY 1, 2, 3")
+                  "WHERE table_catalog IN ('polaris', 'polaris_prefix', 'spice') ORDER BY 1, 2, 3")
     by = {}
     for c, sch, t in rows:
         by.setdefault(f"{c}.{sch}", []).append(t)
     out = {"tables": by}
-    for cat in ("polaris", "polaris_wh"):
+    for cat in ("polaris", "polaris_prefix"):
         try:
             out[f"{cat}_lineitem_count"] = f.scalar(f"SELECT count(*) FROM {cat}.tpch_sf1.lineitem")
         except Exception as e:  # noqa: BLE001

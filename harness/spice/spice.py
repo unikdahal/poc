@@ -25,7 +25,7 @@ TPCH = ["nation", "region", "part", "supplier", "partsupp", "customer", "orders"
 
 # --------------------------------------------------------------------------- spicepod builders
 
-def ice_params(variant: str = "prefix") -> dict:
+def ice_params(variant: str = "warehouse") -> dict:
     """Iceberg REST params for Polaris. Auth is OAuth2 client credentials, so Spice refreshes its own token."""
     p = {
         "iceberg_oauth2_credential": "root:s3cr3t",
@@ -42,7 +42,7 @@ def ice_params(variant: str = "prefix") -> dict:
     return p
 
 
-def ice_url(namespace: str | None = None, table: str | None = None, variant: str = "prefix") -> str:
+def ice_url(namespace: str | None = None, table: str | None = None, variant: str = "warehouse") -> str:
     base = f"{POLARIS_IN}/v1/{CATALOG}/namespaces" if variant == "prefix" else f"{POLARIS_IN}/v1/namespaces"
     if namespace:
         base += f"/{namespace}"
@@ -52,7 +52,7 @@ def ice_url(namespace: str | None = None, table: str | None = None, variant: str
 
 
 def catalog(name: str, include: list[str] | None = None, access: str = "read_write",
-            variant: str = "prefix", namespace: str | None = None) -> dict:
+            variant: str = "warehouse", namespace: str | None = None) -> dict:
     c = {"from": ice_url(namespace, variant=variant), "name": name, "access": access,
          "params": ice_params(variant)}
     if include:
@@ -135,6 +135,10 @@ def wait_ready(http: int, timeout: float, name: str | None = None) -> float:
             last = f"{r.status_code} {r.text[:200]}"
         except Exception as e:  # noqa: BLE001
             last = str(e)[:200]
+        if time.time() - t0 > 120:
+            bad = [d for d in datasets_status(http) if isinstance(d, dict) and d.get("status") == "Error"]
+            if bad:
+                raise RuntimeError(f"datasets in Error after 120s: " + json.dumps(bad)[:3000])
         if name and not running(name):
             raise RuntimeError(f"spice container {name} exited: {state(name)}\n{logs(name, 60)}")
         time.sleep(1)

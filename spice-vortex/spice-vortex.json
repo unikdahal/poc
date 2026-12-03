@@ -1,0 +1,1179 @@
+{
+  "iceberg_parquet_bytes_sf1": {
+    "nation": {
+      "files": 1,
+      "bytes": 2605,
+      "rows": 25
+    },
+    "region": {
+      "files": 1,
+      "bytes": 1450,
+      "rows": 5
+    },
+    "part": {
+      "files": 2,
+      "bytes": 4216297,
+      "rows": 200000
+    },
+    "supplier": {
+      "files": 1,
+      "bytes": 524512,
+      "rows": 10000
+    },
+    "partsupp": {
+      "files": 4,
+      "bytes": 29615359,
+      "rows": 800000
+    },
+    "customer": {
+      "files": 3,
+      "bytes": 8069566,
+      "rows": 150000
+    },
+    "orders": {
+      "files": 4,
+      "bytes": 36628437,
+      "rows": 1500000
+    },
+    "lineitem": {
+      "files": 4,
+      "bytes": 152026837,
+      "rows": 6001215
+    },
+    "total_bytes": 231085063,
+    "ok": true,
+    "step_s": 1.28
+  },
+  "ingest_cayenne_btrblocks": {
+    "ready_s": 6.65,
+    "bytes_on_disk": 270409937,
+    "vortex_files": 22,
+    "vortex_bytes": 269110216,
+    "sample_paths": [
+      "/.spice/data/orders/01a23dec-f197-7841-bb4d-3829a9f62d80/01a23dec-f1d9-7623-9d34-13fb94209602/01a23decf7587512b8223cfb53ca57aa_p002_00000.vortex",
+      "/.spice/data/orders/01a23dec-f197-7841-bb4d-3829a9f62d80/01a23dec-f1d9-7623-9d34-13fb94209602/01a23decf7587512b8223cfb53ca57aa_p000_00000.vortex",
+      "/.spice/data/orders/01a23dec-f197-7841-bb4d-3829a9f62d80/01a23dec-f1d9-7623-9d34-13fb94209602/01a23decf7587512b8223cfb53ca57aa_p003_00000.vortex",
+      "/.spice/data/orders/01a23dec-f197-7841-bb4d-3829a9f62d80/01a23dec-f1d9-7623-9d34-13fb94209602/01a23decf7587512b8223cfb53ca57aa_p001_00000.vortex",
+      "/.spice/data/lineitem/01a23dec-f194-7a52-8b41-20bbe922c829/01a23dec-f1d9-7623-9d34-13e00f43bc8f/01a23decf9fb7080bc9cc167334c9322_p001_00000.vortex"
+    ],
+    "memory_after_ingest": {
+      "current_mb": 1001,
+      "anon_mb": 730,
+      "file_mb": 258
+    },
+    "datasets": [
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+        "name": "nation",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:08.563013059Z",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+        "name": "region",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:08.653165201Z",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+        "name": "part",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:09.274191091Z",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+        "name": "supplier",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:09.724439220Z",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+        "name": "partsupp",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:09.718492470Z",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+        "name": "customer",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:09.098552273Z",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+        "name": "orders",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:10.400084081Z",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+        "name": "lineitem",
+        "replication_enabled": false,
+        "acceleration_enabled": true,
+        "status": "Ready",
+        "last_refresh": "2026-12-03T22:01:13.237758625Z",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      }
+    ],
+    "ok": true,
+    "step_s": 6.74
+  },
+  "queries_cayenne": {
+    "ok": false,
+    "total_median_s": 2.29,
+    "queries": {
+      "q1": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": false,
+        "first_s": 0.236,
+        "median_s": 0.218,
+        "cpu_s": 0.59,
+        "peak_mb": 1016
+      },
+      "q2": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.045,
+        "median_s": 0.04,
+        "cpu_s": 0.08,
+        "peak_mb": 1016
+      },
+      "q3": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.065,
+        "median_s": 0.06,
+        "cpu_s": 0.15,
+        "peak_mb": 1016
+      },
+      "q4": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.057,
+        "median_s": 0.049,
+        "cpu_s": 0.13,
+        "peak_mb": 1016
+      },
+      "q5": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.13,
+        "median_s": 0.131,
+        "cpu_s": 0.36,
+        "peak_mb": 1016
+      },
+      "q6": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.021,
+        "median_s": 0.019,
+        "cpu_s": 0.04,
+        "peak_mb": 1013
+      },
+      "q7": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.088,
+        "median_s": 0.072,
+        "cpu_s": 0.17,
+        "peak_mb": 1016
+      },
+      "q8": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": false,
+        "first_s": 0.088,
+        "median_s": 0.082,
+        "cpu_s": 0.18,
+        "peak_mb": 1016
+      },
+      "q9": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.19,
+        "median_s": 0.201,
+        "cpu_s": 0.54,
+        "peak_mb": 1017
+      },
+      "q10": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.098,
+        "median_s": 0.105,
+        "cpu_s": 0.22,
+        "peak_mb": 1016
+      },
+      "q11": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.03,
+        "median_s": 0.029,
+        "cpu_s": 0.05,
+        "peak_mb": 1016
+      },
+      "q12": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.055,
+        "median_s": 0.051,
+        "cpu_s": 0.12,
+        "peak_mb": 1016
+      },
+      "q13": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.133,
+        "median_s": 0.116,
+        "cpu_s": 0.31,
+        "peak_mb": 1016
+      },
+      "q14": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": true,
+        "first_s": 0.029,
+        "median_s": 0.028,
+        "cpu_s": 0.06,
+        "peak_mb": 1015
+      },
+      "q15": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.048,
+        "median_s": 0.045,
+        "cpu_s": 0.1,
+        "peak_mb": 1016
+      },
+      "q16": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.137,
+        "median_s": 0.109,
+        "cpu_s": 0.08,
+        "peak_mb": 1018
+      },
+      "q17": {
+        "match": false,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.225,
+        "median_s": 0.239,
+        "cpu_s": 0.61,
+        "peak_mb": 1018
+      },
+      "q18": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.274,
+        "median_s": 0.252,
+        "cpu_s": 0.66,
+        "peak_mb": 1052
+      },
+      "q19": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.038,
+        "median_s": 0.042,
+        "cpu_s": 0.09,
+        "peak_mb": 1052
+      },
+      "q20": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.113,
+        "median_s": 0.115,
+        "cpu_s": 0.25,
+        "peak_mb": 1054
+      },
+      "q21": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.258,
+        "median_s": 0.26,
+        "cpu_s": 0.64,
+        "peak_mb": 1053
+      },
+      "q22": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.033,
+        "median_s": 0.032,
+        "cpu_s": 0.06,
+        "peak_mb": 1025
+      }
+    },
+    "errors": [],
+    "mismatches_beyond_1e-6": [
+      "q1",
+      "q8"
+    ],
+    "not_exact": [
+      "q1",
+      "q8",
+      "q14",
+      "q17"
+    ],
+    "step_s": 7.13
+  },
+  "memory_after_queries_cayenne": {
+    "current_mb": 1025,
+    "anon_mb": 754,
+    "file_mb": 258
+  },
+  "restart_reuses_vortex": {
+    "ready_s_after_restart": 2.52,
+    "bytes_before": 270409937,
+    "bytes_after": 269655977,
+    "lineitem_count": 6001215,
+    "log_mentions": {
+      "snapshot": 16,
+      "loaded": 1,
+      "refresh": 1,
+      "reus": 0,
+      "existing": 0
+    },
+    "log_tail": "ma_present=false has_primary_key=false is_upsert=false\n2026-12-03T22:01:23.421749Z  INFO runtime::init::dataset: Dataset region registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region), acceleration (cayenne:file). duration_ms=411\n2026-12-03T22:01:23.478838Z  INFO spiced::acceleration::cayenne: Cayenne auto-tuned config: pk_keyset_cache=Some(384)MB, target_file_size=256MB, upload_concurrency=4, write_concurrency_override=None, sort_columns=[], compression_strategy=Btrblocks, delta_encoding=auto, pk_conflict_detection=auto, deletion_mode=position (no primary key), compaction_trigger_files=8, compaction_trigger_protected_snapshots=8, compaction_trigger_snapshot_age_ms=300000, compaction_max_levels=3, compaction_max_files_per_pick=32, compaction_background_interval_ms=0, inline_max_rows=1024, inline_max_bytes=1048576, inline_max_buffer_bytes=4194304, inline_flush_max_rows=10000, inline_flush_max_segments=64, inline_flush_max_bytes=8388608, cdc_durability=file, cdc_mem_tier_max_bytes=268435456, cdc_mem_tier_min_flush_bytes=33554432 table=supplier cores=4 total_mem_mib=12288 data_storage=local_ssd metastore_storage=local_ssd metastore_dir=/app/.spice/data/metadata runtime_footer_cache_mb=None tuning=\"auto\" inferred_row_count=None inferred_table_bytes=None inferred_schema_present=false has_primary_key=false is_upsert=false\n2026-12-03T22:01:23.478838Z  INFO spiced::acceleration::cayenne: Cayenne auto-tuned config: pk_keyset_cache=Some(384)MB, target_file_size=256MB, upload_concurrency=4, write_concurrency_override=None, sort_columns=[], compression_strategy=Btrblocks, delta_encoding=auto, pk_conflict_detection=auto, deletion_mode=position (no primary key), compaction_trigger_files=8, compaction_trigger_protected_snapshots=8, compaction_trigger_snapshot_age_ms=300000, compaction_max_levels=3, compaction_max_files_per_pick=32, compaction_background_interval_ms=0, inline_max_rows=1024, inline_max_bytes=1048576, inline_max_buffer_bytes=4194304, inline_flush_max_rows=10000, inline_flush_max_segments=64, inline_flush_max_bytes=8388608, cdc_durability=file, cdc_mem_tier_max_bytes=268435456, cdc_mem_tier_min_flush_bytes=33554432 table=partsupp cores=4 total_mem_mib=12288 data_storage=local_ssd metastore_storage=local_ssd metastore_dir=/app/.spice/data/metadata runtime_footer_cache_mb=None tuning=\"auto\" inferred_row_count=None inferred_table_bytes=None inferred_schema_present=false has_primary_key=false is_upsert=false\n2026-12-03T22:01:23.485213Z  INFO runtime::init::dataset: Dataset supplier registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier), acceleration (cayenne:file). duration_ms=452\n2026-12-03T22:01:23.485497Z  INFO runtime::init::dataset: Dataset partsupp registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp), acceleration (cayenne:file). duration_ms=451\n2026-12-03T22:01:23.586797Z  INFO runtime: All components are loaded. Spice runtime is ready!\n",
+    "ok": true,
+    "step_s": 2.86
+  },
+  "vortex_interop_with_spark": {
+    "vortex_spark": "dev.vortex:vortex-spark-3.5_2.12:0.96.0:all",
+    "cayenne_vortex_files": 22,
+    "lineitem_files": 4,
+    "sample_paths": [
+      "/tmp/spice/spice/.spice/data/lineitem/01a23dec-f194-7a52-8b41-20bbe922c829/01a23dec-f1d9-7623-9d34-13e00f43bc8f/01a23decf9fb7080bc9cc167334c9322_p001_00000.vortex",
+      "/tmp/spice/spice/.spice/data/lineitem/01a23dec-f194-7a52-8b41-20bbe922c829/01a23dec-f1d9-7623-9d34-13e00f43bc8f/01a23decf9fb7080bc9cc167334c9322_p000_00000.vortex",
+      "/tmp/spice/spice/.spice/data/lineitem/01a23dec-f194-7a52-8b41-20bbe922c829/01a23dec-f1d9-7623-9d34-13e00f43bc8f/01a23decf9fb7080bc9cc167334c9322_p003_00000.vortex",
+      "/tmp/spice/spice/.spice/data/lineitem/01a23dec-f194-7a52-8b41-20bbe922c829/01a23dec-f1d9-7623-9d34-13e00f43bc8f/01a23decf9fb7080bc9cc167334c9322_p002_00000.vortex"
+    ],
+    "spark_reads_cayenne_lineitem": {
+      "ok": true,
+      "count": 6001215,
+      "sum_qty": "153078795.00",
+      "distinct_orders": 1500000,
+      "s": 6.6,
+      "schema": "struct<l_orderkey:bigint,l_partkey:bigint,l_suppkey:bigint,l_linenumber:int,l_quantity:decimal(15,2),l_extendedprice:decimal(15,2),l_discount:decimal(15,2),l_tax:decimal(15,2),l_returnflag:string,l_linestatus:string,l_shipdate:date,l_commitdate:date,l_receiptdate:date,l_shipinstruct:string,l_shipmode:string,l_comment:string>"
+    },
+    "spark_writes_vortex_orders": {
+      "ok": true,
+      "files": 4,
+      "s": 3.6,
+      "bytes": 37718912,
+      "parquet_bytes": 63489711,
+      "spark_reads_back": [
+        1500000,
+        "226829306447.46"
+      ]
+    },
+    "spice_reads_spark_vortex": {
+      "ok": true,
+      "s": 0.012,
+      "rows": [
+        [
+          1500000,
+          "226829306447.46"
+        ]
+      ],
+      "names": [
+        "count(*)",
+        "sum(orders_from_spark.o_totalprice)"
+      ],
+      "types": [
+        "int64",
+        "decimal128(25, 2)"
+      ]
+    },
+    "ok": true,
+    "step_s": 21.96
+  },
+  "ingest_cayenne_zstd": {
+    "ok": false,
+    "error": "datasets in Error after 120s: [{\"from\": \"iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part\", \"name\": \"part\", \"replication_enabled\": false, \"acceleration_enabled\": true, \"status\": \"Error\", \"error\": {\"category\": \"dataset\", \"type\": \"connection\", \"code\": \"dataset.connection\"}, \"error_message\": \"Failed to refresh dataset from the data connector: Execution error: Failed to write Vortex file 'app/.spice/data/part/01a23ded-885e-7051-8c34-84b659f605a0/01a23ded-889e-7e03-b56e-af0be92619d3/01a23ded8ce47d53bdd977a2cfa2392f_p000_00000.vortex': Other error: Serialized array ID fastl",
+    "trace": " \"unsupported\"}}, {\"from\": \"iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer\", \"name\": \"customer\", \"replication_enabled\": false, \"acceleration_enabled\": true, \"status\": \"Error\", \"error\": {\"category\": \"dataset\", \"type\": \"connection\", \"code\": \"dataset.connection\"}, \"error_message\": \"Failed to refresh dataset from the data connector: Execution error: Failed to write Vortex file 'app/.spice/data/customer/01a23ded-8854-7330-b599-e98c749cae88/01a23ded-889d-76a2-a392-d2ca7c2ebc08/01a23ded891a7873a0dd5c60168668bb_p001_00000.vortex': Other error: Serialized array ID fastlanes.delta not permitted by ctx. Verify the dataset configuration and data connector status, and try again.\", \"properties\": {\"vector_search\": \"unsupported\", \"search\": \"unsupported\"}}, {\"from\": \"iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders\", \"name\": \"orders\", \"replication_enabled\": false, \"acceleration_enabled\": true, \"status\": \"Error\", \"error\": {\"category\": \"dataset\", \"type\": \"connection\", \"code\": \"dataset.connection\"}, \"error_message\": \"Failed to refresh dataset from the data connector: Execution error: Failed to write Vortex file 'app/.spice/data/orders/01a23ded-8854-7330-b599-e9ad61e1b3d9/01a23ded-889e-7e03-b56e-aef76a772e3f/01a23ded8a1976b3bdfd86b77282f767_p000_00000.vortex': Other error: Serialized array ID fastlanes.delta not permitted by ctx. Verify the dataset configuration and data connector status, and try again.\", \"properties\": {\"vector_search\":\n",
+    "step_s": 120.47
+  },
+  "ingest_direct_no_copy": {
+    "ready_s": 1.2,
+    "bytes_on_disk": 4153,
+    "vortex_files": 0,
+    "vortex_bytes": 0,
+    "sample_paths": [],
+    "memory_after_ingest": {
+      "current_mb": 46,
+      "anon_mb": 44,
+      "file_mb": 0
+    },
+    "datasets": [
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+        "name": "nation",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+        "name": "region",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+        "name": "part",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+        "name": "supplier",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+        "name": "partsupp",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+        "name": "customer",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "vector_search": "unsupported",
+          "search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+        "name": "orders",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      },
+      {
+        "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+        "name": "lineitem",
+        "replication_enabled": false,
+        "acceleration_enabled": false,
+        "status": "Ready",
+        "properties": {
+          "search": "unsupported",
+          "vector_search": "unsupported"
+        }
+      }
+    ],
+    "ok": true,
+    "step_s": 1.27
+  },
+  "queries_direct_iceberg": {
+    "ok": false,
+    "total_median_s": 5.62,
+    "queries": {
+      "q1": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": false,
+        "first_s": 0.349,
+        "median_s": 0.346,
+        "cpu_s": 0.75,
+        "peak_mb": 162
+      },
+      "q2": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.184,
+        "median_s": 0.184,
+        "cpu_s": 0.22,
+        "peak_mb": 162
+      },
+      "q3": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.228,
+        "median_s": 0.218,
+        "cpu_s": 0.42,
+        "peak_mb": 193
+      },
+      "q4": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.138,
+        "median_s": 0.129,
+        "cpu_s": 0.21,
+        "peak_mb": 195
+      },
+      "q5": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.275,
+        "median_s": 0.273,
+        "cpu_s": 0.53,
+        "peak_mb": 219
+      },
+      "q6": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.113,
+        "median_s": 0.123,
+        "cpu_s": 0.21,
+        "peak_mb": 220
+      },
+      "q7": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.245,
+        "median_s": 0.236,
+        "cpu_s": 0.45,
+        "peak_mb": 227
+      },
+      "q8": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": false,
+        "first_s": 0.307,
+        "median_s": 0.302,
+        "cpu_s": 0.52,
+        "peak_mb": 253
+      },
+      "q9": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.403,
+        "median_s": 0.378,
+        "cpu_s": 0.77,
+        "peak_mb": 292
+      },
+      "q10": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.327,
+        "median_s": 0.313,
+        "cpu_s": 0.6,
+        "peak_mb": 288
+      },
+      "q11": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.161,
+        "median_s": 0.15,
+        "cpu_s": 0.21,
+        "peak_mb": 285
+      },
+      "q12": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.203,
+        "median_s": 0.197,
+        "cpu_s": 0.41,
+        "peak_mb": 356
+      },
+      "q13": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.309,
+        "median_s": 0.316,
+        "cpu_s": 0.51,
+        "peak_mb": 363
+      },
+      "q14": {
+        "match": false,
+        "match_loose": false,
+        "match_within_1e-6": true,
+        "first_s": 0.13,
+        "median_s": 0.139,
+        "cpu_s": 0.25,
+        "peak_mb": 366
+      },
+      "q15": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.244,
+        "median_s": 0.231,
+        "cpu_s": 0.43,
+        "peak_mb": 381
+      },
+      "q16": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.149,
+        "median_s": 0.139,
+        "cpu_s": 0.11,
+        "peak_mb": 377
+      },
+      "q17": {
+        "match": false,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.435,
+        "median_s": 0.401,
+        "cpu_s": 0.91,
+        "peak_mb": 621
+      },
+      "q18": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.602,
+        "median_s": 0.585,
+        "cpu_s": 1.45,
+        "peak_mb": 1299
+      },
+      "q19": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.295,
+        "median_s": 0.276,
+        "cpu_s": 0.55,
+        "peak_mb": 1315
+      },
+      "q20": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.19,
+        "median_s": 0.213,
+        "cpu_s": 0.38,
+        "peak_mb": 1308
+      },
+      "q21": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.403,
+        "median_s": 0.386,
+        "cpu_s": 0.78,
+        "peak_mb": 1308
+      },
+      "q22": {
+        "match": true,
+        "match_loose": true,
+        "match_within_1e-6": true,
+        "first_s": 0.083,
+        "median_s": 0.08,
+        "cpu_s": 0.1,
+        "peak_mb": 1307
+      }
+    },
+    "errors": [],
+    "mismatches_beyond_1e-6": [
+      "q1",
+      "q8"
+    ],
+    "not_exact": [
+      "q1",
+      "q8",
+      "q14",
+      "q17"
+    ],
+    "step_s": 17.17
+  },
+  "memory_after_queries_direct": {
+    "current_mb": 1307,
+    "anon_mb": 1302,
+    "file_mb": 0
+  },
+  "freshness": {
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/fresh",
+          "name": "f_direct",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/fresh",
+          "name": "f_full10",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "refresh_check_interval": "10s"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/fresh",
+          "name": "f_append10",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "append",
+            "refresh_check_interval": "10s"
+          },
+          "time_column": "ts",
+          "time_format": "timestamptz"
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/fresh",
+          "name": "f_manual",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full"
+          }
+        }
+      ]
+    },
+    "insert_500_rows": {
+      "f_direct": 0.04,
+      "f_full10": 9.24,
+      "f_append10": 9.25,
+      "f_manual": null,
+      "f_manual_saw": 1000
+    },
+    "insert_500_rows_manual_after_api": {
+      "manual_refresh_api": {
+        "status": 201,
+        "body": "{\"message\":\"Dataset refresh triggered for f_manual.\"}"
+      },
+      "f_full10": 0.01,
+      "f_direct": 0.04,
+      "f_append10": 0.04,
+      "f_manual": 0.54
+    },
+    "delete_100_rows": {
+      "f_direct": 0.03,
+      "f_full10": 8.21,
+      "f_manual": null,
+      "f_manual_saw": 1500,
+      "f_append10": null,
+      "f_append10_saw": 1500
+    },
+    "update_200_rows": {
+      "f_direct": 0.06,
+      "f_full10": 8.28,
+      "f_manual": null,
+      "f_manual_saw": 0,
+      "f_append10": null,
+      "f_append10_saw": 0
+    },
+    "final_counts": {
+      "f_direct": [
+        [
+          1400,
+          1400
+        ]
+      ],
+      "f_full10": [
+        [
+          1400,
+          1400
+        ]
+      ],
+      "f_append10": [
+        [
+          1500,
+          1500
+        ]
+      ],
+      "f_manual": [
+        [
+          1500,
+          1500
+        ]
+      ]
+    },
+    "ok": true,
+    "step_s": 454.48
+  },
+  "writes_on_vortex_copies": {
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/wt",
+          "name": "wt_through",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "refresh_check_interval": "10s"
+          },
+          "access": "read_write"
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/vx/tables/wt",
+          "name": "wt_vortex_only",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "write_mode": "acceleration",
+            "primary_key": "o_orderkey"
+          },
+          "access": "read_write"
+        }
+      ]
+    },
+    "write_through_insert": {
+      "ok": true,
+      "s": 0.043,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "then": {
+        "spark_count": 1500001,
+        "copy_visible_after_s": 9.62
+      }
+    },
+    "write_through_update": {
+      "ok": false,
+      "s": 0.004,
+      "error": "INVALID_ARGUMENT: [FlightSQL] Unsupported Query. UPDATE not supported for Base table (InvalidArgument; DoGet: endpoint 0: [])",
+      "then": "nstructions sleep furiously among "
+    },
+    "write_through_delete": {
+      "ok": true,
+      "s": 0.071,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ],
+      "then": 1500000
+    },
+    "write_vx_insert": {
+      "ok": true,
+      "s": 0.498,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ]
+    },
+    "write_vx_update": {
+      "ok": true,
+      "s": 0.38,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ]
+    },
+    "write_vx_delete": {
+      "ok": true,
+      "s": 0.293,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ]
+    },
+    "write_vx_merge": {
+      "ok": false,
+      "s": 0.001,
+      "error": "INVALID_ARGUMENT: [FlightSQL] Operation is not allowed: MergeInto (InvalidArgument; Prepare)"
+    },
+    "write_vx_bulk_update_1_5m": {
+      "ok": true,
+      "s": 5.903,
+      "names": [
+        "count"
+      ],
+      "types": [
+        "uint64"
+      ]
+    },
+    "vx_agg": {
+      "ok": true,
+      "s": 0.416,
+      "rows": [
+        [
+          1285715,
+          116884,
+          0
+        ]
+      ],
+      "names": [
+        "count(*)",
+        "sum(CASE WHEN wt_vortex_only.o_comment = Utf8(\"u\") THEN Int64(1) ELSE Int64(0) END)",
+        "sum(CASE WHEN wt_vortex_only.o_comment = Utf8(\"vortex only\") THEN Int64(1) ELSE Int64(0) END)"
+      ],
+      "types": [
+        "int64",
+        "int64",
+        "int64"
+      ]
+    },
+    "spark_count_after_vortex_only_writes": 1500000,
+    "ok": true,
+    "step_s": 23.88
+  },
+  "datalake_tier_on_s3": {
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "append",
+            "primary_key": "o_orderkey",
+            "params": {
+              "cayenne_datalake_location": "s3://raw/cayenne-datalake/orders",
+              "cayenne_datalake_s3_auth": "key",
+              "cayenne_datalake_s3_key": "admin",
+              "cayenne_datalake_s3_secret": "password",
+              "cayenne_datalake_s3_region": "us-east-1",
+              "cayenne_datalake_s3_endpoint": "http://minio:9000",
+              "cayenne_datalake_s3_allow_http": "true",
+              "cayenne_datalake_warm_max_bytes": "1048576",
+              "cayenne_datalake_tiering_check_interval_ms": "5000"
+            }
+          },
+          "time_column": "o_orderdate",
+          "time_format": "date"
+        }
+      ]
+    },
+    "ready_s": 2.26,
+    "s3_objects_after_s": 5.2,
+    "s3_objects": 1,
+    "s3_vortex_objects": [
+      "cayenne-datalake/orders/orders-01a23df6-f4d2-77c2-ba5b-c165946e2fa7/data/01a23df7-085f-7ce1-ab36-af0542816d57/01a23df7086d7b53a849090ad195afcf_00000.vortex"
+    ],
+    "s3_bytes": 44356084,
+    "local_bytes": 49711813,
+    "count": [
+      [
+        1500000,
+        "226829306447.46"
+      ]
+    ],
+    "agg_query_median_s": 0.02,
+    "log_datalake_lines": [
+      "2026-12-03T22:12:04.416192Z  WARN accelerator_cayenne: Dataset 'orders': auto-resolved cayenne_deletion_mode to 'key' (the datalake tier requires key-based deletes).",
+      "2026-12-03T22:12:04.416281Z  INFO spiced::acceleration::cayenne: Cayenne auto-tuned config: pk_keyset_cache=Some(384)MB, target_file_size=256MB, upload_concurrency=4, write_concurrency_override=None, sort_columns=[], compression_strategy=Btrblocks, delta_encoding=auto, pk_conflict_detection=auto, deletion_mode=key (auto: datalake tier), compaction_trigger_files=8, compaction_trigger_protected_snapshots=8, compaction_trigger_snapshot_age_ms=300000, compaction_max_levels=3, compaction_max_files_per_pick=32, compaction_background_interval_ms=30000, inline_max_rows=0, inline_max_bytes=0, inline_max_buffer_bytes=0, inline_flush_max_rows=10000, inline_flush_max_segments=64, inline_flush_max_bytes=8388608, cdc_durability=file, cdc_mem_tier_max_bytes=268435456, cdc_mem_tier_min_flush_bytes=33554432 table=orders cores=4 total_mem_mib=12288 data_storage=local_ssd metastore_storage=local_ssd metastore_dir=/app/.spice/data/metadata runtime_footer_cache_mb=None tuning=\"auto\" inferred_row_count=None inferred_table_bytes=None inferred_schema_present=false has_primary_key=true is_upsert=true",
+      "2026-12-03T22:12:09.438517Z  INFO cayenne::compaction: Moving warm-tier data to the datalake (Hilbert clustered) table=\"orders\" source_tier=\"warm\" target_tier=\"datalake\" clustering=\"hilbert\" warm_bytes=47260568 warm_files=4",
+      "2026-12-03T22:12:10.517618Z  INFO cayenne::compaction: Moved warm-tier data to the datalake table=\"orders\" source_tier=\"warm\" target_tier=\"datalake\" datalake_rewrite_selectivity=n/a (first move, no existing datalake files) warm_files=4 warm_bytes=47260568 rewritten_datalake_files=0 carried_datalake_files=0 written_files=1 written_bytes=44356084 total_rows=1500000 duration_ms=1079"
+    ],
+    "ok": true,
+    "step_s": 28.26
+  }
+}

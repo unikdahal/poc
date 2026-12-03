@@ -45,18 +45,41 @@ def cluster_pod(ns: str, run: str) -> dict:
     return sp.pod(datasets=ds, runtime={"state": {"location": f"s3://raw/spice-state/{run}/", "params": STATE}})
 
 
+CERTS = sp.SPICE_DIR / "certs"
+
+
+def make_certs() -> None:
+    """One CA and one node certificate valid for every node name (mTLS between cluster nodes).
+
+    Executors refuse to start without mTLS or API-key auth: "Executor Flight server requires either
+    API key auth or cluster mTLS"."""
+    if (CERTS / "node.pem").exists():
+        return
+    CERTS.mkdir(parents=True, exist_ok=True)
+    san = ",".join(f"DNS:{n}" for n in NODES) + ",DNS:localhost,IP:127.0.0.1"
+    sh(f"cd {CERTS} && openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 3 -subj /CN=poc-ca "
+       f"&& openssl req -newkey rsa:2048 -nodes -keyout node.key -out node.csr -subj /CN=spice-node "
+       f"&& printf 'subjectAltName={san}\\nextendedKeyUsage=serverAuth,clientAuth\\n' > ext.cnf "
+       f"&& openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out node.pem -days 3 -extfile ext.cnf "
+       f"&& chmod a+r *")
+
+
 def args_for(name: str, n: dict) -> list[str]:
     a = ["--http", "0.0.0.0:8090", "--flight", "0.0.0.0:50051", "--node-bind-address", "0.0.0.0:50052",
-         "--node-advertise-address", name, "--allow-insecure-connections"]
+         "--node-advertise-address", name, "--node-mtls-ca-certificate-file", "/app/certs/ca.pem",
+         "--node-mtls-certificate-file", "/app/certs/node.pem", "--node-mtls-key-file", "/app/certs/node.key"]
     if n["role"] == "scheduler":
         return a + ["--role", "scheduler"]
-    return a + ["--role", "executor", "--scheduler-address", "http://spice-s1:50052"]
+    return a + ["--role", "executor", "--scheduler-address", "https://spice-s1:50052"]
 
 
-def start_node(name: str, pod: dict, ready=True) -> dict:
+def start_node(name: str, pod: dict, ready=False) -> dict:
+    make_certs()
     n = NODES[name]
-    return sp.start_spice(name, pod, flight=n["flight"], http=n["http"], cpus=n["cpus"], memory=n["memory"],
-                          args=args_for(name, n), ready=ready, ready_timeout=1200)
+    r = sp.start_spice(name, pod, flight=n["flight"], http=n["http"], cpus=n["cpus"], memory=n["memory"],
+                       args=args_for(name, n), ready=False,
+                       pre_start=lambda d: sh(f"mkdir -p {d}/certs && cp {CERTS}/ca.pem {CERTS}/node.pem {CERTS}/node.key {d}/certs/"))
+    return r
 
 
 def up(ns: str) -> dict:
@@ -65,12 +88,22 @@ def up(ns: str) -> dict:
     out = {"spicepod": pod}
     for name in NODES:
         stop_container(name)
+    t0 = time.time()
     for name in ("spice-s1", "spice-s2", "spice-e1", "spice-e2"):
         try:
             out[name] = start_node(name, pod)
         except Exception as e:  # noqa: BLE001
             out[name] = {"error": sp.err(e), "logs": sp.logs(name, 80)[-4000:]}
-    time.sleep(10)
+    for name in ("spice-s1", "spice-s2"):
+        try:
+            out[f"{name}_ready_s"] = round(sp.wait_ready(NODES[name]["http"], 900, name), 1)
+        except Exception as e:  # noqa: BLE001
+            out[f"{name}_ready_error"] = sp.err(e)
+    out["cluster_ready_s"] = round(time.time() - t0, 1)
+    out["executors_running"] = {n: sp.state(n) for n in ("spice-e1", "spice-e2")}
+    out["executor_log_errors"] = {n: [l[:300] for l in sp.logs(n, 300).splitlines() if " ERROR " in l][-5:]
+                                  for n in ("spice-e1", "spice-e2")}
+    out["node_started_at"] = time.time()
     out["membership_log"] = [l for l in sp.logs("spice-s1", 500).splitlines()
                              if any(k in l.lower() for k in ("executor", "register", "scheduler"))][-20:]
     out["state_objects"] = state_objects(run)
@@ -343,6 +376,23 @@ def vortex_async() -> dict:
             "vortex_files_by_node": where}
 
 
+def token_check(started) -> dict:
+    """Polaris issues 1-hour tokens; an earlier run saw 401 'Failed to verify the token' after ~1 h."""
+    if started and time.time() - started < 3800:
+        time.sleep(3800 - (time.time() - started))  # past one token lifetime
+    out = {"node_uptime_s": round(time.time() - started) if started else None}
+    for port, name in ((50081, "spice-s2"), (50051, "spice-s1")):
+        if not sp.running(name):
+            continue
+        try:
+            g = sp.flight(port, tries=5)
+            out[name] = g.try_rows("SELECT count(*) FROM orders")
+            g.close()
+        except Exception as e:  # noqa: BLE001
+            out[name] = sp.err(e)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sf", default="10")
@@ -361,6 +411,7 @@ def main():
     st.res["e2_restart_2"] = start_node("spice-e2", st.res[f"up_sf{a.sf}"]["pod"])
     time.sleep(15)
     st.run("kill_scheduler_during_async", kill_scheduler_async)
+    st.run("polaris_token_after_long_uptime", token_check, st.res[f"up_sf{a.sf}"].get("node_started_at"))
     st.save()
 
 

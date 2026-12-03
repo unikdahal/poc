@@ -100,7 +100,7 @@ def pod(datasets: list | None = None, catalogs: list | None = None, runtime: dic
 def start_spice(name: str, spicepod: dict, flight: int = 50051, http: int = 8090, cpus: str | None = "4",
                 memory: str | None = "12g", args: list[str] | None = None, ready: bool = True,
                 ready_timeout: float = 3600, keep_data: bool = False, extra_ports: list[str] | None = None,
-                env: dict | None = None) -> dict:
+                env: dict | None = None, pre_start=None) -> dict:
     """Start spiced in a container. Returns timings: port open, ready (all datasets loaded)."""
     stop_container(name)
     d = SPICE_DIR / name
@@ -109,6 +109,8 @@ def start_spice(name: str, spicepod: dict, flight: int = 50051, http: int = 8090
     d.mkdir(parents=True, exist_ok=True)
     (d / "spicepod.yaml").write_text(yaml.safe_dump(spicepod, sort_keys=False))
     # the image runs as a non-root user: it must be able to create .spice/ (lock, data, metastore)
+    if pre_start:
+        pre_start(d)
     sh(f"sudo chmod -R a+rwX {d}", check=False)
     limits = (f"--cpus {cpus} " if cpus else "") + (f"--memory {memory} " if memory else "")
     ports = f"-p {flight}:50051 -p {http}:8090 " + " ".join(f"-p {p}" for p in (extra_ports or []))

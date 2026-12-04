@@ -1,0 +1,16 @@
+2026-12-04T00:09:20.015365Z  INFO spiced: Starting runtime v2.4.3+models
+2026-12-04T00:09:20.015918Z  INFO spiced: Starting as a cluster executor, without a Spicepod. The runtime will initialize its components upon joining the cluster.
+2026-12-04T00:09:20.016239Z  INFO cpu_budget: CPU budget: 2 cores (source: cgroup CPU limit; host reports 2, declared CPU request unset, cgroup share weight 100, cgroup limit 2 cores) → 2 main worker threads, 1 per dedicated runtime pool, 2 target partitions
+2026-12-04T00:09:20.016278Z  INFO cpu_budget: CPU budget derived sizing: main_runtime_worker_threads=2, dedicated_runtime_worker_threads=1, target_partitions=2, scan_split_concurrency=2, vortex_parallelism=2, max_concurrent_queries=8, cayenne_encode_permits=1, cayenne_write_concurrency_ceiling=2, cayenne_compaction_permits=2, cayenne_upload_concurrency=2, cayenne_max_concurrent_file_scans=2, metastore_pool_connections=2, embedding_pool_threads=2, duckdb_threads=2, cluster_executor_concurrent_tasks=2
+2026-12-04T00:09:20.017812Z  INFO runtime::cluster::pki: Cluster mTLS configured with CA CN=poc-ca and node certificate CN spice-node
+2026-12-04T00:09:20.019882Z  INFO runtime::init::caching: Initialized sql results cache; max size: 128.00 MiB, item ttl: 1s, hashing algorithm: XXH3, encoding: none
+2026-12-04T00:09:20.019947Z  INFO runtime::init::caching: Initialized search results cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-04T00:09:20.019959Z  INFO runtime::init::caching: Initialized embeddings cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-04T00:09:20.020042Z  INFO runtime_resources: Memory budgets sized from the cgroup memory limit: 5368709120 bytes (host total: 16463380480 bytes)
+2026-12-04T00:09:20.020146Z  INFO runtime::datafusion::builder: runtime.query.max_concurrent_queries not set; sized from the CPU budget max_concurrent_queries=8
+2026-12-04T00:09:20.020229Z  INFO runtime::datafusion::builder: runtime.query.target_partitions not set; sized from the CPU budget target_partitions=2
+2026-12-04T00:09:20.020240Z  INFO runtime::datafusion::builder: runtime.query.eager_aggregation not set; defaulting to spiced default eager_aggregation=true
+2026-12-04T00:09:20.022432Z  INFO runtime::init::task_history: Task history enabled: retention_period=28800s, retention_check_interval=900s
+2026-12-04T00:09:20.024926Z  INFO runtime: Shutdown initiated; waiting up to 30s for connections to drain
+2026-12-04T00:09:20.028751Z ERROR spiced: Unable to start Spice Runtime servers: Failed to start or register Ballista executor: Unable to connect to scheduler cluster service at https://spice-s1:50052/: transport error
+2026-12-04T00:09:20.028846Z  INFO spiced: Goodbye!

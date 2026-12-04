@@ -1,0 +1,87 @@
+2026-12-03T23:54:46.517941Z  INFO spiced: Starting runtime v2.4.3+models
+2026-12-03T23:54:46.521166Z  INFO cpu_budget: CPU budget: 1 core (source: cgroup CPU limit; host reports 1, declared CPU request unset, cgroup share weight 100, cgroup limit 1 core) → 1 main worker threads, 1 per dedicated runtime pool, 1 target partitions
+2026-12-03T23:54:46.521348Z  INFO cpu_budget: CPU budget derived sizing: main_runtime_worker_threads=1, dedicated_runtime_worker_threads=1, target_partitions=1, scan_split_concurrency=1, vortex_parallelism=1, max_concurrent_queries=4, cayenne_encode_permits=1, cayenne_write_concurrency_ceiling=1, cayenne_compaction_permits=1, cayenne_upload_concurrency=1, cayenne_max_concurrent_file_scans=1, metastore_pool_connections=2, embedding_pool_threads=1, duckdb_threads=1, cluster_executor_concurrent_tasks=1
+2026-12-03T23:54:46.521928Z  INFO runtime::cluster::pki: Cluster mTLS configured with CA CN=poc-ca and node certificate CN spice-node
+2026-12-03T23:54:46.524244Z  INFO runtime::builder: Vortex segment cache installed: 256 MB shared across all Cayenne tables
+2026-12-03T23:54:46.524355Z  INFO runtime::builder: Cayenne compaction memory pool not reserved: no acceleration can compact into it (needs a file acceleration mode, and a refresh_mode other than full — a whole-table replace leaves nothing to consolidate). Compaction, where it runs, accounts against the query pool instead.
+2026-12-03T23:54:46.524618Z  INFO runtime::init::caching: Initialized search results cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T23:54:46.524676Z  INFO runtime::init::caching: Initialized embeddings cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T23:54:46.524824Z  INFO runtime_resources: Memory budgets sized from the cgroup memory limit: 3221225472 bytes (host total: 16463380480 bytes)
+2026-12-03T23:54:46.543298Z  INFO runtime::datafusion::builder: runtime.query.max_concurrent_queries not set; sized from the CPU budget max_concurrent_queries=4
+2026-12-03T23:54:46.543594Z  INFO runtime::datafusion::builder: Cayenne acceleration is active but runtime.query.temp_directory is unset: large analytical queries spill to the OS temp directory. If your data is on a separate volume (e.g. EBS) and the root volume is small, set runtime.query.temp_directory to a path with ample free space so large queries can spill instead of failing.
+2026-12-03T23:54:46.543623Z  INFO runtime::datafusion::builder: runtime.query.target_partitions not set; sized from the CPU budget target_partitions=1
+2026-12-03T23:54:46.543637Z  INFO runtime::datafusion::builder: runtime.query.eager_aggregation not set; defaulting to spiced default eager_aggregation=true
+2026-12-03T23:54:46.545278Z  INFO runtime::datafusion: Cayenne global encode-concurrency budget active (caps aggregate write-encode shards across all tables) encode_budget=1
+2026-12-03T23:54:46.545383Z  INFO runtime::datafusion: Cayenne adaptive query-admission throttle active (controller sheds concurrent queries when CDC is behind its freshness/lag SLO under CPU contention) max_concurrent_queries=4
+2026-12-03T23:54:46.545427Z  INFO runtime::datafusion: Cayenne dynamic-tuning memory budget active (cgroup-aware) memory_budget=3221225472
+2026-12-03T23:54:46.545431Z  INFO runtime::datafusion: Cayenne global PK keyset byte budget active (bounds the SUM of per-table keyset caches, which are sized independently) pk_keyset_budget_bytes=201326592 total_memory=3221225472
+2026-12-03T23:54:46.561291Z  INFO runtime::cluster: Scheduler using shared object-store job state state_location=s3://raw/spice-state/tpch_sf10-1796342085/
+2026-12-03T23:54:46.576594Z  INFO runtime::cluster: Starting Ballista scheduler on 0.0.0.0:50052 (shuffle_format=arrow_ipc, shuffle_location=disk (temp_directory))
+2026-12-03T23:54:46.576649Z  INFO ballista_scheduler::scheduler_process: Starting Scheduler grpc server with task scheduling policy of PullStaged
+2026-12-03T23:54:46.576765Z  INFO ballista_scheduler::scheduler_server: Scheduler id: a1540a68-4c4f-4dd9-940e-5b190d4cb07a
+2026-12-03T23:54:46.576782Z  INFO ballista_scheduler::scheduler_server: Scheduler callback endpoint: localhost:50052
+2026-12-03T23:54:46.576802Z  INFO ballista_scheduler::scheduler_server::query_stage_scheduler: Starting QueryStageScheduler
+2026-12-03T23:54:46.576893Z  INFO runtime::cluster::partition::startup: Initializing partition metadata for accelerated tables table_count=1
+2026-12-03T23:54:46.577040Z  INFO ballista_core::event_loop: Starting the event loop query_stage
+2026-12-03T23:54:46.577110Z  INFO runtime::cluster::servers: Cluster mTLS enabled for internal cluster server
+2026-12-03T23:54:46.577194Z  INFO runtime::cluster::servers: Spice Runtime internal cluster server listening on 0.0.0.0:50052
+2026-12-03T23:54:46.577252Z  INFO runtime::init::task_history: Task history enabled: retention_period=28800s, retention_check_interval=900s
+2026-12-03T23:54:46.628690Z  INFO runtime::state_location: Shared state location 's3://raw/spice-state/tpch_sf10-1796342085/' enforces conditional writes and holds state for the cluster scheduler.
+2026-12-03T23:54:46.630634Z  INFO runtime::init::dataset: Loading datasets: 9 tasks dispatched, 0 skipped at accelerator init (of 9 total; localpod datasets may be chained).
+2026-12-03T23:54:46.630877Z  INFO runtime::init::dataset: Dataset customer initializing...
+2026-12-03T23:54:46.631249Z  INFO runtime::init::dataset: Dataset part initializing...
+2026-12-03T23:54:46.631343Z  INFO runtime::init::dataset: Dataset region initializing...
+2026-12-03T23:54:46.631432Z  INFO runtime::init::dataset: Dataset lineitem initializing...
+2026-12-03T23:54:46.631547Z  INFO runtime::init::dataset: Dataset orders initializing...
+2026-12-03T23:54:46.631662Z  INFO runtime::init::dataset: Dataset nation initializing...
+2026-12-03T23:54:46.631765Z  INFO runtime::init::dataset: Dataset orders_vx initializing...
+2026-12-03T23:54:46.631804Z  INFO runtime::init::dataset: Dataset partsupp initializing...
+2026-12-03T23:54:46.631952Z  INFO runtime::init::dataset: Dataset supplier initializing...
+2026-12-03T23:54:46.632126Z  INFO runtime_cluster::service: Adding new partitions table=orders_vx count=5
+2026-12-03T23:54:46.636286Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.646441Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.656549Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.675494Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.689926Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.701947Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.715066Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.727699Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.741970Z  INFO runtime::cluster::partition::startup: Initializing partition metadata for accelerated tables table_count=1
+2026-12-03T23:54:46.757107Z  INFO runtime::cluster::scheduler_registry: Initialized async SQL jobs API with state location: s3://raw/spice-state/tpch_sf10-1796342085/
+2026-12-03T23:54:46.757514Z  INFO runtime::flight: Spice Runtime Flight listening on 0.0.0.0:50051
+2026-12-03T23:54:46.758027Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://localhost"
+2026-12-03T23:54:46.758062Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://127.0.0.1"
+2026-12-03T23:54:46.758071Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="http://[::1]"
+2026-12-03T23:54:46.758079Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://localhost"
+2026-12-03T23:54:46.758081Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://127.0.0.1"
+2026-12-03T23:54:46.758083Z  WARN rmcp::transport::streamable_http_server::tower: allowed origin without a port matches any port; a future release will match only the scheme default port. Use `:*` or an explicit port instead allowed_origin="https://[::1]"
+2026-12-03T23:54:46.758494Z  INFO runtime::http: Spice Runtime HTTP listening on 0.0.0.0:8090
+2026-12-03T23:54:46.763591Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:46.779816Z  INFO runtime::cluster::partition::scheduler_task: Deferring first partition assignment cycle to let executors connect delay_ms=30000
+2026-12-03T23:54:46.796584Z  INFO runtime::cluster::scheduler_registry: Scheduler membership updated; added=2, removed=0
+2026-12-03T23:54:46.801037Z  INFO runtime::init::dataset: Dataset supplier registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/supplier). duration_ms=0
+2026-12-03T23:54:46.811708Z  INFO runtime::init::dataset: Dataset orders registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders). duration_ms=0
+2026-12-03T23:54:46.812989Z  INFO runtime::init::dataset: Dataset partsupp registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/partsupp). duration_ms=0
+2026-12-03T23:54:46.814659Z  INFO runtime::init::dataset: Dataset lineitem registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/lineitem). duration_ms=0
+2026-12-03T23:54:46.815956Z  INFO runtime::init::dataset: Dataset part registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/part). duration_ms=0
+2026-12-03T23:54:46.816512Z  INFO runtime::init::dataset: Dataset customer registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/customer). duration_ms=0
+2026-12-03T23:54:46.818523Z  INFO runtime::init::dataset: Dataset nation registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/nation). duration_ms=0
+2026-12-03T23:54:46.822862Z  INFO runtime::init::dataset: Dataset region registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/region). duration_ms=0
+2026-12-03T23:54:46.839987Z  INFO spiced::acceleration::cayenne: Cayenne auto-tuned config: pk_keyset_cache=Some(256)MB, target_file_size=256MB, upload_concurrency=1, write_concurrency_override=None, sort_columns=[], compression_strategy=Btrblocks, delta_encoding=auto, pk_conflict_detection=auto, deletion_mode=position (no primary key), compaction_trigger_files=8, compaction_trigger_protected_snapshots=8, compaction_trigger_snapshot_age_ms=300000, compaction_max_levels=3, compaction_max_files_per_pick=32, compaction_background_interval_ms=0, inline_max_rows=1024, inline_max_bytes=1048576, inline_max_buffer_bytes=4194304, inline_flush_max_rows=10000, inline_flush_max_segments=64, inline_flush_max_bytes=8388608, cdc_durability=file, cdc_mem_tier_max_bytes=268435456, cdc_mem_tier_min_flush_bytes=33554432 table=orders_vx cores=1 total_mem_mib=3072 data_storage=local_ssd metastore_storage=local_ssd metastore_dir=/app/.spice/data/metadata runtime_footer_cache_mb=None tuning="auto" inferred_row_count=None inferred_table_bytes=None inferred_schema_present=false has_primary_key=false is_upsert=false
+2026-12-03T23:54:46.848326Z  INFO runtime::init::dataset: Dataset orders_vx registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders), acceleration (cayenne:file). duration_ms=19
+2026-12-03T23:54:57.578075Z  INFO runtime::cluster: Cluster executor slots updated executor_count=2 total_slots=4
+2026-12-03T23:55:16.632023Z  INFO runtime::init::dataset: Dataset load summary (after 30s): 9/10 ready, 0 unhealthy, 1 still initializing.
+2026-12-03T23:55:31.876192Z  INFO runtime::cluster::service: All assigned partitions loaded; marking dataset Ready table=spice.public.orders_vx
+2026-12-03T23:55:31.931457Z  INFO runtime: All components are loaded. Spice runtime is ready!
+2026-12-03T23:55:46.633551Z  INFO runtime::init::dataset: Dataset load summary (after 60s): 10/10 ready, 0 unhealthy, 0 still initializing.
+2026-12-03T23:57:16.587840Z  WARN ballista_scheduler::scheduler_server: ACTIVE executor spice-e1 heartbeat timed out after 30s
+2026-12-03T23:57:16.589254Z  INFO ballista_scheduler::state::executor_manager: Removing executor spice-e1: Some("ACTIVE executor spice-e1 heartbeat timed out after 30s")
+2026-12-03T23:57:16.589929Z  WARN ballista_scheduler::state::executor_manager: Executor is already dead, failed to connect to Executor spice-e1
+2026-12-03T23:57:17.577584Z  INFO runtime::cluster: Cluster executor slots updated executor_count=1 total_slots=2
+2026-12-04T00:08:31.793208Z  INFO runtime::cluster::scheduler_registry: Scheduler membership updated; added=0, removed=1
+2026-12-04T00:08:42.331074Z  INFO runtime::cluster::reaper: Reaped stale scheduler scheduler_id=spice-s1 instance_id=01a23e54-fae7-7b73-845c-9b38b2c76ecf
+2026-12-04T00:08:42.331104Z  INFO runtime::cluster::scheduler_registry: Reaper tick evicted=["spice-s1"] skipped=[]
+2026-12-04T00:09:46.647251Z  WARN ballista_scheduler::scheduler_server: ACTIVE executor spice-e2 heartbeat timed out after 30s
+2026-12-04T00:09:46.648601Z  INFO ballista_scheduler::state::executor_manager: Removing executor spice-e2: Some("ACTIVE executor spice-e2 heartbeat timed out after 30s")
+2026-12-04T00:09:46.649106Z  WARN ballista_scheduler::state::executor_manager: Executor is already dead, failed to connect to Executor spice-e2
+2026-12-04T00:09:47.578781Z  INFO runtime::cluster: Cluster executor slots updated executor_count=0 total_slots=0

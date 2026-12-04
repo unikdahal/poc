@@ -1,0 +1,123 @@
+2026-12-03T23:54:46.727980Z  INFO spiced: Starting runtime v2.4.3+models
+2026-12-03T23:54:46.728772Z  INFO spiced: Starting as a cluster executor, without a Spicepod. The runtime will initialize its components upon joining the cluster.
+2026-12-03T23:54:46.729220Z  INFO cpu_budget: CPU budget: 2 cores (source: cgroup CPU limit; host reports 2, declared CPU request unset, cgroup share weight 100, cgroup limit 2 cores) → 2 main worker threads, 1 per dedicated runtime pool, 2 target partitions
+2026-12-03T23:54:46.729252Z  INFO cpu_budget: CPU budget derived sizing: main_runtime_worker_threads=2, dedicated_runtime_worker_threads=1, target_partitions=2, scan_split_concurrency=2, vortex_parallelism=2, max_concurrent_queries=8, cayenne_encode_permits=1, cayenne_write_concurrency_ceiling=2, cayenne_compaction_permits=2, cayenne_upload_concurrency=2, cayenne_max_concurrent_file_scans=2, metastore_pool_connections=2, embedding_pool_threads=2, duckdb_threads=2, cluster_executor_concurrent_tasks=2
+2026-12-03T23:54:46.729916Z  INFO runtime::cluster::pki: Cluster mTLS configured with CA CN=poc-ca and node certificate CN spice-node
+2026-12-03T23:54:46.733111Z  INFO runtime::init::caching: Initialized sql results cache; max size: 128.00 MiB, item ttl: 1s, hashing algorithm: XXH3, encoding: none
+2026-12-03T23:54:46.733186Z  INFO runtime::init::caching: Initialized search results cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T23:54:46.733196Z  INFO runtime::init::caching: Initialized embeddings cache; max size: 128.00 MiB, item ttl: 1s, shards: 16
+2026-12-03T23:54:46.733359Z  INFO runtime_resources: Memory budgets sized from the cgroup memory limit: 5368709120 bytes (host total: 16463380480 bytes)
+2026-12-03T23:54:46.733516Z  INFO runtime::datafusion::builder: runtime.query.max_concurrent_queries not set; sized from the CPU budget max_concurrent_queries=8
+2026-12-03T23:54:46.733631Z  INFO runtime::datafusion::builder: runtime.query.target_partitions not set; sized from the CPU budget target_partitions=2
+2026-12-03T23:54:46.733636Z  INFO runtime::datafusion::builder: runtime.query.eager_aggregation not set; defaulting to spiced default eager_aggregation=true
+2026-12-03T23:54:46.741587Z  INFO runtime::init::task_history: Task history enabled: retention_period=28800s, retention_check_interval=900s
+2026-12-03T23:54:46.873663Z  INFO runtime::cluster: Scheduler membership: ["spice-s1:50052"]
+2026-12-03T23:54:46.874883Z  INFO runtime::cluster: Executor shuffle configuration: shuffle_format=arrow_ipc, shuffle_location=disk (temp_directory), work_dir=/app/tmp
+2026-12-03T23:54:46.875137Z  INFO runtime::http: Spice Runtime HTTP health endpoint listening on 0.0.0.0:8090
+2026-12-03T23:54:46.875161Z  INFO runtime::cluster::servers: Cluster mTLS enabled for executor flight server
+2026-12-03T23:54:46.877650Z  INFO runtime::cluster::servers: Spice Runtime executor Flight listening on 172.18.0.6:50052
+2026-12-03T23:54:46.880016Z  INFO ballista_executor::execution_loop: Starting poll work loop with scheduler
+2026-12-03T23:54:51.892147Z  INFO runtime::init::dataset: Loading datasets: 9 tasks dispatched, 0 skipped at accelerator init (of 9 total; localpod datasets may be chained).
+2026-12-03T23:54:51.892157Z  INFO runtime::init::dataset: Dataset lineitem initializing...
+2026-12-03T23:54:51.892261Z  INFO runtime::init::dataset: Dataset supplier initializing...
+2026-12-03T23:54:51.892280Z  INFO runtime::init::dataset: Dataset orders initializing...
+2026-12-03T23:54:51.892300Z  INFO runtime::init::dataset: Dataset partsupp initializing...
+2026-12-03T23:54:51.892331Z  INFO runtime::init::dataset: Dataset nation initializing...
+2026-12-03T23:54:51.892386Z  INFO runtime::init::dataset: Dataset part initializing...
+2026-12-03T23:54:51.892399Z  INFO runtime::init::dataset: Dataset region initializing...
+2026-12-03T23:54:51.892425Z  INFO runtime::init::dataset: Dataset customer initializing...
+2026-12-03T23:54:51.892441Z  INFO runtime::init::dataset: Dataset orders_vx initializing...
+2026-12-03T23:54:51.899531Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.899531Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.912238Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.913099Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.925178Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.926055Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.938588Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.940280Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.953403Z  WARN iceberg_catalog_rest::catalog: Inferring rest.auth.type=oauth2 from the configured OAuth properties; set it explicitly to avoid this warning
+2026-12-03T23:54:51.970440Z  INFO runtime::init::dataset: Dataset region registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/region), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.972221Z  INFO runtime::init::dataset: Dataset orders registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.972382Z  INFO runtime::init::dataset: Dataset customer registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/customer), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.975572Z  INFO runtime::init::dataset: Dataset nation registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/nation), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.976051Z  INFO runtime::init::dataset: Dataset partsupp registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/partsupp), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.977759Z  INFO runtime::init::dataset: Dataset lineitem registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/lineitem), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.979898Z  INFO runtime::init::dataset: Dataset part registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/part), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.982075Z  INFO runtime::init::dataset: Dataset supplier registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/supplier), results cache enabled. duration_ms=0
+2026-12-03T23:54:51.995854Z  INFO spiced::acceleration::cayenne: Cayenne auto-tuned config: pk_keyset_cache=Some(256)MB, target_file_size=256MB, upload_concurrency=2, write_concurrency_override=None, sort_columns=[], compression_strategy=Btrblocks, delta_encoding=auto, pk_conflict_detection=auto, deletion_mode=position (no primary key), compaction_trigger_files=8, compaction_trigger_protected_snapshots=8, compaction_trigger_snapshot_age_ms=300000, compaction_max_levels=3, compaction_max_files_per_pick=32, compaction_background_interval_ms=0, inline_max_rows=1024, inline_max_bytes=1048576, inline_max_buffer_bytes=4194304, inline_flush_max_rows=10000, inline_flush_max_segments=64, inline_flush_max_bytes=8388608, cdc_durability=file, cdc_mem_tier_max_bytes=268435456, cdc_mem_tier_min_flush_bytes=33554432 table=orders_vx cores=2 total_mem_mib=5120 data_storage=local_ssd metastore_storage=local_ssd metastore_dir=/app/.spice/data/metadata runtime_footer_cache_mb=None tuning="auto" inferred_row_count=None inferred_table_bytes=None inferred_schema_present=false has_primary_key=false is_upsert=false
+2026-12-03T23:54:52.001413Z  INFO runtime::init::dataset: Dataset orders_vx registered (iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders), acceleration (cayenne:file), results cache enabled. duration_ms=16
+2026-12-03T23:54:52.002895Z  INFO runtime_table::accelerated::refresh_task: Loading data for dataset orders_vx
+2026-12-03T23:54:52.008583Z  INFO runtime_table::accelerated::refresh_task: Loaded 0 rows for dataset orders_vx in 5ms.
+2026-12-03T23:54:52.008991Z  INFO runtime::init::dataset: Broadcast initial PartitionsLoaded for spice.public.orders_vx to 1 scheduler(s)
+2026-12-03T23:54:52.023887Z  INFO runtime::cluster: Object stores bound; opening 2 task slots
+2026-12-03T23:54:52.114701Z  INFO runtime: All components are loaded. Spice runtime is ready!
+2026-12-03T23:54:56.928711Z  INFO ballista_executor::execution_loop: Starting poll work loop with scheduler
+2026-12-03T23:54:56.928824Z  INFO runtime_cluster::outbound_broadcaster: Replayed cached PartitionsLoaded acks to connected scheduler scheduler=spice-s2:50052 count=1
+2026-12-03T23:55:16.403937Z  INFO runtime: Updated partition assignments for spice.public.orders_vx
+2026-12-03T23:55:16.404168Z  INFO runtime_table::accelerated::refresh_task: Loading data for dataset orders_vx
+2026-12-03T23:55:16.972226Z  INFO runtime: Updated partition assignments for spice.public.orders_vx
+2026-12-03T23:55:16.972453Z  INFO runtime_table::accelerated::refresh_task: Loading data for dataset orders_vx
+2026-12-03T23:55:21.893752Z  INFO runtime::init::dataset: Dataset load summary (after 30s): 10/10 ready, 0 unhealthy, 0 still initializing.
+2026-12-03T23:55:27.067880Z  INFO runtime_table::accelerated::refresh_task: Dataset orders_vx received 7,401,951 records (909.86 MiB uncompressed) in 10s, 90.99 MiB/s
+2026-12-03T23:55:27.319781Z  INFO runtime_table::accelerated::refresh_task: Loaded 7,498,542 rows (921.73 MiB) for dataset orders_vx in 10s 347ms.
+2026-12-03T23:55:37.936914Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-C3F-5C8C64/1.0/2.0]
+2026-12-03T23:55:43.078908Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-C3F-5C8C64/1.0/2.0] in 5.141379292s
+2026-12-03T23:55:45.049623Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-C3F-5C8C64/2.0/0.0]
+2026-12-03T23:55:45.050777Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-C3F-5C8C64/2.0/1.0]
+2026-12-03T23:55:45.059536Z  INFO ballista_core::execution_plans::shuffle_writer: Shuffle write for job 01A23-E55-C3F-5C8C64 stage 2 task 1 drained 1 partitions (arrow_ipc) in 0s
+2026-12-03T23:55:45.059619Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-C3F-5C8C64/2.0/1.0] in 8.50165ms
+2026-12-03T23:55:45.099840Z  INFO ballista_core::execution_plans::shuffle_writer: Shuffle write for job 01A23-E55-C3F-5C8C64 stage 2 task 0 drained 2 partitions (arrow_ipc) in 0s
+2026-12-03T23:55:45.099921Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-C3F-5C8C64/2.0/0.0] in 49.805368ms
+2026-12-03T23:55:45.257328Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-C3F-5C8C64/3.0/0.0]
+2026-12-03T23:55:45.302788Z  INFO ballista_core::execution_plans::shuffle_writer: Shuffle write for job 01A23-E55-C3F-5C8C64 stage 3 task 0 drained 1 partitions (arrow_ipc) in 0s
+2026-12-03T23:55:45.302856Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-C3F-5C8C64/3.0/0.0] in 45.267251ms
+2026-12-03T23:55:45.460280Z  INFO ballista_executor::executor_process: Remove intermediate data for job JobId("01A23-E55-C3F-5C8C64") stage 2
+2026-12-03T23:55:45.460523Z  INFO ballista_executor::executor_process: Remove intermediate data for job JobId("01A23-E55-C3F-5C8C64") stage 1
+2026-12-03T23:55:48.963838Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/2.0/1.0]
+2026-12-03T23:55:48.965043Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/1.0/1.0]
+2026-12-03T23:55:49.263080Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/1.0/1.0] in 297.660499ms
+2026-12-03T23:55:49.265623Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/1.0/3.0]
+2026-12-03T23:55:49.688558Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/1.0/3.0] in 421.869832ms
+2026-12-03T23:55:49.689667Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/4.0/0.0]
+2026-12-03T23:55:50.426243Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/2.0/1.0] in 1.462144991s
+2026-12-03T23:55:50.429744Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/4.0/2.0]
+2026-12-03T23:55:52.341971Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=2 spilled 200344496 bytes in 612 batches (1 events); triggered by: per-task buffer budget x1 (per-task buffer budget: 268435456 bytes); repart_time=27.990079ms spill_time=369.366424ms
+2026-12-03T23:55:54.060342Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=1 spilled 200963688 bytes in 616 batches (1 events); triggered by: per-task buffer budget x1 (per-task buffer budget: 268435456 bytes); repart_time=31.679448ms spill_time=408.642649ms
+2026-12-03T23:55:54.615988Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=2 spilled 200344496 bytes in 612 batches (1 events); triggered by: per-task buffer budget x1 (per-task buffer budget: 268435456 bytes); repart_time=18.055199ms spill_time=431.943895ms
+2026-12-03T23:55:55.684205Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=0 spilled 601808424 bytes in 1843 batches (3 events); triggered by: per-task buffer budget x3 (per-task buffer budget: 268435456 bytes); repart_time=57.76689ms spill_time=1.164163741s
+2026-12-03T23:55:55.861807Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/4.0/0.0] in 6.171687539s
+2026-12-03T23:55:55.920721Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=1 spilled 200972728 bytes in 616 batches (1 events); triggered by: per-task buffer budget x1 (per-task buffer budget: 268435456 bytes); repart_time=33.3285ms spill_time=412.107472ms
+2026-12-03T23:55:56.735179Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E55-EF4-797AF1 stage=4 input_partition=0 spilled 600572008 bytes in 1836 batches (3 events); triggered by: per-task buffer budget x3 (per-task buffer budget: 268435456 bytes); repart_time=59.311026ms spill_time=1.117272481s
+2026-12-03T23:55:56.917143Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/4.0/2.0] in 6.48627395s
+2026-12-03T23:55:59.481813Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E55-EF4-797AF1/5.0/0.0]
+2026-12-03T23:56:03.237947Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E55-EF4-797AF1/5.0/0.0] in 3.755553866s
+2026-12-03T23:56:03.238055Z  INFO ballista_executor: Task 0 failed: DataFusion error: Resources exhausted: Additional allocation failed for ExternalSorterMerge[0] with top memory consumers (across reservations) as:
+  ExternalSorter[0]#42(can spill: true) consumed 1217.6 MB, peak 1885.0 MB,
+  ExternalSorterMerge[3]#64(can spill: false) consumed 740.8 MB, peak 740.8 MB,
+  ExternalSorter[1]#49(can spill: true) consumed 617.5 MB, peak 845.3 MB,
+  ExternalSorterMerge[2]#57(can spill: false) consumed 550.1 MB, peak 550.1 MB,
+  ExternalSorterMerge[1]#50(can spill: false) consumed 506.9 MB, peak 506.9 MB.
+Error: Failed to allocate additional 320.0 KB for ExternalSorterMerge[0] with 255.7 MB already allocated for this reservation - 24.7 KB remain available for the total memory pool: greedy_spill_headroom(used: 4.5 GB, spillable_used: 2.4 GB, pool_size: 4.5 GB, spillable_cap: 4.2 GB)
+2026-12-03T23:56:03.410900Z  INFO ballista_executor::executor_process: Remove data for job JobId("01A23-E55-EF4-797AF1")
+2026-12-03T23:56:10.712987Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/2.0/0.0]
+2026-12-03T23:56:10.714116Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/1.0/1.0]
+2026-12-03T23:56:11.017541Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/1.0/1.0] in 294.486601ms
+2026-12-03T23:56:11.019021Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/1.0/2.0]
+2026-12-03T23:56:13.081705Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E56-443-B0B26B stage=2 input_partition=3 spilled 234893664 bytes in 400 batches (1 events); triggered by: per-task buffer budget x1 (per-task buffer budget: 268435456 bytes); repart_time=23.662687ms spill_time=527.407916ms
+2026-12-03T23:56:14.477044Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/1.0/2.0] in 3.457636099s
+2026-12-03T23:56:14.478899Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/6.0/1.0]
+2026-12-03T23:56:15.277822Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E56-443-B0B26B stage=2 input_partition=2 spilled 469123272 bytes in 800 batches (2 events); triggered by: per-task buffer budget x2 (per-task buffer budget: 268435456 bytes); repart_time=38.291222ms spill_time=952.93807ms
+2026-12-03T23:56:17.248094Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/6.0/1.0] in 2.768144433s
+2026-12-03T23:56:17.255761Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/6.0/2.0]
+2026-12-03T23:56:17.424428Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E56-443-B0B26B stage=2 input_partition=1 spilled 939728808 bytes in 1600 batches (4 events); triggered by: per-task buffer budget x4 (per-task buffer budget: 268435456 bytes); repart_time=65.159ms spill_time=2.195845841s
+2026-12-03T23:56:18.925370Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/6.0/2.0] in 1.664869507s
+2026-12-03T23:56:18.926980Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/10.0/0.0]
+2026-12-03T23:56:18.961427Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/10.0/0.0] in 33.636784ms
+2026-12-03T23:56:19.030080Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/4.0/0.0]
+2026-12-03T23:56:20.075213Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/4.0/0.0] in 1.044801979s
+2026-12-03T23:56:20.077045Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/4.0/2.0]
+2026-12-03T23:56:20.423686Z  WARN ballista_core::execution_plans::sort_shuffle::writer: Sort shuffle spill: job=01A23-E56-443-B0B26B stage=2 input_partition=0 spilled 1878776640 bytes in 3200 batches (8 events); triggered by: per-task buffer budget x8 (per-task buffer budget: 268435456 bytes); repart_time=111.647313ms spill_time=4.234187899s
+2026-12-03T23:56:26.859598Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/4.0/2.0] in 6.782279657s
+2026-12-03T23:56:31.532294Z  INFO ballista_executor::execution_loop: Finished task : [TID 01A23-E56-443-B0B26B/2.0/0.0] in 20.818995306s
+2026-12-03T23:56:32.641367Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/3.0/0.0]
+2026-12-03T23:56:32.642534Z  INFO ballista_executor::execution_loop: Received task: [TID 01A23-E56-443-B0B26B/3.0/1.0]

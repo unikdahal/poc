@@ -1,0 +1,1563 @@
+{
+  "up_sf1": {
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        },
+        "state": {
+          "location": "s3://raw/spice-state/tpch_sf1-1796341951/",
+          "params": {
+            "s3_endpoint": "http://minio:9000",
+            "s3_auth": "key",
+            "s3_key": "admin",
+            "s3_secret": "password",
+            "s3_region": "us-east-1",
+            "allow_http": "true"
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+          "name": "nation",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+          "name": "region",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+          "name": "part",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+          "name": "supplier",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+          "name": "partsupp",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+          "name": "customer",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+          "name": "lineitem",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders_vx",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "partition_by": [
+              "bucket(4, o_orderkey)"
+            ]
+          }
+        }
+      ]
+    },
+    "spice-s1": {
+      "container": "spice-s1",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.14
+    },
+    "spice-s2": {
+      "container": "spice-s2",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.22
+    },
+    "spice-e1": {
+      "container": "spice-e1",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.14
+    },
+    "spice-e2": {
+      "container": "spice-e2",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.19
+    },
+    "spice-s1_ready_s": 45.7,
+    "spice-s2_ready_s": 0.0,
+    "cluster_ready_s": 46.7,
+    "executors_running": {
+      "spice-e1": "running oom=false exit=0",
+      "spice-e2": "running oom=false exit=0"
+    },
+    "executor_log_errors": {
+      "spice-e1": [],
+      "spice-e2": []
+    },
+    "node_started_at": 1796341997.8778548,
+    "membership_log": [
+      "2026-12-03T23:52:37.356413Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:52:37.356625Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:52:37.356800Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:52:37.357025Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:52:37.357194Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:52:37.357378Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:52:37.357621Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:52:37.357853Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:52:37.358013Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:52:37.358189Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:52:37.358436Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:52:37.358642Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:52:37.358854Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:52:37.359052Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:52:37.359242Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:52:37.359430Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:52:37.359631Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:52:37.359795Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:52:37.534733Z  INFO runtime::cluster: Cluster executor slots updated executor_count=2 total_slots=4",
+      "2026-12-03T23:53:01.560703Z  INFO runtime_cluster::service: Notified executors of partition assignments success_count=2 failure_count=0"
+    ],
+    "state_objects": [
+      "spice-state/tpch_sf1-1796341951/_spice/format.json",
+      "spice-state/tpch_sf1-1796341951/cluster/cluster.json",
+      "spice-state/tpch_sf1-1796341951/cluster/heartbeats/spice-s1.json",
+      "spice-state/tpch_sf1-1796341951/cluster/heartbeats/spice-s2.json"
+    ],
+    "pod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        },
+        "state": {
+          "location": "s3://raw/spice-state/tpch_sf1-1796341951/",
+          "params": {
+            "s3_endpoint": "http://minio:9000",
+            "s3_auth": "key",
+            "s3_key": "admin",
+            "s3_secret": "password",
+            "s3_region": "us-east-1",
+            "allow_http": "true"
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/nation",
+          "name": "nation",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/region",
+          "name": "region",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/part",
+          "name": "part",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/supplier",
+          "name": "supplier",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/partsupp",
+          "name": "partsupp",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/customer",
+          "name": "customer",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/lineitem",
+          "name": "lineitem",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf1/tables/orders",
+          "name": "orders_vx",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "partition_by": [
+              "bucket(4, o_orderkey)"
+            ]
+          }
+        }
+      ]
+    },
+    "ok": true,
+    "step_s": 47.05
+  },
+  "vortex_dataset_in_async_query": {
+    "sync": {
+      "ok": true,
+      "s": 0.091,
+      "rows": [
+        [
+          1500000,
+          "226829306447.46"
+        ]
+      ],
+      "names": [
+        "count(*)",
+        "sum(orders_vx.o_totalprice)"
+      ],
+      "types": [
+        "int64",
+        "decimal128(25, 2)"
+      ]
+    },
+    "async": {
+      "query_id": "01A23-E53-A39-9ADD71",
+      "status": "FAILED",
+      "s": 0.018,
+      "ok": false,
+      "detail": {
+        "query_id": "01A23-E53-A39-9ADD71",
+        "status": "FAILED",
+        "error": {
+          "error_code": "EXECUTION_FAILED",
+          "message": "Querying locally accelerated dataset 'orders_vx' via async queries API is not currently supported. Use the synchronous query API (/v1/sql or Flight SQL) instead."
+        },
+        "created_at": "2026-12-03T23:53:18.493+00:00",
+        "started_at": "2026-12-03T23:53:18.496+00:00",
+        "completed_at": "2026-12-03T23:53:18.500+00:00",
+        "_wait_s": 0.01
+      }
+    },
+    "async_join_with_iceberg": {
+      "query_id": "01A23-E53-A3A-CC0A8E",
+      "status": "FAILED",
+      "s": 0.016,
+      "ok": false,
+      "detail": {
+        "query_id": "01A23-E53-A3A-CC0A8E",
+        "status": "FAILED",
+        "error": {
+          "error_code": "EXECUTION_FAILED",
+          "message": "Querying locally accelerated dataset 'orders_vx' via async queries API is not currently supported. Use the synchronous query API (/v1/sql or Flight SQL) instead."
+        },
+        "created_at": "2026-12-03T23:53:18.510+00:00",
+        "started_at": "2026-12-03T23:53:18.512+00:00",
+        "completed_at": "2026-12-03T23:53:18.515+00:00",
+        "_wait_s": 0.01
+      }
+    },
+    "sync_join_with_iceberg": {
+      "ok": true,
+      "s": 0.33,
+      "rows": [
+        [
+          "O",
+          2911119
+        ],
+        [
+          "P",
+          188352
+        ],
+        [
+          "F",
+          2901744
+        ]
+      ],
+      "names": [
+        "o_orderstatus",
+        "count(*)"
+      ],
+      "types": [
+        "string",
+        "int64"
+      ]
+    },
+    "sync_join_plan": "Projection: o.o_orderstatus, count(Int64(1)) AS count(*)\n  Aggregate: groupBy=[[o.o_orderstatus]], aggr=[[count(Int64(1))]]\n    Projection: o.o_orderstatus\n      Inner Join: o.o_orderkey = l.l_orderkey\n        SubqueryAlias: o\n          SubqueryAlias: orders_vx\n            Union\n              TableScan: orders_vx projection=[o_orderkey, o_orderstatus]\n              TableScan: orders_vx projection=[o_orderkey, o_orderstatus]\n        SubqueryAlias: l\n          TableScan: lineitem projection=[l_orderkey]\nProjectionExec: expr=[o_orderstatus@0 as o_orderstatus, count(Int64(1))@1 as count(*)]\n  AggregateExec: mode=FinalPartitioned, gby=[o_orderstatus@0 as o_orderstatus], aggr=[count(Int64(1))]\n    RepartitionExec: partitioning=Hash([o_orderstatus@0], 2), input_partitions=2\n      AggregateExec: mode=Partial, gby=[o_orderstatus@0 as o_orderstatus], aggr=[count(Int64(1))]\n        HashJoinExec: mode=Partitioned, join_type=Inner, accumulator=MinMaxLeftAccumulator, on=[(o_orderkey@0, l_orderkey@0)], projection=[o_orderstatus@1]\n          RepartitionExec: partitioning=Hash([o_orderkey@0], 2), input_partitions=2\n            UnionExec\n              BytesProcessedExec\n                FlightSqlExec sql=SELECT o_orderkey, o_orderstatus FROM orders_vx\n              BytesProcessedExec\n                FlightSqlExec sql=SELECT o_orderkey, o_orderstatus FROM orders_vx\n          RepartitionExec: partitioning=Hash([l_orderkey@0], 2), input_partitions=2\n            BytesProcessedExec\n              IcebergTableScan projection:[l_orderkey] predicate:[] buckets:[2] file_count:[4]\n",
+    "vortex_files_by_node": {
+      "spice-s1": {
+        "vortex_files": 0,
+        "bytes": 523876
+      },
+      "spice-s2": {
+        "vortex_files": 0,
+        "bytes": 523876
+      },
+      "spice-e1": {
+        "vortex_files": 2,
+        "bytes": 23152068
+      },
+      "spice-e2": {
+        "vortex_files": 2,
+        "bytes": 23398772
+      }
+    },
+    "ok": true,
+    "step_s": 0.78
+  },
+  "correctness_sf1_sync_and_async": {
+    "queries": {
+      "q1": {
+        "sync_s": 0.521,
+        "sync_match": false,
+        "async_s": 1.293,
+        "async_match": false,
+        "async_head": [
+          [
+            "A",
+            "F",
+            113202321.0,
+            169759663202.19,
+            161274771404.61,
+            167727195668.48306,
+            25.522005,
+            38273.129734,
+            0.049985,
+            4435479
+          ],
+          [
+            "N",
+            "F",
+            2974251.0,
+            4462514131.14,
+            4239246504.1623,
+            4408947669.583125,
+            25.516471,
+            38284.46776,
+            0.050093,
+            116562
+          ]
+        ],
+        "ref_head": [
+          [
+            "A",
+            "F",
+            "37734107.00",
+            "56586554400.73",
+            "53758257134.8700",
+            "55909065222.827692",
+            "25.522006",
+            "38273.129735",
+            "0.049985",
+            1478493
+          ],
+          [
+            "N",
+            "F",
+            "991417.00",
+            "1487504710.38",
+            "1413082168.0541",
+            "1469649223.194375",
+            "25.516472",
+            "38284.467761",
+            "0.050093",
+            38854
+          ]
+        ]
+      },
+      "q2": {
+        "sync_s": 0.225,
+        "sync_match": true,
+        "async_s": 2.557,
+        "async_match": false,
+        "async_head": [
+          [
+            9989.02,
+            "Supplier#000002892",
+            "JAPAN",
+            27887,
+            "Manufacturer#1",
+            "g  RYnxGX5D 192b2QWfOL9 DII",
+            "22-714-719-2067",
+            ". regular requests across the pend"
+          ],
+          [
+            9989.02,
+            "Supplier#000002892",
+            "JAPAN",
+            27887,
+            "Manufacturer#1",
+            "g  RYnxGX5D 192b2QWfOL9 DII",
+            "22-714-719-2067",
+            ". regular requests across the pend"
+          ]
+        ],
+        "ref_head": [
+          [
+            "9989.02",
+            "Supplier#000002892",
+            "JAPAN",
+            27887,
+            "Manufacturer#1",
+            "g  RYnxGX5D 192b2QWfOL9 DII",
+            "22-714-719-2067",
+            ". regular requests across the pend"
+          ],
+          [
+            "9989.02",
+            "Supplier#000002892",
+            "JAPAN",
+            150376,
+            "Manufacturer#2",
+            "g  RYnxGX5D 192b2QWfOL9 DII",
+            "22-714-719-2067",
+            ". regular requests across the pend"
+          ]
+        ]
+      },
+      "q3": {
+        "sync_s": 0.357,
+        "sync_match": true,
+        "async_s": 2.319,
+        "async_match": false,
+        "async_head": [
+          [
+            2456423,
+            12997792.3552,
+            "1995-03-05",
+            0
+          ],
+          [
+            3459808,
+            12986838.3648,
+            "1995-03-04",
+            0
+          ]
+        ],
+        "ref_head": [
+          [
+            2456423,
+            "406181.0111",
+            "1995-03-05",
+            0
+          ],
+          [
+            3459808,
+            "405838.6989",
+            "1995-03-04",
+            0
+          ]
+        ]
+      },
+      "q4": {
+        "sync_s": 0.189,
+        "sync_match": true,
+        "async_s": 1.289,
+        "async_match": false,
+        "async_head": [
+          [
+            "1-URGENT",
+            31353
+          ],
+          [
+            "2-HIGH",
+            31521
+          ]
+        ],
+        "ref_head": [
+          [
+            "1-URGENT",
+            10451
+          ],
+          [
+            "2-HIGH",
+            10507
+          ]
+        ]
+      },
+      "q5": {
+        "sync_s": 0.425,
+        "sync_match": true,
+        "async_s": 7.167,
+        "async_match": false,
+        "async_head": [
+          [
+            "ALGERIA",
+            1505430205.5951
+          ],
+          [
+            "MOZAMBIQUE",
+            1481866923.3939
+          ]
+        ],
+        "ref_head": [
+          [
+            "ALGERIA",
+            "55756674.2813"
+          ],
+          [
+            "MOZAMBIQUE",
+            "54883960.1257"
+          ]
+        ]
+      },
+      "q6": {
+        "sync_s": 0.183,
+        "sync_match": true,
+        "async_s": 0.524,
+        "async_match": false,
+        "async_head": [
+          [
+            207146807.2202
+          ]
+        ],
+        "ref_head": [
+          [
+            "82433974.4840"
+          ]
+        ]
+      },
+      "q7": {
+        "sync_s": 0.394,
+        "sync_match": true,
+        "async_s": 3.092,
+        "async_match": false,
+        "async_head": [
+          [
+            "GERMANY",
+            "IRAQ",
+            1995,
+            931235640.426
+          ],
+          [
+            "GERMANY",
+            "IRAQ",
+            1996,
+            897204158.2584
+          ]
+        ],
+        "ref_head": [
+          [
+            "GERMANY",
+            "IRAQ",
+            1995,
+            "51735313.3570"
+          ],
+          [
+            "GERMANY",
+            "IRAQ",
+            1996,
+            "49844675.4588"
+          ]
+        ]
+      },
+      "q8": {
+        "sync_s": 0.53,
+        "sync_match": false,
+        "async_s": 5.625,
+        "async_match": false,
+        "async_head": [
+          [
+            1995,
+            0.03475999
+          ],
+          [
+            1996,
+            0.04568933
+          ]
+        ],
+        "ref_head": [
+          [
+            1995,
+            "0.034760"
+          ],
+          [
+            1996,
+            "0.045689"
+          ]
+        ]
+      },
+      "q9": {
+        "sync_s": 0.591,
+        "sync_match": true,
+        "async_s": 13.854,
+        "async_match": false,
+        "async_head": [
+          [
+            "ALGERIA",
+            1998,
+            2764326692.352
+          ],
+          [
+            "ALGERIA",
+            1997,
+            4669631879.4432
+          ]
+        ],
+        "ref_head": [
+          [
+            "ALGERIA",
+            1998,
+            "28795069.7120"
+          ],
+          [
+            "ALGERIA",
+            1997,
+            "48641998.7442"
+          ]
+        ]
+      },
+      "q10": {
+        "sync_s": 0.535,
+        "sync_match": true,
+        "async_s": 2.57,
+        "async_match": false,
+        "async_head": [
+          [
+            107980,
+            "Customer#000107980",
+            18410371.7778,
+            6753.32,
+            "KENYA",
+            "s1VvCOIeZG03saz",
+            "24-953-258-5655",
+            "sly bold asymptotes. deposits integrate ironically among the even deposits. express theodolites boost furiously"
+          ],
+          [
+            148015,
+            "Customer#000148015",
+            18115286.742,
+            264.75,
+            "SAUDI ARABIA",
+            "Y4T GZ1q2xh1V1,5iwGdxPCFrhTc,lbya",
+            "30-919-347-1671",
+            "ct furiously ironic, ironic asymptotes. special foxes about the"
+          ]
+        ],
+        "ref_head": [
+          [
+            107980,
+            "Customer#000107980",
+            "681865.6214",
+            "6753.32",
+            "KENYA",
+            "s1VvCOIeZG03saz",
+            "24-953-258-5655",
+            "sly bold asymptotes. deposits integrate ironically among the even deposits. express theodolites boost furiously"
+          ],
+          [
+            148015,
+            "Customer#000148015",
+            "670936.5460",
+            "264.75",
+            "SAUDI ARABIA",
+            "Y4T GZ1q2xh1V1,5iwGdxPCFrhTc,lbya",
+            "30-919-347-1671",
+            "ct furiously ironic, ironic asymptotes. special foxes about the"
+          ]
+        ]
+      },
+      "q11": {
+        "sync_s": 0.201,
+        "sync_match": true,
+        "async_s": 1.797,
+        "async_match": false,
+        "async_head": [
+          [
+            159942,
+            51373433.31
+          ],
+          [
+            58378,
+            51113920.47
+          ]
+        ],
+        "ref_head": [
+          [
+            159942,
+            "17124477.77"
+          ],
+          [
+            58378,
+            "17037973.49"
+          ]
+        ]
+      },
+      "q12": {
+        "sync_s": 0.38,
+        "sync_match": true,
+        "async_s": 1.299,
+        "async_match": false,
+        "async_head": [
+          [
+            "FOB",
+            50928,
+            74736
+          ],
+          [
+            "SHIP",
+            50128,
+            74008
+          ]
+        ],
+        "ref_head": [
+          [
+            "FOB",
+            6366,
+            9342
+          ],
+          [
+            "SHIP",
+            6266,
+            9251
+          ]
+        ]
+      },
+      "q13": {
+        "sync_s": 0.415,
+        "sync_match": true,
+        "async_s": 1.806,
+        "async_match": false,
+        "async_head": [
+          [
+            0,
+            50004
+          ],
+          [
+            60,
+            6628
+          ]
+        ],
+        "ref_head": [
+          [
+            0,
+            50004
+          ],
+          [
+            10,
+            6628
+          ]
+        ]
+      },
+      "q14": {
+        "sync_s": 0.21,
+        "sync_match": true,
+        "async_s": 1.048,
+        "async_match": true
+      },
+      "q15": {
+        "sync_s": 0.386,
+        "sync_match": true,
+        "async_s": 1.82,
+        "async_match": false,
+        "async_head": [],
+        "ref_head": [
+          [
+            5472,
+            "Supplier#000005472",
+            "LlyLSmvY9GFvMN4QhHzMokW0k5d",
+            "31-595-192-5906",
+            "1940251.2717"
+          ]
+        ]
+      },
+      "q16": {
+        "sync_s": 0.165,
+        "sync_match": true,
+        "async_s": 1.067,
+        "async_match": true
+      },
+      "q17": {
+        "sync_s": 0.709,
+        "sync_match": true,
+        "async_s": 4.148,
+        "async_match": false,
+        "async_head": [
+          [
+            1858926.2057142856
+          ]
+        ],
+        "ref_head": [
+          [
+            "309821.034286"
+          ]
+        ]
+      },
+      "q18": {
+        "sync_s": 1.049,
+        "sync_match": true,
+        "async_s": 15.675,
+        "async_match": false,
+        "async_head": [
+          [
+            "Customer#000021433",
+            21433,
+            1750466,
+            "1992-11-30",
+            555285.16,
+            14400.0
+          ],
+          [
+            "Customer#000128120",
+            128120,
+            4722021,
+            "1994-04-07",
+            544089.09,
+            15504.0
+          ]
+        ],
+        "ref_head": [
+          [
+            "Customer#000128120",
+            128120,
+            4722021,
+            "1994-04-07",
+            "544089.09",
+            "323.00"
+          ],
+          [
+            "Customer#000144617",
+            144617,
+            3043270,
+            "1997-02-12",
+            "530604.44",
+            "317.00"
+          ]
+        ]
+      },
+      "q19": {
+        "sync_s": 0.493,
+        "sync_match": true,
+        "async_s": 1.281,
+        "async_match": false,
+        "async_head": [
+          [
+            15976352.1789
+          ]
+        ],
+        "ref_head": [
+          [
+            "5325450.7263"
+          ]
+        ]
+      },
+      "q20": {
+        "sync_s": 0.307,
+        "sync_match": true,
+        "async_s": 1.558,
+        "async_match": true
+      },
+      "q21": {
+        "sync_s": 0.646,
+        "sync_match": true,
+        "async_s": 4.129,
+        "async_match": false,
+        "async_head": [
+          [
+            "Supplier#000002493",
+            176
+          ],
+          [
+            "Supplier#000009039",
+            168
+          ]
+        ],
+        "ref_head": [
+          [
+            "Supplier#000002493",
+            22
+          ],
+          [
+            "Supplier#000009039",
+            21
+          ]
+        ]
+      },
+      "q22": {
+        "sync_s": 0.111,
+        "sync_match": true,
+        "async_s": 1.285,
+        "async_match": false,
+        "async_head": [
+          [
+            "13",
+            1776,
+            13475427.98
+          ],
+          [
+            "14",
+            1904,
+            14394568.46
+          ]
+        ],
+        "ref_head": [
+          [
+            "13",
+            888,
+            "6737713.99"
+          ],
+          [
+            "14",
+            951,
+            "7192274.08"
+          ]
+        ]
+      }
+    },
+    "sync_ok": 20,
+    "async_ok": 3,
+    "ok": true,
+    "step_s": 86.49
+  },
+  "up_sf10": {
+    "spicepod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        },
+        "state": {
+          "location": "s3://raw/spice-state/tpch_sf10-1796342085/",
+          "params": {
+            "s3_endpoint": "http://minio:9000",
+            "s3_auth": "key",
+            "s3_key": "admin",
+            "s3_secret": "password",
+            "s3_region": "us-east-1",
+            "allow_http": "true"
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/nation",
+          "name": "nation",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/region",
+          "name": "region",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/part",
+          "name": "part",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/supplier",
+          "name": "supplier",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/partsupp",
+          "name": "partsupp",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/customer",
+          "name": "customer",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/lineitem",
+          "name": "lineitem",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders",
+          "name": "orders_vx",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "partition_by": [
+              "bucket(4, o_orderkey)"
+            ]
+          }
+        }
+      ]
+    },
+    "spice-s1": {
+      "container": "spice-s1",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.12
+    },
+    "spice-s2": {
+      "container": "spice-s2",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.17
+    },
+    "spice-e1": {
+      "container": "spice-e1",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.14
+    },
+    "spice-e2": {
+      "container": "spice-e2",
+      "image": "spiceai/spiceai:2.4.3",
+      "port_open_s": 0.16
+    },
+    "spice-s1_ready_s": 45.7,
+    "spice-s2_ready_s": 0.0,
+    "cluster_ready_s": 46.5,
+    "executors_running": {
+      "spice-e1": "running oom=false exit=0",
+      "spice-e2": "running oom=false exit=0"
+    },
+    "executor_log_errors": {
+      "spice-e1": [],
+      "spice-e2": []
+    },
+    "node_started_at": 1796342132.7164848,
+    "membership_log": [
+      "2026-12-03T23:54:52.129830Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:54:52.130117Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:54:52.130496Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:54:52.130845Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:54:52.131156Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:54:52.131549Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:54:52.132021Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:54:52.132368Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:54:52.132696Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:54:52.132970Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:54:52.133279Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:54:52.133645Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:54:52.134031Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_token",
+      "2026-12-03T23:54:52.134325Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_session_token",
+      "2026-12-03T23:54:52.134662Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_session_name",
+      "2026-12-03T23:54:52.134917Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_s3_role_arn",
+      "2026-12-03T23:54:52.135121Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_credentials",
+      "2026-12-03T23:54:52.135303Z  WARN runtime::cluster::service: Denied cluster secret expansion: key is not referenced by the app executor_id=spice-e2 key=iceberg_gcs_token",
+      "2026-12-03T23:54:52.368012Z  INFO runtime::cluster: Cluster executor slots updated executor_count=2 total_slots=4",
+      "2026-12-03T23:55:16.404160Z  INFO runtime_cluster::service: Notified executors of partition assignments success_count=2 failure_count=0"
+    ],
+    "state_objects": [
+      "spice-state/tpch_sf10-1796342085/_spice/format.json",
+      "spice-state/tpch_sf10-1796342085/cluster/cluster.json",
+      "spice-state/tpch_sf10-1796342085/cluster/heartbeats/spice-s1.json",
+      "spice-state/tpch_sf10-1796342085/cluster/heartbeats/spice-s2.json"
+    ],
+    "pod": {
+      "version": "v1",
+      "kind": "Spicepod",
+      "name": "poc",
+      "runtime": {
+        "caching": {
+          "sql_results": {
+            "enabled": false
+          }
+        },
+        "state": {
+          "location": "s3://raw/spice-state/tpch_sf10-1796342085/",
+          "params": {
+            "s3_endpoint": "http://minio:9000",
+            "s3_auth": "key",
+            "s3_key": "admin",
+            "s3_secret": "password",
+            "s3_region": "us-east-1",
+            "allow_http": "true"
+          }
+        }
+      },
+      "datasets": [
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/nation",
+          "name": "nation",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/region",
+          "name": "region",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/part",
+          "name": "part",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/supplier",
+          "name": "supplier",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/partsupp",
+          "name": "partsupp",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/customer",
+          "name": "customer",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders",
+          "name": "orders",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/lineitem",
+          "name": "lineitem",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          }
+        },
+        {
+          "from": "iceberg:http://polaris:8181/api/catalog/v1/namespaces/tpch_sf10/tables/orders",
+          "name": "orders_vx",
+          "params": {
+            "iceberg_oauth2_credential": "root:s3cr3t",
+            "iceberg_oauth2_scope": "PRINCIPAL_ROLE:ALL",
+            "iceberg_oauth2_server_url": "http://polaris:8181/api/catalog/v1/oauth/tokens",
+            "iceberg_s3_endpoint": "http://minio:9000",
+            "iceberg_s3_access_key_id": "admin",
+            "iceberg_s3_secret_access_key": "password",
+            "iceberg_s3_region": "us-east-1",
+            "iceberg_s3_path_style_access": "true",
+            "iceberg_warehouse": "poc"
+          },
+          "acceleration": {
+            "enabled": true,
+            "engine": "cayenne",
+            "mode": "file",
+            "refresh_mode": "full",
+            "partition_by": [
+              "bucket(4, o_orderkey)"
+            ]
+          }
+        }
+      ]
+    },
+    "ok": true,
+    "step_s": 47.32
+  },
+  "placement_sf10": {
+    "ok": false,
+    "error": "INTERNAL: [FlightSQL] IO error: No such file or directory (os error 2) at path \"/app/tmp/.tmp6HFbtd\" (Internal; DoGet: endpoint 0: [])",
+    "trace": "n cpu_by_node\n    r = fn()\n        ^^^^\n  File \"/home/runner/work/poc/poc/harness/spice/suite_cluster.py\", line 221, in <lambda>\n    _, wall_s, cpu_s = cpu_by_node(lambda: f.table(sql))\n                                           ^^^^^^^^^^^^\n  File \"/home/runner/work/poc/poc/harness/spice/spice.py\", line 225, in table\n    return cur.fetch_arrow_table()\n           ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/adbc_driver_manager/dbapi.py\", line 1357, in fetch_arrow_table\n    return self._results.fetch_arrow_table()\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/adbc_driver_manager/dbapi.py\", line 1534, in fetch_arrow_table\n    return _blocking_call(self.reader.read_all, (), {}, self._stmt.cancel)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"adbc_driver_manager/_lib.pyx\", line 1968, in adbc_driver_manager._lib._blocking_call_impl\n  File \"adbc_driver_manager/_lib.pyx\", line 1961, in adbc_driver_manager._lib._blocking_call_impl\n  File \"adbc_driver_manager/_reader.pyx\", line 95, in adbc_driver_manager._reader.AdbcRecordBatchReader.read_all\n  File \"adbc_driver_manager/_reader.pyx\", line 45, in adbc_driver_manager._reader._AdbcErrorHelper.check_error\nadbc_driver_manager.InternalError: INTERNAL: [FlightSQL] IO error: No such file or directory (os error 2) at path \"/app/tmp/.tmp6HFbtd\" (Internal; DoGet: endpoint 0: [])\n",
+    "step_s": 158.72
+  },
+  "speed_sf10": {
+    "ok": false,
+    "error": "('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))",
+    "trace": " in run_async\n    s = submit(sql, port)\n        ^^^^^^^^^^^^^^^^^\n  File \"/home/runner/work/poc/poc/harness/spice/suite_cluster.py\", line 125, in submit\n    r = requests.post(f\"http://localhost:{port}/v1/queries\", json={\"sql\": sql}, timeout=60)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 134, in post\n    return request(\"post\", url, data=data, json=json, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 71, in request\n    return session.request(method=method, url=url, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 651, in request\n    resp = self.send(prep, **send_kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 784, in send\n    r = adapter.send(request, **kwargs)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/adapters.py\", line 711, in send\n    raise ConnectionError(err, request=request)\nrequests.exceptions.ConnectionError: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))\n",
+    "step_s": 592.72
+  },
+  "kill_executor_during_sync": {
+    "ok": false,
+    "error": "flight not reachable on 50051: IO: [FlightSQL] connection error: desc = \"transport: Error while dialing: dial tcp [::1]:50051: connect: connection refused\" (Unavailable; Prepare). Vendor code: 14",
+    "trace": "Traceback (most recent call last):\n  File \"/home/runner/work/poc/poc/harness/spice/steps.py\", line 21, in run\n    r = fn(*a, **kw)\n        ^^^^^^^^^^^^\n  File \"/home/runner/work/poc/poc/harness/spice/suite_cluster.py\", line 294, in kill_executor_sync\n    f = sp.flight(50051)\n        ^^^^^^^^^^^^^^^^\n  File \"/home/runner/work/poc/poc/harness/spice/spice.py\", line 267, in flight\n    raise RuntimeError(f\"flight not reachable on {port}: {last}\")\nRuntimeError: flight not reachable on 50051: IO: [FlightSQL] connection error: desc = \"transport: Error while dialing: dial tcp [::1]:50051: connect: connection refused\" (Unavailable; Prepare). Vendor code: 14\n",
+    "step_s": 60.22
+  },
+  "e2_restart": {
+    "container": "spice-e2",
+    "image": "spiceai/spiceai:2.4.3",
+    "port_open_s": 0.13
+  },
+  "kill_executor_during_async": {
+    "ok": false,
+    "error": "HTTPConnectionPool(host='localhost', port=8090): Max retries exceeded with url: /v1/queries (Caused by NewConnectionError(\"HTTPConnection(host='localhost', port=8090): Failed to establish a new connection: [Errno 111] Connection refused\"))",
+    "trace": "= requests.post(f\"http://localhost:{port}/v1/queries\", json={\"sql\": sql}, timeout=60)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 134, in post\n    return request(\"post\", url, data=data, json=json, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 71, in request\n    return session.request(method=method, url=url, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 651, in request\n    resp = self.send(prep, **send_kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 784, in send\n    r = adapter.send(request, **kwargs)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/adapters.py\", line 729, in send\n    raise ConnectionError(e, request=request)\nrequests.exceptions.ConnectionError: HTTPConnectionPool(host='localhost', port=8090): Max retries exceeded with url: /v1/queries (Caused by NewConnectionError(\"HTTPConnection(host='localhost', port=8090): Failed to establish a new connection: [Errno 111] Connection refused\"))\n",
+    "step_s": 0.0
+  },
+  "e2_restart_2": {
+    "container": "spice-e2",
+    "image": "spiceai/spiceai:2.4.3",
+    "port_open_s": 0.12
+  },
+  "kill_scheduler_during_async": {
+    "ok": false,
+    "error": "HTTPConnectionPool(host='localhost', port=8090): Max retries exceeded with url: /v1/queries (Caused by NewConnectionError(\"HTTPConnection(host='localhost', port=8090): Failed to establish a new connection: [Errno 111] Connection refused\"))",
+    "trace": "= requests.post(f\"http://localhost:{port}/v1/queries\", json={\"sql\": sql}, timeout=60)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 134, in post\n    return request(\"post\", url, data=data, json=json, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/api.py\", line 71, in request\n    return session.request(method=method, url=url, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 651, in request\n    resp = self.send(prep, **send_kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/sessions.py\", line 784, in send\n    r = adapter.send(request, **kwargs)\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/hostedtoolcache/Python/3.11.18/x64/lib/python3.11/site-packages/requests/adapters.py\", line 729, in send\n    raise ConnectionError(e, request=request)\nrequests.exceptions.ConnectionError: HTTPConnectionPool(host='localhost', port=8090): Max retries exceeded with url: /v1/queries (Caused by NewConnectionError(\"HTTPConnection(host='localhost', port=8090): Failed to establish a new connection: [Errno 111] Connection refused\"))\n",
+    "step_s": 0.0
+  },
+  "polaris_token_after_long_uptime": {
+    "node_uptime_s": 3800,
+    "spice-s2": {
+      "ok": false,
+      "s": 0.008,
+      "error": "INTERNAL: [FlightSQL] Unexpected, context: { status: 401 Unauthorized, headers: {\"content-length\": \"93\", \"x-request-id\": \"c1a81d2b-7e85-4ddb-b3dd-a4c80d43b665_0000000000000001914\", \"content-type\": \"application/json\"}, json: {\"error\":{\"message\":\"Failed to verify the token\",\"type\":\"NotAuthorizedException\",\"code\":401}} } => Received response with unexpected status code (Internal; DoGet: endpoint 0: [])"
+    },
+    "ok": true,
+    "step_s": 2957.75
+  }
+}

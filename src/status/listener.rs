@@ -594,7 +594,13 @@ impl AppStatusListener {
     fn write_rdd(&mut self, id: i32) {
         let Some(rdd) = self.live_rdds.get_mut(&id) else { return };
         let mut dists = vec![];
-        for d in rdd.distributions.iter_mut() {
+        // `distributions` is a scala mutable.HashMap keyed by executor id
+        let ids: Vec<String> = rdd.distributions.iter().map(|d| d.executor_id.clone()).collect();
+        let order = crate::compat::scala_order::mutable_order(&ids);
+        let mut ordered: Vec<&mut LiveRddDistribution> = rdd.distributions.iter_mut().collect();
+        let mut slots: Vec<Option<&mut LiveRddDistribution>> = ordered.drain(..).map(Some).collect();
+        let iter_order: Vec<&mut LiveRddDistribution> = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        for d in iter_order {
             if d.last_update.is_none() {
                 let exec = self
                     .live_executors

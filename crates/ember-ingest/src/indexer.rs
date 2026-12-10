@@ -22,6 +22,7 @@ pub struct Indexer {
     pub queries: QueryStore,
     pub data_dir: PathBuf,
     pub query_retention_days: i64,
+    snapshot_quota: u64,
     pub thresholds: Thresholds,
     default_profile: CostProfile,
     status_conf: StatusConfig,
@@ -49,6 +50,11 @@ impl Indexer {
             warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?.with_redaction(conf.redactor()),
             queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(conf.get_usize("ember.queries.cacheMb", 256) << 20),
             query_retention_days: conf.get_usize("ember.queries.retentionDays", 30) as i64,
+            snapshot_quota: conf
+                .get("ember.snapshots.maxDiskUsage")
+                .or_else(|| conf.get("spark.history.store.maxDiskUsage"))
+                .and_then(ember_core::util::parse_bytes)
+                .unwrap_or(10 << 30),
             catalog,
             data_dir,
             thresholds: Thresholds::default(),
@@ -216,11 +222,24 @@ impl Indexer {
 }
 
 impl Indexer {
-    /// Drop an attempt whose event log is gone from the catalog. Its SQL
+    /// Drops an attempt whose event log is gone: its catalog row and its
+    /// warehouse data (its snapshot goes in the next `gc`). Its SQL
     /// statements stay searchable until `ember.queries.retentionDays`.
     pub fn forget(&self, app_id: &str, attempt: Option<&str>) {
         if let Err(e) = self.catalog.remove_app(app_id, attempt.unwrap_or("")) {
             tracing::warn!("could not drop {app_id} from the catalog: {e}");
+        }
+        self.warehouse.remove_app_any_date(app_id, attempt);
+    }
+
+    /// Deletes snapshots of attempts that are no longer listed, and the least
+    /// recently used ones over `ember.snapshots.maxDiskUsage` (default: Spark's
+    /// `spark.history.store.maxDiskUsage`, 10g).
+    pub fn gc(&self, listed: &[AttemptListing]) {
+        let keep: std::collections::HashSet<String> = listed.iter().filter(|a| a.info.completed).map(|a| self.snapshot_key(a)).collect();
+        let (n, bytes) = self.snapshots.gc(&keep, self.snapshot_quota);
+        if n > 0 {
+            tracing::info!("deleted {n} snapshots ({:.1} MiB)", bytes as f64 / 1048576.0);
         }
     }
 }

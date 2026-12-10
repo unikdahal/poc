@@ -151,7 +151,11 @@ pub struct CostProfileRow {
 }
 
 pub struct Catalog {
+    /// the writer (the indexer, settings)
     conn: Mutex<Connection>,
+    /// a read-only connection for the UI: in WAL mode its reads don't wait
+    /// for the writer's transactions (none for an in-memory catalog)
+    reader: Option<Mutex<Connection>>,
 }
 
 /// Normalised application name for grouping runs of the same pipeline:
@@ -251,19 +255,26 @@ impl Catalog {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(DDL)?;
-        Ok(Catalog { conn: Mutex::new(conn) })
+        let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(Catalog { conn: Mutex::new(conn), reader: Some(Mutex::new(reader)) })
     }
 
     pub fn in_memory() -> anyhow::Result<Catalog> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(DDL)?;
-        Ok(Catalog { conn: Mutex::new(conn) })
+        Ok(Catalog { conn: Mutex::new(conn), reader: None })
+    }
+
+    fn read(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.reader.as_ref().unwrap_or(&self.conn).lock()
     }
 
     /// Indexed log fingerprint of an attempt, to skip unchanged logs.
     pub fn indexed_fingerprint(&self, app_id: &str, attempt_id: &str) -> Option<String> {
-        let c = self.conn.lock();
+        let c = self.read();
         c.query_row(
             "SELECT log_fingerprint FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2",
             params![app_id, attempt_id],
@@ -389,7 +400,7 @@ impl Catalog {
     /// Apps matching a free-text query over name, id, user, tags and the
     /// tables they touched; newest first.
     pub fn search_apps(&self, q: Option<&str>, severity: Option<&str>, limit: i64) -> anyhow::Result<Vec<AppRow>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let like = q.map(|s| format!("%{}%", s.to_ascii_lowercase()));
         let mut st = c.prepare(
             "SELECT * FROM apps_catalog a WHERE
@@ -404,7 +415,7 @@ impl Catalog {
     }
 
     pub fn app(&self, app_id: &str, attempt_id: &str) -> Option<AppRow> {
-        let c = self.conn.lock();
+        let c = self.read();
         c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2", params![app_id, attempt_id], Self::app_from_row)
             .optional()
             .ok()
@@ -412,7 +423,7 @@ impl Catalog {
     }
 
     pub fn latest_attempt(&self, app_id: &str) -> Option<AppRow> {
-        let c = self.conn.lock();
+        let c = self.read();
         c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 ORDER BY start_time_ms DESC LIMIT 1", params![app_id], Self::app_from_row)
             .optional()
             .ok()
@@ -420,7 +431,7 @@ impl Catalog {
     }
 
     pub fn findings(&self, app_id: &str, attempt_id: &str) -> anyhow::Result<Vec<FindingRow>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT id, app_id, attempt_id, category, severity, stage_id, sql_execution_id, title, evidence_json, recommendation, estimated_savings_pct
              FROM diagnostics_findings WHERE app_id=?1 AND attempt_id=?2
@@ -448,7 +459,7 @@ impl Catalog {
     /// Runs that read or wrote `table` (exact name, or a suffix match such as
     /// `db.t` for `catalog.db.t`).
     pub fn table_runs(&self, table: &str) -> anyhow::Result<Vec<(AppRow, String, i64)>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT a.*, t.mode AS t_mode, t.sql_execution_id AS t_exec FROM app_tables t
              JOIN apps_catalog a ON a.app_id=t.app_id AND a.attempt_id=t.attempt_id
@@ -460,7 +471,7 @@ impl Catalog {
     }
 
     pub fn tables(&self) -> anyhow::Result<Vec<(String, i64, i64)>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT table_name, SUM(mode='read'), SUM(mode='write') FROM app_tables GROUP BY table_name ORDER BY table_name",
         )?;
@@ -470,14 +481,14 @@ impl Catalog {
 
     /// Runs of one pipeline (same fingerprint) since `since_ms`, oldest first.
     pub fn pipeline_runs(&self, fingerprint: &str, since_ms: i64) -> anyhow::Result<Vec<AppRow>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare("SELECT * FROM apps_catalog WHERE fingerprint=?1 AND start_time_ms>=?2 ORDER BY start_time_ms")?;
         let rows = st.query_map(params![fingerprint, since_ms], Self::app_from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn pipelines(&self) -> anyhow::Result<Vec<(String, i64, f64, i64)>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare(
             "SELECT fingerprint, COUNT(*), SUM(estimated_cost_usd), MAX(start_time_ms) FROM apps_catalog GROUP BY fingerprint ORDER BY MAX(start_time_ms) DESC",
         )?;
@@ -486,7 +497,7 @@ impl Catalog {
     }
 
     pub fn cost_profiles(&self) -> anyhow::Result<Vec<CostProfileRow>> {
-        let c = self.conn.lock();
+        let c = self.read();
         let mut st = c.prepare("SELECT * FROM cost_profiles ORDER BY profile_name")?;
         let rows = st.query_map([], |r| {
             Ok(CostProfileRow {
@@ -511,7 +522,7 @@ impl Catalog {
     }
 
     pub fn counts(&self) -> (i64, i64) {
-        let c = self.conn.lock();
+        let c = self.read();
         let apps = c.query_row("SELECT COUNT(*) FROM apps_catalog", [], |r| r.get(0)).unwrap_or(0);
         let f = c.query_row("SELECT COUNT(*) FROM diagnostics_findings", [], |r| r.get(0)).unwrap_or(0);
         (apps, f)

@@ -97,12 +97,24 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
 
     let (work_tx, work_rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
     let work_rx = Mutex::new(work_rx);
+    // Parsed chunks are applied in order. The reader stays at most `window`
+    // chunks ahead of the last one applied, so a chunk that parses slowly
+    // (a very deep plan) can't make the others pile up in memory.
+    let window = threads as u64 * 4;
+    let applied = (Mutex::new(0u64), std::sync::Condvar::new());
     std::thread::scope(|s| {
         let (done_tx, done_rx) = sync_channel::<(u64, Vec<Event>, u64)>(threads * 2);
 
+        let applied = &applied;
         s.spawn(move || {
             let mut seq = 0u64;
             read_chunks(reader, &files, |chunk| {
+                {
+                    let mut a = applied.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while seq >= *a + window {
+                        a = applied.1.wait(a).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
                 let ok = work_tx.send((seq, chunk)).is_ok();
                 seq += 1;
                 ok
@@ -139,6 +151,8 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
                 n += evs.len() as u64;
                 bytes += b;
                 next += 1;
+                *applied.0.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                applied.1.notify_all();
             }
         }
     });

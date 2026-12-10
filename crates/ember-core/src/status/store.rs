@@ -116,3 +116,17 @@ impl Clone for StatementSet {
         StatementSet(std::sync::Mutex::new(self.peek()))
     }
 }
+
+impl AppStore {
+    /// Rough heap size, for the UI cache's memory budget. Tasks dominate:
+    /// a store holding 192,000 tasks measured about 210 MB, ~1.1 KB a task.
+    pub fn approx_bytes(&self) -> usize {
+        64 * 1024
+            + self.tasks.len() * 1100
+            + self.stages.len() * 2000
+            + self.jobs.len() * 500
+            + self.executors.len() * 2000
+            + self.sql_executions.len() * 1000
+            + self.sql_graphs.values().map(|g| g.nodes.len() * 600 + g.edges.len() * 16).sum::<usize>()
+    }
+}

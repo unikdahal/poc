@@ -238,8 +238,18 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
     })))
 }
 
+/// The diagnosis is computed once per loaded store (a running app's store is
+/// replaced when its log changes) and kept with it.
 fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
     let ix = index(p)?;
+    if let Some(v) = ui.report.get() {
+        return Ok(json(v));
+    }
+    let v = diagnose(p, &ix, ui);
+    Ok(json(ui.report.get_or_init(|| v)))
+}
+
+fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
     let report = ix.analyze(&ui.store);
     // config changes against the previous run of the same pipeline, if indexed
     let mut previous = Value::Null;
@@ -247,13 +257,15 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
     if let Ok(runs) = ix.catalog.pipeline_runs(&fp, 0) {
         if let Some(prev) = runs.iter().rev().find(|r| r.start_time_ms < ui.attempt.info.start_time) {
             let att = (!prev.attempt_id.is_empty()).then_some(prev.attempt_id.as_str());
-            if let Some(base) = p.get_app(&prev.app_id, att) {
-                let d = diff::diff(&base.store, &ui.store, &report.cost.profile, &p.conf.redactor());
+            // loaded without entering the UI cache: viewing one run must not
+            // evict others
+            if let Some(base) = p.store_for(&prev.app_id, att) {
+                let d = diff::diff(&base, &ui.store, &report.cost.profile, &p.conf.redactor());
                 previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas});
             }
         }
     }
-    Ok(json(&json!({
+    json!({
         "appId": ui.app_id,
         "attemptId": ui.attempt.info.attempt_id,
         "findings": report.findings,
@@ -266,7 +278,7 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
             "Recommendations are starting points derived from the event log; the log shows symptoms, not their cause.",
             "GC time is reported as a measurement only.",
         ],
-    })))
+    })
 }
 
 /// Packed task timeline for the WebGL renderer.

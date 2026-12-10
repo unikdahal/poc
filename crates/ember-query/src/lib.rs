@@ -3,7 +3,9 @@
 //! Every warehouse table is registered as a hive-partitioned listing table,
 //! so a query sees all indexed runs with three extra columns: `date`,
 //! `app_id` and `attempt`. DDL, DML and other statements are rejected; a row
-//! limit and a timeout bound every query; memory is capped by a fair-spill pool.
+//! limit and a timeout bound every query. All queries share one fair-spill
+//! memory pool, at most `MAX_CONCURRENT` run at once, and the session (table
+//! registration, schema inference) is reused until the warehouse changes.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,9 +22,16 @@ use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 pub const TABLES: [&str; 7] = ["jobs", "stages", "tasks", "executors", "sql_executions", "sql_plan_nodes", "environment"];
 
+/// Console queries running at once; more wait for a slot.
+pub const MAX_CONCURRENT: usize = 2;
+
 pub struct QueryEngine {
     root: PathBuf,
-    memory_bytes: usize,
+    /// shared by every query: the memory cap holds for all of them together
+    pool: Arc<FairSpillPool>,
+    /// the session for one warehouse generation
+    session: tokio::sync::Mutex<Option<(u64, SessionContext)>>,
+    slots: tokio::sync::Semaphore,
 }
 
 #[derive(Debug)]
@@ -36,17 +45,34 @@ pub struct QueryResult {
 
 impl QueryEngine {
     pub fn new(root: impl Into<PathBuf>, memory_mb: usize) -> QueryEngine {
-        QueryEngine { root: root.into(), memory_bytes: memory_mb << 20 }
+        QueryEngine {
+            root: root.into(),
+            pool: Arc::new(FairSpillPool::new(memory_mb << 20)),
+            session: tokio::sync::Mutex::new(None),
+            slots: tokio::sync::Semaphore::new(MAX_CONCURRENT),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// A fresh context per query: tables are re-listed, so newly indexed apps
-    /// show up without invalidation logic.
-    async fn context(&self) -> anyhow::Result<SessionContext> {
-        let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(self.memory_bytes))).build_arc()?;
+    /// The session for warehouse `generation` (which changes whenever the
+    /// indexer writes or removes an app), built once and then reused.
+    async fn context(&self, generation: u64) -> anyhow::Result<SessionContext> {
+        let mut cached = self.session.lock().await;
+        if let Some((g, ctx)) = cached.as_ref()
+            && *g == generation
+        {
+            return Ok(ctx.clone());
+        }
+        let ctx = self.build().await?;
+        *cached = Some((generation, ctx.clone()));
+        Ok(ctx)
+    }
+
+    async fn build(&self) -> anyhow::Result<SessionContext> {
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(self.pool.clone()).build_arc()?;
         let config = SessionConfig::new().with_information_schema(true).with_target_partitions(2);
         let ctx = SessionContext::new_with_config_rt(config, runtime);
         for t in TABLES {
@@ -67,9 +93,10 @@ impl QueryEngine {
         Ok(ctx)
     }
 
-    pub async fn query(&self, sql: &str, limit: usize, timeout: Duration) -> anyhow::Result<QueryResult> {
+    pub async fn query(&self, sql: &str, limit: usize, timeout: Duration, generation: u64) -> anyhow::Result<QueryResult> {
         let t = std::time::Instant::now();
-        let ctx = self.context().await?;
+        let _slot = tokio::time::timeout(timeout, self.slots.acquire()).await.map_err(|_| anyhow::anyhow!("the SQL console is busy; try again"))??;
+        let ctx = self.context(generation).await?;
         let opts = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let fut = async {
             let df = ctx.sql_with_options(sql, opts).await?;
@@ -105,8 +132,8 @@ impl QueryEngine {
     }
 
     /// Table and column names, for the console's autocomplete.
-    pub async fn schema(&self) -> anyhow::Result<Vec<(String, Vec<(String, String)>)>> {
-        let ctx = self.context().await?;
+    pub async fn schema(&self, generation: u64) -> anyhow::Result<Vec<(String, Vec<(String, String)>)>> {
+        let ctx = self.context(generation).await?;
         let mut out = vec![];
         for t in TABLES {
             if let Ok(p) = ctx.table_provider(t).await {

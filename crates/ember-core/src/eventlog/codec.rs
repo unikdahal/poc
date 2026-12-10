@@ -305,3 +305,148 @@ mod corrupt_tests {
         assert_eq!(SnappyJavaReader::new(std::io::Cursor::new(sn)).read_to_end(&mut out).unwrap(), 0);
     }
 }
+
+// ----------------------------------------------------------------- incremental
+
+/// Decodes a compressed log that is still being written: `feed` takes the
+/// compressed bytes appended since the last call and returns what they
+/// decode to, so a running application's log is never decompressed from the
+/// start again. Block formats keep an incomplete trailing block for the next
+/// call; zstd keeps its decompression context, because Spark writes a log as
+/// one zstd frame with no point to restart from.
+pub struct Incremental {
+    codec: String,
+    pending: Vec<u8>,
+    zstd: Option<zstd::stream::raw::Decoder<'static>>,
+    /// compressed bytes consumed so far
+    pub raw: u64,
+    /// decoded bytes of an incomplete last line, served first next time
+    pub carry: Vec<u8>,
+    failed: bool,
+}
+
+impl Incremental {
+    pub fn new(codec: &str) -> io::Result<Incremental> {
+        let zstd = if codec == "zstd" { Some(zstd::stream::raw::Decoder::new()?) } else { None };
+        if !matches!(codec, "zstd" | "lz4" | "snappy" | "lzf") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unsupported codec {codec}")));
+        }
+        Ok(Incremental { codec: codec.to_string(), pending: vec![], zstd, raw: 0, carry: vec![], failed: false })
+    }
+
+    /// Decodes `input` (the next compressed bytes) into `out`. After a
+    /// decoding error the stream is treated as ended, as a full replay does.
+    pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.raw += input.len() as u64;
+        if self.failed {
+            return;
+        }
+        let r = match self.zstd.as_mut() {
+            Some(d) => zstd_feed(d, input, out),
+            None => {
+                self.pending.extend_from_slice(input);
+                complete_blocks(&self.codec, &self.pending, out).map(|used| {
+                    self.pending.drain(..used);
+                })
+            }
+        };
+        if r.is_err() {
+            self.failed = true;
+        }
+    }
+}
+
+fn zstd_feed(d: &mut zstd::stream::raw::Decoder<'static>, input: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+    let mut tmp = vec![0u8; 1 << 20];
+    let mut inb = InBuffer::around(input);
+    loop {
+        let before = inb.pos;
+        let mut ob = OutBuffer::around(&mut tmp[..]);
+        d.run(&mut inb, &mut ob)?;
+        let n = ob.pos();
+        out.extend_from_slice(&tmp[..n]);
+        // done when the input is used up and nothing more comes out
+        if inb.pos >= input.len() && n < tmp.len() {
+            return Ok(());
+        }
+        if n == 0 && inb.pos == before {
+            return Ok(());
+        }
+    }
+}
+
+/// Decodes the complete blocks at the start of `data`; returns the bytes
+/// they took. An incomplete last block is left for later.
+fn complete_blocks(codec: &str, data: &[u8], out: &mut Vec<u8>) -> io::Result<usize> {
+    use std::io::{Cursor, Seek};
+    fn run<S: BlockSource>(mut s: S, pos: impl Fn(&mut S) -> io::Result<u64>, out: &mut Vec<u8>) -> io::Result<usize> {
+        let mut used = 0;
+        let mut b = vec![];
+        loop {
+            b.clear();
+            if !s.next_block(&mut b)? {
+                return Ok(used);
+            }
+            out.extend_from_slice(&b);
+            used = pos(&mut s)? as usize;
+        }
+    }
+    let r = || BufReader::new(Cursor::new(data));
+    match codec {
+        "lz4" => run(Lz4Src { r: r() }, |s| s.r.stream_position(), out),
+        "snappy" => run(SnappySrc { r: r() }, |s| s.r.stream_position(), out),
+        "lzf" => run(LzfSrc { r: r() }, |s| s.r.stream_position(), out),
+        _ => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    fn lines(n: usize) -> Vec<u8> {
+        (0..n).map(|i| format!("{{\"Event\":\"x\",\"i\":{i}}}\n")).collect::<String>().into_bytes()
+    }
+
+    /// Feeding a compressed stream in arbitrary pieces gives the same bytes
+    /// as decoding it whole.
+    #[test]
+    fn zstd_in_pieces() {
+        let plain = lines(20_000);
+        let mut enc = zstd::stream::write::Encoder::new(vec![], 3).unwrap();
+        for c in plain.chunks(7000) {
+            std::io::Write::write_all(&mut enc, c).unwrap();
+            std::io::Write::flush(&mut enc).unwrap();
+        }
+        let z = enc.finish().unwrap();
+        let mut inc = Incremental::new("zstd").unwrap();
+        let mut out = vec![];
+        for piece in z.chunks(997) {
+            inc.feed(piece, &mut out);
+        }
+        assert_eq!(out, plain);
+        assert_eq!(inc.raw, z.len() as u64);
+    }
+
+    #[test]
+    fn lz4_blocks_in_pieces() {
+        // lz4-java raw blocks (method 0x10), 64 KiB block size
+        let plain = lines(5_000);
+        let mut z = vec![];
+        for c in plain.chunks(30_000) {
+            z.extend_from_slice(b"LZ4Block");
+            z.push(0x10 | 6);
+            z.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        let mut inc = Incremental::new("lz4").unwrap();
+        let mut out = vec![];
+        for piece in z.chunks(4093) {
+            inc.feed(piece, &mut out);
+        }
+        assert_eq!(out, plain);
+    }
+}

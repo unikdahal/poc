@@ -36,6 +36,8 @@ pub struct SqlExtras {
 }
 
 pub struct Warehouse {
+    /// bumped on every write or removal, so readers know to re-list
+    generation: std::sync::atomic::AtomicU64,
     /// applied to the environment table: the SQL console must not show secrets
     redact: ember_core::redact::Redactor,
     root: PathBuf,
@@ -80,7 +82,7 @@ impl Warehouse {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Warehouse> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        Ok(Warehouse { root, redact: Default::default() })
+        Ok(Warehouse { root, redact: Default::default(), generation: Default::default() })
     }
 
     /// Hide configuration values matching `spark.redaction.regex`.
@@ -120,12 +122,45 @@ impl Warehouse {
             w.close()?;
             std::fs::rename(&tmp, d.join("data.parquet"))?;
         }
+        self.bump();
         Ok(self.root.clone())
     }
 
+    /// Changes whenever an app's data is written or removed.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     pub fn remove_app(&self, app_id: &str, attempt: Option<&str>, start_ms: i64) {
+        self.bump();
         for t in TABLES {
             let _ = std::fs::remove_dir_all(app_dir(&self.root, t, start_ms, app_id, attempt));
+        }
+    }
+
+    /// Removes an app's files whatever date partition they are in (used when
+    /// its log is gone and its start time is no longer known).
+    pub fn remove_app_any_date(&self, app_id: &str, attempt: Option<&str>) {
+        self.bump();
+        for t in TABLES {
+            let Ok(days) = std::fs::read_dir(self.root.join(t)) else { continue };
+            for d in days.flatten() {
+                if let Some(start_ms) = d.file_name().to_str().and_then(|n| n.strip_prefix("date=")).and_then(|day| {
+                    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok().and_then(|x| x.and_hms_opt(12, 0, 0)).map(|x| x.and_utc().timestamp_millis())
+                }) {
+                    let dir = app_dir(&self.root, t, start_ms, app_id, attempt);
+                    if dir.exists() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        // drop the date directory once empty
+                        let _ = std::fs::remove_dir(d.path().join(dir.parent().and_then(|p| p.file_name()).unwrap_or_default()));
+                        let _ = std::fs::remove_dir(d.path());
+                    }
+                }
+            }
         }
     }
 }

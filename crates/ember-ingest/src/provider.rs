@@ -31,6 +31,10 @@ pub enum Source {
 
 pub struct LoadedApp {
     pub store: Arc<AppStore>,
+    /// estimated heap size of `store`, for the cache's memory budget
+    pub bytes: usize,
+    /// the diagnosis of this store, computed on first request
+    pub report: std::sync::OnceLock<serde_json::Value>,
     pub source: Source,
     pub attempt: AttemptListing,
     pub app_id: String,
@@ -68,6 +72,12 @@ pub struct HistoryProvider {
     end_chunk: u64,
     fast_in_progress: bool,
     pub last_scan_ms: Mutex<i64>,
+    /// memory budget of the UI cache (`ember.cache.maxMemoryMb`)
+    cache_budget: usize,
+    /// cold replays at once (`ember.replay.maxConcurrent`)
+    replays: ember_core::util::Slots,
+    /// running attempts: the log fingerprint of the last background refresh
+    live_seen: Mutex<HashMap<Key, (u64, i64, Option<u64>)>>,
 }
 
 impl HistoryProvider {
@@ -78,8 +88,12 @@ impl HistoryProvider {
     pub fn with_index(conf: Conf, store: Arc<dyn LogStore>, index: Option<Arc<Indexer>>) -> Arc<Self> {
         let end_chunk = conf
             .get("spark.history.fs.endEventReparseChunkSize")
-            .and_then(parse_bytes)
+            .and_then(ember_core::util::parse_bytes)
             .unwrap_or(1024 * 1024);
+        let conf_for_budget = conf.clone();
+        // each cold replay already uses every parser thread; more than one
+        // per two cores only adds memory
+        let replays = conf.get_usize("ember.replay.maxConcurrent", (num_threads() / 2).max(1));
         Arc::new(HistoryProvider {
             status_conf: conf.status(),
             retained_apps: conf.get_usize("spark.history.retainedApplications", 50),
@@ -101,6 +115,9 @@ impl HistoryProvider {
             cache: Mutex::new(vec![]),
             loading: Mutex::new(HashMap::new()),
             last_scan_ms: Mutex::new(-1),
+            cache_budget: cache_budget(&conf_for_budget),
+            replays: ember_core::util::Slots::new(replays),
+            live_seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -225,6 +242,10 @@ impl HistoryProvider {
                 if let Err(e) = ix.queries.apply_retention(ix.query_retention_days, now) {
                     tracing::warn!("statement retention failed: {e}");
                 }
+                let listed: Vec<AttemptListing> = apps.iter().flat_map(|a| a.attempts.iter().cloned()).collect();
+                if !listed.is_empty() {
+                    ix.gc(&listed);
+                }
             }
         }
         let mut q = self.queue.lock();
@@ -237,16 +258,61 @@ impl HistoryProvider {
             }
         }
         drop(q);
-        // running apps: refresh their live state and catalog row
+        // running apps whose log changed: refresh the live state, index it
+        // (catalog row, statements) and serve that view to requests
+        self.live_seen.lock().retain(|k, _| live.contains(k));
         for app in &apps {
             for a in app.attempts.iter().filter(|a| !a.info.completed) {
-                if let Some(store) = self.load_store(&app.id, a).map(|x| x.0) {
-                    if let Err(e) = ix.index(&app.id, &app.name, a, &store) {
-                        tracing::warn!("live index of {} failed: {e}", app.id);
-                    }
+                let key: Key = (app.id.clone(), a.info.attempt_id.clone());
+                if self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
+                    continue;
                 }
+                let lock = self.loading.lock().entry(key.clone()).or_default().clone();
+                let _guard = lock.lock();
+                let t = std::time::Instant::now();
+                let Some((store, source, events)) = self.load_store(&app.id, a, true) else { continue };
+                let store = Arc::new(store);
+                if let Err(e) = ix.index(&app.id, &app.name, a, &store) {
+                    tracing::warn!("live index of {} failed: {e}", app.id);
+                    continue;
+                }
+                self.live_seen.lock().insert(key.clone(), a.fingerprint);
+                self.cache_put(key, self.loaded(app, a, store, source, events, t));
             }
         }
+    }
+
+    fn loaded(&self, app: &AppListing, a: &AttemptListing, store: Arc<AppStore>, source: Source, events: u64, t: std::time::Instant) -> Arc<LoadedApp> {
+        Arc::new(LoadedApp {
+            bytes: store.approx_bytes(),
+            report: Default::default(),
+            store,
+            source,
+            attempt: a.clone(),
+            app_id: app.id.clone(),
+            app_name: app.name.clone(),
+            replay_millis: t.elapsed().as_millis(),
+            events,
+        })
+    }
+
+    /// Adds to the UI cache, then evicts the least recently used apps beyond
+    /// `spark.history.retainedApplications` or the memory budget (the newest
+    /// always stays).
+    fn cache_put(&self, key: Key, loaded: Arc<LoadedApp>) {
+        let mut cache = self.cache.lock();
+        cache.retain(|(k, _)| *k != key);
+        cache.push((key, loaded));
+        let mut bytes: usize = cache.iter().map(|(_, l)| l.bytes).sum();
+        while cache.len() > 1 && (cache.len() > self.retained_apps.max(1) || bytes > self.cache_budget) {
+            let (_, gone) = cache.remove(0);
+            bytes -= gone.bytes;
+        }
+    }
+
+    /// Bytes held by the UI cache, by its estimate.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.lock().iter().map(|(_, l)| l.bytes).sum()
     }
 
     /// Index queued applications until the queue is empty.
@@ -263,7 +329,7 @@ impl HistoryProvider {
             // for the same app waits for this replay instead of starting another
             let store = match hint {
                 Some(s) => Some(s),
-                None => self.get_app(&app.id, key.1.as_deref()).map(|l| l.store.clone()),
+                None => self.load_for_index(&app, &a),
             };
             let Some(store) = store else { continue };
             match ix.index(&app.id, &app.name, &a, &store) {
@@ -337,7 +403,9 @@ impl HistoryProvider {
             return Some(hit);
         }
         let t = std::time::Instant::now();
-        let (store, source, events) = self.load_store(app_id, &attempt)?;
+        // a request for a running app shows its live state without handing
+        // statements off: the background refresh writes them
+        let (store, source, events) = self.load_store(app_id, &attempt, false)?;
         let store = Arc::new(store);
         tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
         if attempt.info.completed && source != Source::Snapshot {
@@ -349,27 +417,37 @@ impl HistoryProvider {
                 }
             }
         }
-        let loaded = Arc::new(LoadedApp {
-            store,
-            source,
-            attempt: attempt.clone(),
-            app_id: app.id.clone(),
-            app_name: app.name.clone(),
-            replay_millis: t.elapsed().as_millis(),
-            events,
-        });
-        let mut cache = self.cache.lock();
-        cache.retain(|(k, _)| *k != key);
-        cache.push((key, loaded.clone()));
-        while cache.len() > self.retained_apps.max(1) {
-            cache.remove(0);
-        }
+        let loaded = self.loaded(&app, &attempt, store, source, events, t);
+        self.cache_put(key, loaded.clone());
         Some(loaded)
+    }
+
+    /// The store of a finished attempt for the indexer: from the UI cache if
+    /// it is there, else loaded under the same per-app lock as requests (so
+    /// the log is replayed once) but not added to the cache, so background
+    /// indexing doesn't evict the apps people are looking at.
+    pub fn store_for(&self, app_id: &str, attempt_id: Option<&str>) -> Option<Arc<AppStore>> {
+        let app = self.app_listing(app_id)?;
+        let a = app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == attempt_id)?.clone();
+        self.load_for_index(&app, &a)
+    }
+
+    fn load_for_index(&self, app: &AppListing, a: &AttemptListing) -> Option<Arc<AppStore>> {
+        let key: Key = (app.id.clone(), a.info.attempt_id.clone());
+        if let Some(hit) = self.cached(&key, a) {
+            return Some(hit.store.clone());
+        }
+        let lock = self.loading.lock().entry(key.clone()).or_default().clone();
+        let _guard = lock.lock();
+        if let Some(hit) = self.cached(&key, a) {
+            return Some(hit.store.clone());
+        }
+        self.load_store(&app.id, a, true).map(|(s, _, _)| Arc::new(s))
     }
 
     /// Produce the store for an attempt without touching the UI cache:
     /// a running app's live tail, a finished tail, a snapshot, or a replay.
-    pub fn load_store(&self, app_id: &str, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
+    pub fn load_store(&self, app_id: &str, attempt: &AttemptListing, hand_off: bool) -> Option<(AppStore, Source, u64)> {
         let key: Key = (app_id.to_string(), attempt.info.attempt_id.clone());
         let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
         if self.tail_enabled {
@@ -389,10 +467,12 @@ impl HistoryProvider {
                     }
                 };
                 let mut st = tail.lock();
+                // a new tail reads the whole log so far: that is a cold replay
+                let _slot = (st.events == 0).then(|| self.replays.acquire());
                 if let Err(e) = st.advance(&reader) {
                     tracing::warn!("tailing {} failed: {e}", attempt.log_path);
                 }
-                let store = st.view(attempt.info.last_updated);
+                let store = st.view(attempt.info.last_updated, hand_off, attempt.info.completed);
                 let events = st.events;
                 drop(st);
                 if attempt.info.completed {
@@ -410,6 +490,7 @@ impl HistoryProvider {
                 return Some((s, Source::Snapshot, 0));
             }
         }
+        let _slot = self.replays.acquire();
         let (store, stats) = eventlog::parallel::replay_parallel(reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads);
         tracing::info!(
             "replayed {} ({} events, {:.1} MiB) in {} ms",
@@ -425,14 +506,11 @@ impl HistoryProvider {
         let mut cache = self.cache.lock();
         let pos = cache.iter().position(|(k, _)| k == key)?;
         let entry = cache[pos].1.clone();
-        // incomplete apps are reloaded when their log changed
-        if !entry.attempt.info.completed {
-            if let Some(r) = EventLogReader::open(self.store.clone(), &attempt.log_path) {
-                if r.fingerprint() != entry.attempt.fingerprint {
-                    cache.remove(pos);
-                    return None;
-                }
-            }
+        // a running app is reloaded when its log changed, as of the last
+        // scan (no storage request per page view)
+        if !entry.attempt.info.completed && entry.attempt.fingerprint != attempt.fingerprint {
+            cache.remove(pos);
+            return None;
         }
         // LRU: move to the back
         let e = cache.remove(pos);
@@ -472,16 +550,14 @@ pub fn num_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
 
-fn parse_bytes(s: &str) -> Option<u64> {
-    let s = s.trim().to_ascii_lowercase();
-    let idx = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let n: u64 = s[..idx].parse().ok()?;
-    let mult = match s[idx..].trim() {
-        "" | "b" => 1,
-        "k" | "kb" => 1 << 10,
-        "m" | "mb" => 1 << 20,
-        "g" | "gb" => 1 << 30,
-        _ => return None,
-    };
-    Some(n * mult)
+/// The UI cache's memory budget: `ember.cache.maxMemoryMb`, else 40% of the
+/// container's memory limit (Kubernetes), else 2 GiB.
+fn cache_budget(conf: &Conf) -> usize {
+    if let Some(mb) = conf.get("ember.cache.maxMemoryMb").and_then(|v| v.trim().parse::<usize>().ok()) {
+        return mb << 20;
+    }
+    match ember_core::util::container_memory_limit() {
+        Some(limit) => (limit as f64 * 0.4) as usize,
+        None => 2 << 30,
+    }
 }

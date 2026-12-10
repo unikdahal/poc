@@ -107,7 +107,8 @@ async fn sql(p: &Arc<HistoryProvider>, req: Request) -> Response<Body> {
         return crate::v2::error(crate::v2::V2Error(StatusCode::SERVICE_UNAVAILABLE, "indexing is disabled".into()));
     };
     if req.uri().path() == "/v2/sql/schema" {
-        return match engine.schema().await {
+        let generation = p.index.as_ref().map(|ix| ix.warehouse.generation()).unwrap_or(0);
+        return match engine.schema(generation).await {
             Ok(s) => crate::v2::json(&serde_json::json!(
                 s.into_iter().map(|(t, cols)| serde_json::json!({"table": t, "columns": cols.into_iter().map(|(n, ty)| serde_json::json!({"name": n, "type": ty})).collect::<Vec<_>>()})).collect::<Vec<_>>()
             )),
@@ -131,7 +132,8 @@ async fn sql(p: &Arc<HistoryProvider>, req: Request) -> Response<Body> {
         return crate::v2::error(crate::v2::V2Error(StatusCode::BAD_REQUEST, "missing \"sql\"".into()));
     };
     let limit = v.get("limit").and_then(|l| l.as_u64()).map(|l| (l as usize).min(max_rows)).unwrap_or(max_rows.min(1000));
-    match engine.query(sql, limit, timeout).await {
+    let generation = p.index.as_ref().map(|ix| ix.warehouse.generation()).unwrap_or(0);
+    match engine.query(sql, limit, timeout, generation).await {
         Ok(r) => crate::v2::json(&serde_json::json!({
             "columns": r.columns.iter().map(|(n, t)| serde_json::json!({"name": n, "type": t})).collect::<Vec<_>>(),
             "rows": r.rows,
@@ -159,27 +161,42 @@ pub fn event_logs_zip(p: &Arc<HistoryProvider>, app_id: &str, attempt: Option<&s
     if readers.is_empty() {
         return Err(ApiError::Status(StatusCode::SERVICE_UNAVAILABLE, format!("Event logs are not available for app: {app_id}.")));
     }
-    let mut buf = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for r in readers {
-            for (name, file) in r.zip_entries() {
-                match file {
-                    None => {
-                        let _ = zip.add_directory(name.trim_end_matches('/'), opts);
-                    }
-                    Some(f) => {
-                        let unavailable = |e: std::io::Error| ApiError::Status(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
-                        zip.start_file(name, opts).map_err(|e| ApiError::Status(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-                        let mut src = r.store.open_at(&f, 0).map_err(unavailable)?;
-                        std::io::copy(&mut src, &mut zip).map_err(unavailable)?;
+    // Written on a thread into a bounded channel and streamed as it is
+    // produced, so a multi-GB log never sits in memory. Entries use data
+    // descriptors, as Java's ZipOutputStream writes them. A storage error
+    // half way ends the download early.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    std::thread::Builder::new()
+        .name("ember-logs-zip".into())
+        .spawn(move || {
+            let err_tx = tx.clone();
+            let w = ChanWriter { tx, buf: Vec::with_capacity(CHUNK) };
+            let r = (|| -> std::io::Result<()> {
+                let mut zip = zip::ZipWriter::new_stream(w);
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+                for r in readers {
+                    for (name, file) in r.zip_entries() {
+                        match file {
+                            None => {
+                                zip.add_directory(name.trim_end_matches('/'), opts).map_err(std::io::Error::other)?;
+                            }
+                            Some(f) => {
+                                zip.start_file(name, opts).map_err(std::io::Error::other)?;
+                                let mut src = r.store.open_at(&f, 0)?;
+                                std::io::copy(&mut src, &mut zip)?;
+                            }
+                        }
                     }
                 }
+                let mut w = zip.finish().map_err(std::io::Error::other)?.into_inner();
+                std::io::Write::flush(&mut w)
+            })();
+            if let Err(e) = r {
+                tracing::warn!("event log download failed: {e}");
+                let _ = err_tx.blocking_send(Err(e));
             }
-        }
-        zip.finish().map_err(|e| ApiError::Status(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-    }
+        })
+        .map_err(|e| ApiError::Status(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     let name = match attempt {
         Some(a) => format!("eventLogs-{app_id}-{a}.zip"),
         None => format!("eventLogs-{app_id}.zip"),
@@ -188,6 +205,43 @@ pub fn event_logs_zip(p: &Arc<HistoryProvider>, app_id: &str, attempt: Option<&s
         .status(200)
         .header(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))
         .header(header::CONTENT_DISPOSITION, format!("attachment; filename={name}"))
-        .body(Body::from(buf.into_inner()))
+        .body(Body::from_stream(ChanStream(rx)))
         .unwrap())
+}
+
+const CHUNK: usize = 256 << 10;
+
+/// A writer that sends what is written, in chunks, to a channel.
+struct ChanWriter {
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for ChanWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        if self.buf.len() >= CHUNK {
+            self.flush()?;
+        }
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+            // the client went away: stop writing
+            self.tx.blocking_send(Ok(chunk)).map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        }
+        Ok(())
+    }
+}
+
+struct ChanStream(tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>);
+
+impl futures_core::Stream for ChanStream {
+    type Item = std::io::Result<Vec<u8>>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
 }

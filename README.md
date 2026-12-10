@@ -8,12 +8,15 @@ of that it adds:
 - a searchable history of every SQL statement across all engines, Kyuubi
   engines included, by day and by SQL text;
 - automatic diagnosis of each run (skew, spill, GC time, lost executors,
-  small files, idle cores, missed broadcast joins);
+  small files, idle cores, missed broadcast joins, streaming backlog);
+- Structured Streaming runs: rates, batch durations, state and sources;
 - cost estimates;
 - run-to-run comparison;
 - table lineage for lakehouse queries;
 - read-only SQL over all runs;
-- a new web UI.
+- a new web UI;
+- a container image and Helm chart for Kubernetes (see
+  [docs/kubernetes.md](docs/kubernetes.md)).
 
 ![Diagnosis of a skewed run](docs/diagnosis.png)
 
@@ -45,13 +48,20 @@ cargo build --release
 
 Without `ui/dist` the binary still builds and serves the classic Spark UI.
 
+On Kubernetes, use the image (`docker build .`) and the Helm chart in
+`deploy/helm/ember`. [docs/kubernetes.md](docs/kubernetes.md) covers
+storage identity, proxies, access control and sizing.
+
 Configuration comes from these sources, later ones winning:
 
-1. `spark-defaults.conf`
+1. `spark-defaults.conf`. `--properties-file` may be repeated, and later files win, so a Secret can add to a ConfigMap.
 2. `ember.toml` (`--config`)
 3. `SPARK_HISTORY_OPTS`
 4. `EMBER_LOG_DIR`, `EMBER_PORT`, `EMBER_DATA_DIR`
 5. `--conf k=v` or `-Dk=v`
+
+As in Spark, `${env:NAME}` in a value is replaced by that environment
+variable.
 
 Spark's names are the canonical ones; `ember.toml` also accepts the short
 aliases `ingest.log_directory`, `server.port` and `store.data_dir`.
@@ -64,17 +74,58 @@ aliases `ingest.log_directory`, `server.port` and `store.data_dir`.
 | `ember.index.enabled` | `true` | background indexing, diagnostics, `/v2` |
 | `ember.tail.enabled` | `true` | incremental replay of running apps |
 | `ember.replay.threads` | CPU count | JSON parser threads per replay |
+| `ember.replay.maxConcurrent` | half the CPUs | cold replays that may run at once |
+| `ember.cache.maxMemoryMb` | 40% of the container memory limit, else 2 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
+| `ember.snapshots.maxDiskUsage` | `spark.history.store.maxDiskUsage`, else `10g` | disk for snapshots of loaded applications; the least recently used are deleted first |
 | `ember.queries.retentionDays` | `30` | how long SQL statements stay searchable, independent of the event logs |
 | `ember.queries.cacheMb` | `256` | memory for cached statement metadata (least recently used days are dropped) |
 | `ember.cost.vcpuHourUsd` / `memoryGbHourUsd` / `spotDiscount` | 0.034 / 0.0045 / 0 | placeholder prices: set your own |
 | `ember.query.maxRows` / `timeout` / `maxMemoryMb` | 10000 / 30s / 1024 | limits for `POST /v2/sql` |
 | `ember.storage.<key>` | | passed to OpenDAL as-is |
+| `ember.auth.userHeader` / `groupsHeader` | | headers an authenticating proxy sets: who is asking, for the ACLs |
+| `ember.health.scanStallTimeout` | `30min` | `/healthz` fails while a log scan runs longer than this |
+| `EMBER_LOG_FORMAT` (env) | text | `json` for one JSON object per log line |
+
+These Spark history server settings behave as in Spark:
+
+| Setting | |
+|---|---|
+| `spark.ui.proxyBase` | path prefix behind a proxy. `APPLICATION_WEB_PROXY_BASE` and `X-Forwarded-Context` also work. |
+| `spark.history.ui.acls.enable`, `spark.history.ui.admin.acls[.groups]` | access control (see below) |
+| `spark.history.custom.executor.log.url` [`.applyIncompleteApplication`] | executor log links built from `{{ATTRIBUTE}}` placeholders, `{{FILE_NAME}}` included |
+| `spark.history.fs.cleaner.enabled` / `interval` / `maxAge` / `maxNum` | deletes old event logs. This is the only time Ember writes to the log directory. |
+| `spark.history.retainedApplications`, `spark.ui.retained*`, `spark.sql.ui.retainedExecutions` | as in Spark |
+| `spark.sql.streaming.ui.retainedQueries` / `retainedProgressUpdates` | Structured Streaming retention |
+| `spark.redaction.regex` | values hidden in the environment, the warehouse and run diffs |
 
 For object stores, the Hadoop settings already in `spark-defaults.conf` are
-mapped to OpenDAL. These include `spark.hadoop.fs.s3a.endpoint`,
-`spark.hadoop.fs.s3a.access.key` and `secret.key`, and
-`spark.hadoop.fs.azure.account.key.<host>`. Otherwise the usual
-environment credential chains apply.
+mapped to OpenDAL:
+
+- S3A: endpoint, region, keys, path-style access, assumed roles, anonymous access and per-bucket overrides.
+- ABFS: SharedKey, OAuth client credentials and SAS. `abfss://` uses the Data Lake Gen2 API on the dfs endpoint.
+
+Otherwise each cloud's default credential chain applies. That chain includes
+EKS IRSA and Pod Identity, AKS workload identity and GKE workload identity.
+
+### Access control
+
+With `spark.history.ui.acls.enable=true`, an attempt is visible to:
+
+- its owner;
+- the users and groups in its own `spark.admin.acls[.groups]` and `spark.ui.view.acls[.groups]`;
+- the history admins.
+
+This matches Spark. Ember does not authenticate anyone. Like Spark behind
+a servlet filter, it takes the user, and optionally the groups, from headers
+set by an authenticating proxy (`ember.auth.userHeader`, `groupsHeader`).
+Only that proxy must be able to reach Ember.
+
+What changes for a non-admin:
+
+- `/api/v1/applications` stays unfiltered, as in Spark.
+- Everything under one application answers 403, with Spark's message.
+- Ember's own lists and statement search show only visible runs.
+- The SQL console and the table and pipeline catalogues are for admins, since they span every application.
 
 ## What is verified, and how
 
@@ -140,7 +191,35 @@ the reference. The result:
 rule (`tools/gen_fixtures.py`). Each log must produce exactly its finding,
 with the expected severity and a recommendation. The diff engine must also
 report `BroadcastHashJoin -> SortMergeJoin` together with the config change
-that caused it. All 10 tests pass.
+that caused it. A Structured Streaming log, whose input runs at twice its
+processing rate, must produce exactly the backlog finding. All 11 tests pass.
+
+**Access control, proxies, cleaner.** Each of these is tested through the
+real router, with requests built as the proxy would send them:
+
+- `crates/ember-api/tests/access.rs` covers:
+  - owner, view-ACL, group and admin access;
+  - Spark's 403 message;
+  - the 401 for a request without identity;
+  - list filtering from the index;
+  - admin-only views;
+  - links, redirects and assets under `spark.ui.proxyBase`.
+- `tools/ui_smoke.py` loads every page twice, at the root and behind `/spark-history`, in Chrome.
+- `crates/ember-ingest/tests/cleaner.rs` covers the age, count and interval policies, and that the cleaner is off by default.
+
+**Kubernetes packaging.** These checks ran on the release binary, as uid
+65532, with a configuration rendered from the chart:
+
+- the probes;
+- identity headers and `${env:}` references;
+- a second properties file;
+- the prefix;
+- a clean exit on SIGTERM.
+
+The Docker image and `helm lint` could not run where this was built, because
+image registries and Helm's download host were not reachable. The CI workflow
+(`.github/workflows/ci.yml`) builds the image and lints the chart, and
+renders it with default and all-features values through `kubeconform`.
 
 **Query history.** Tested on real Spark 3.5.8 logs written by
 `tools/gen_kyuubi.py`: three long-lived engines running statements from
@@ -232,7 +311,8 @@ view.
 | `GET /v2/status` | counts, index queue, live tails |
 | `GET /v2/apps?q=&severity=` | runs with cost, severity, totals; `q` matches name, id, user, tags and tables |
 | `GET /v2/apps/{id}[/{attempt}]/diagnostics` | findings with evidence, cost estimate, utilisation, tables, changes since the previous run |
-| `GET /v2/apps/{id}/timeline/tasks` | packed binary task timeline (`EMB1` header + typed columns) |
+| `GET /v2/apps/{id}/timeline/tasks` | packed binary task timeline (`EMB2` header + typed columns; task starts are f64) |
+| `GET /v2/apps/{id}/streaming` | Structured Streaming runs with their retained progress |
 | `GET /v2/apps/{id}/utilization?bucket=1s\|5s\|30s` | allocated vs busy cores over time |
 | `GET /v2/apps/{id}/sql/{exec}/graph` | plan graph with per-operator time, spill, shuffle and rows |
 | `GET /v2/apps/{id}/stages/{s}/{a}/skew` | per-task distribution of one stage |
@@ -244,6 +324,7 @@ view.
 | `GET /v2/queries/{app}/{attempt\|_}/{key}[?plan=false]` | one statement with its full SQL and the plan of its longest SQL execution |
 | `GET /v2/query-runs/{fingerprint}?around=&limit=` | runs of the same query nearest in time |
 | `GET /metrics` | Prometheus |
+| `GET /healthz`, `/readyz` | liveness; readiness (after the first scan of the log directory) |
 
 ## How Query history works
 
@@ -277,13 +358,14 @@ symptoms, not their cause.
 
 | Rule | Fires when |
 |---|---|
-| Skew | at least 20 tasks, p99 > 30 s, and p99/median > 5 in duration or in shuffle read |
+| Skew | at least 20 tasks, the slowest over 30 s, and slowest/median > 5 in duration or in shuffle read. If shuffle read is even, it is reported as a straggler. |
 | Spill | a stage spilled more than 100 MiB to disk |
 | GC time | GC took more than 15% of task run time (stage over 60 s). It is reported as a measurement only; Ember gives no GC-tuning advice |
-| Lost executors | the removal reason says the container was killed for memory (exit 137, OOM, memory limits) |
-| Small files | a scan read at least 1,000 files averaging under 8 MiB |
+| Lost executors | the removal reason says the container was killed for memory (exit 137, SIGKILL, OOM, memory limits) |
+| Small files | a scan read at least 1,000 files averaging under 8 MiB. The fix is named for the format the scan shows: Iceberg, Delta or Hudi. |
 | Idle cores | over 40% of allocated core time idle, in apps over 2 minutes |
-| Missed broadcast | a sort-merge join with one side under 100 MiB while `autoBroadcastJoinThreshold` is -1 |
+| Missed broadcast | a sort-merge join with a side under 100 MiB that its join type could broadcast. The message depends on the cause: broadcasts disabled, the side just above the threshold, or under it with stale statistics. |
+| Streaming backlog | over a run's last 20 batches with data (at least 5), the median input rate exceeds the median processing rate by over 20% |
 
 Cost is an estimate:
 
@@ -303,10 +385,26 @@ labels, YARN tags).
 - **`/api/v1/version` stays `4.0.1`**, because clients compare versions.
 - **Warehouse layout is `<table>/date=/app_id=/attempt=/data.parquet`.** The
   partition directories have to be innermost for hive-style discovery.
-- **Not built yet:** HA mode (Postgres catalog, multiple ingest workers),
-  OIDC, SPNEGO and ACLs, the zero-fork JVM push plugin, the event-log
-  cleaner, and serving the warehouse from object storage. The SQL console
-  uses CodeMirror rather than Monaco.
+- **Not built yet:**
+  - HA mode (Postgres catalog, multiple ingest workers). Ember runs as one replica.
+  - Built-in authentication (OIDC, SPNEGO). Identity comes from a proxy.
+  - The zero-fork JVM push plugin.
+  - Serving the warehouse from object storage.
+  - The Structured Streaming page of the classic UI. Streaming runs are in the new UI and `/v2`.
+  - The SQL console uses CodeMirror rather than Monaco.
+
+## Known limits
+
+- **The warehouse is not compacted.** Each attempt writes its own small
+  Parquet files per table, so listing cost in the SQL console grows with the
+  number of runs kept.
+- **Statements that fail before running need Kyuubi's events.** A
+  statement that fails analysis never starts a SQL execution, so Spark logs
+  nothing for it. Only Kyuubi's operation events record it. Statements that
+  fail while running show their state and error either way.
+- **First read of a huge running engine.** The first time Ember reads a
+  long-running engine's log, it holds that engine's statements in memory until
+  they are handed to the index. Later reads only add what is new.
 
 ## License
 

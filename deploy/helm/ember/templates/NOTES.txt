@@ -1,0 +1,23 @@
+Ember is starting. It answers /readyz once its first scan of
+{{ index .Values.sparkConf "spark.history.fs.logDirectory" }} is done.
+
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ $.Values.proxyBase }}/
+{{- end }}
+{{- else }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ember.fullname" . }} 18080:{{ .Values.service.port }}
+  then open http://localhost:18080{{ .Values.proxyBase }}/
+{{- end }}
+
+Spark-compatible REST API: /api/v1   Ember API: /v2   Prometheus: /metrics
+{{- if and .Values.auth.aclsEnabled (not .Values.auth.userHeader) }}
+
+WARNING: auth.aclsEnabled is on but auth.userHeader is empty, so no request
+carries a user and (as in Spark) nothing is restricted.
+{{- end }}
+{{- if and .Values.auth.userHeader (not .Values.networkPolicy.enabled) }}
+
+NOTE: identity comes from the {{ .Values.auth.userHeader }} header. Enable
+networkPolicy so only your auth proxy can reach Ember and set it.
+{{- end }}

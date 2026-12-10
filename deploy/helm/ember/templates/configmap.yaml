@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ember.fullname" . }}
+  labels:
+    {{- include "ember.labels" . | nindent 4 }}
+data:
+  spark-defaults.conf: |
+    # rendered by the ember chart from .Values.sparkConf
+    {{- include "ember.sparkConf" . | trim | nindent 4 }}

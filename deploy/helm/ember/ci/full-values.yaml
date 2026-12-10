@@ -1,0 +1,43 @@
+# Every optional feature on: rendered and schema-checked in CI.
+proxyBase: /spark-history
+logFormat: json
+auth:
+  aclsEnabled: true
+  adminUsers: [root]
+  adminGroups: [platform]
+  userHeader: X-Forwarded-User
+  groupsHeader: X-Forwarded-Groups
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: spark-history.example.com
+      paths:
+        - path: /spark-history
+          pathType: Prefix
+  tls:
+    - hosts: [spark-history.example.com]
+      secretName: spark-history-tls
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+metrics:
+  serviceMonitor:
+    enabled: true
+secretConf:
+  existingSecret: ember-secrets
+env:
+  - name: S3_SECRET_KEY
+    valueFrom:
+      secretKeyRef: {name: ember-s3, key: secret}
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ember
+sparkConf:
+  spark.history.fs.logDirectory: s3a://my-bucket/spark-events
+  spark.hadoop.fs.s3a.secret.key: ${env:S3_SECRET_KEY}
+  spark.history.fs.cleaner.enabled: "true"
+  spark.history.fs.cleaner.maxNum: 100000

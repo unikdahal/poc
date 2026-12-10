@@ -1,0 +1,163 @@
+# Ember runs as a single replica: its catalog is SQLite and its index lives on
+# one ReadWriteOnce volume. Pods are replaced with the Recreate strategy.
+
+image:
+  repository: ghcr.io/unikdahal/ember
+  # defaults to the chart's appVersion
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Spark history server settings, written to spark-defaults.conf as they would
+# be for Spark's own history server (spark.history.*, spark.hadoop.*,
+# spark.ui.*, ember.*). Quote values. The chart sets the port, the data
+# directory and the settings under `auth` and `proxyBase` itself.
+sparkConf:
+  spark.history.fs.logDirectory: "s3a://my-bucket/spark-events"
+  spark.history.fs.update.interval: "10s"
+  spark.history.retainedApplications: "50"
+  # spark.hadoop.fs.s3a.endpoint.region: "eu-west-1"
+  # spark.history.fs.cleaner.enabled: "true"   # deletes old logs: needs write access
+  # ember.cache.maxMemoryMb: ""                # default: 40% of the memory limit
+  # ember.snapshots.maxDiskUsage: "10g"
+  # ember.queries.retentionDays: "30"
+
+# Secret settings (keys, client secrets): an existing Secret holding a
+# properties file, read after spark-defaults.conf. Alternatively reference
+# environment variables from sparkConf with ${env:NAME} and set them in `env`.
+secretConf:
+  existingSecret: ""
+  key: spark-secrets.conf
+
+env: []
+#  - name: S3_SECRET_KEY
+#    valueFrom: {secretKeyRef: {name: ember-s3, key: secret}}
+envFrom: []
+
+# Log level: RUST_LOG syntax
+logLevel: info
+# text, or json (one object per line, for log pipelines)
+logFormat: text
+
+# Path prefix when served behind a proxy under a sub-path (spark.ui.proxyBase),
+# e.g. /spark-history. Requests work with or without the prefix.
+proxyBase: ""
+
+# Access control as in Spark's history server (spark.history.ui.acls.enable).
+# Ember does not authenticate: put an authenticating proxy (oauth2-proxy,
+# ingress external auth) in front and name the headers it sets. Enable the
+# NetworkPolicy below so nothing can bypass the proxy and set them itself.
+auth:
+  aclsEnabled: false
+  adminUsers: []
+  adminGroups: []
+  # e.g. X-Forwarded-User, X-Auth-Request-User
+  userHeader: ""
+  # comma-separated groups, e.g. X-Forwarded-Groups
+  groupsHeader: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  # Cloud identity for the log bucket:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ember   (IRSA)
+  #   azure.workload.identity/client-id: <client id>                     (also set podLabels below)
+  #   iam.gke.io/gcp-service-account: ember@project.iam.gserviceaccount.com
+  annotations: {}
+  automountToken: true
+
+podLabels: {}
+#  azure.workload.identity/use: "true"
+podAnnotations: {}
+
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  # The index is about 1% of the event-log volume it covers, plus snapshots
+  # (ember.snapshots.maxDiskUsage, default 10g). See docs/sizing.
+  size: 20Gi
+  annotations: {}
+
+# Scratch space for the SQL console's spills
+tmp:
+  sizeLimit: 8Gi
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 4Gi
+  limits:
+    # Ember sizes its caches from this limit (40% for loaded applications);
+    # keep requests equal to it.
+    memory: 4Gi
+
+service:
+  type: ClusterIP
+  port: 18080
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: spark-history.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach the HTTP port (NetworkPolicy `from` entries):
+  # the ingress controller or auth proxy, and Prometheus for /metrics.
+  from: []
+  #  - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+  # Egress is left open (object storage, cloud credential endpoints).
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+probes:
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+# In-flight requests finish on SIGTERM; a large replay may need longer.
+terminationGracePeriodSeconds: 60
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+extraVolumes: []
+extraVolumeMounts: []

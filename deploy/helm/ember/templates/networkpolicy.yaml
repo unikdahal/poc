@@ -1,0 +1,27 @@
+{{- if .Values.networkPolicy.enabled }}
+# Only the listed peers (the auth proxy or ingress controller, Prometheus)
+# reach Ember, so identity headers cannot be forged by bypassing the proxy.
+# With no peers listed, nothing may connect.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ember.fullname" . }}
+  labels:
+    {{- include "ember.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ember.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  {{- if .Values.networkPolicy.from }}
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      from:
+        {{- toYaml .Values.networkPolicy.from | nindent 8 }}
+  {{- else }}
+  # an empty `from` would admit everyone; no rules admits no one
+  ingress: []
+  {{- end }}
+{{- end }}

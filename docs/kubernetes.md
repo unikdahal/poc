@@ -1,0 +1,192 @@
+# Running Ember on Kubernetes
+
+Ember ships as a container image (`Dockerfile`) and a Helm chart
+(`deploy/helm/ember`). This page covers what the chart sets up, how to point
+it at your event logs, how to put it behind a proxy with access control, and
+how to size it.
+
+## What runs
+
+| | |
+|---|---|
+| Replicas | 1. The catalog is SQLite and the index lives on one volume, so one pod owns it. The Deployment uses the `Recreate` strategy: the old pod stops before the new one starts. |
+| Port | 18080 (`http`) |
+| `/healthz` | liveness. 200 while the process answers, 503 if a log-directory scan has been running longer than `ember.health.scanStallTimeout` (30 min), which usually means a hung storage call. |
+| `/readyz` | readiness. 503 until the first scan of the log directory has finished, then 200. A scan that could not list the directory still counts as done, and the body says why. |
+| `/metrics` | Prometheus (enable `metrics.serviceMonitor` for the Prometheus Operator) |
+| `/data` | PersistentVolumeClaim: catalog, snapshots, statement index, Parquet warehouse. The claim has `helm.sh/resource-policy: keep`, so uninstalling the release does not drop the index. |
+| `/tmp` | emptyDir (`tmp.sizeLimit`, 8Gi by default) for SQL console spills |
+| User | 65532, non-root, read-only root filesystem, no capabilities, `RuntimeDefault` seccomp |
+| SIGTERM | stops accepting connections and lets in-flight requests finish (`terminationGracePeriodSeconds`, 60 s). Every index file is written under a temporary name and renamed, so stopping mid-write loses nothing. |
+
+## Install
+
+The chart expects an image. CI builds and publishes
+`ghcr.io/<owner>/ember:<version>` for `v*` tags. To build your own:
+
+```bash
+docker build -t registry.example.com/ember:0.2.0 .
+docker build --build-arg CARGO_FEATURES=hdfs -t registry.example.com/ember:0.2.0-hdfs .   # hdfs:// support
+```
+
+A minimal install for logs in S3, with IRSA:
+
+```yaml
+# values-prod.yaml
+image:
+  repository: registry.example.com/ember
+  tag: "0.2.0"
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/spark-history
+sparkConf:
+  spark.history.fs.logDirectory: s3a://data-platform-logs/spark-events
+  spark.hadoop.fs.s3a.endpoint.region: eu-west-1
+persistence:
+  size: 50Gi
+resources:
+  requests: {cpu: "2", memory: 8Gi}
+  limits: {memory: 8Gi}
+```
+
+```bash
+helm upgrade --install spark-history deploy/helm/ember -n data -f values-prod.yaml
+kubectl -n data rollout status deploy/spark-history-ember
+```
+
+`sparkConf` becomes `spark-defaults.conf`, the same keys Spark's own history
+server reads. The chart owns the port, the data directory and whatever it
+derives from `proxyBase` and `auth`. A change to `sparkConf` rolls the pod,
+because the pod template carries a checksum of the rendered config.
+
+## Event-log storage
+
+Ember reads the `spark.hadoop.*` settings your Spark jobs already use to write
+the logs, so the history server needs no second copy of the storage
+configuration. `ember.storage.<opendal option>` overrides anything derived.
+
+**Credentials.** Prefer workload identity to keys. With nothing set
+explicitly, each cloud's default chain is used:
+
+| Cloud | Identity | Chart values |
+|---|---|---|
+| AWS | IRSA (web identity), EKS Pod Identity, instance profile | `serviceAccount.annotations: {eks.amazonaws.com/role-arn: ...}` for IRSA; nothing for Pod Identity |
+| Azure | AKS workload identity, managed identity | `serviceAccount.annotations: {azure.workload.identity/client-id: ...}` and `podLabels: {azure.workload.identity/use: "true"}` |
+| GCP | GKE workload identity | `serviceAccount.annotations: {iam.gke.io/gcp-service-account: ...}` |
+
+**S3 (`s3a://`).** Ember maps these settings:
+
+- `fs.s3a.endpoint`. Ember uses plain HTTP when `fs.s3a.connection.ssl.enabled=false`.
+- `endpoint.region`. If it is not set, Ember derives the region from an AWS endpoint, then reads `AWS_REGION`.
+- `access.key`, `secret.key`, `session.token`.
+- `path.style.access`:
+  - it defaults to virtual-hosted requests on AWS;
+  - it defaults to path-style requests behind a custom endpoint (MinIO, Ceph);
+  - an explicit setting wins.
+- `aws.credentials.provider`:
+  - `AssumedRoleCredentialProvider` with `assumed.role.arn`, `.session.name`, `.external.id` and `.session.duration`;
+  - `AnonymousAWSCredentialsProvider` for public buckets.
+- Per-bucket overrides `fs.s3a.bucket.<bucket>.<key>` win, as in Hadoop.
+
+**Azure.** `abfss://container@account.dfs.core.windows.net/path` uses the Data Lake
+Storage Gen2 API on the dfs endpoint, and `wasbs://` the Blob API. `fs.azure.account.auth.type`
+(optionally suffixed with the account host, as in Hadoop) selects:
+
+- `SharedKey` (default): `fs.azure.account.key[.<host>]`
+- `OAuth` with `ClientCredsTokenProvider`: `fs.azure.account.oauth2.client.id`, `.client.secret`, `.client.endpoint`
+- `OAuth` with `MsiTokenProvider` or `WorkloadIdentityTokenProvider`: the default chain, no further settings
+- `SAS`: `fs.azure.sas.fixed.token`
+
+**Permissions.** Ember needs list and read on the log prefix. It writes only if
+you enable Spark's event-log cleaner (`spark.history.fs.cleaner.enabled=true`).
+The cleaner then also needs delete.
+
+**Secrets.** If you must use keys, keep them out of the ConfigMap. Ember
+supports two ways:
+
+1. Reference environment variables, as Spark does: put
+   `spark.hadoop.fs.s3a.secret.key: ${env:S3_SECRET_KEY}` in `sparkConf` and
+   set `env` with a `secretKeyRef`.
+2. Supply a second properties file from a Secret (`secretConf.existingSecret`).
+   Ember reads it after `spark-defaults.conf`, and later files win.
+
+## Behind a proxy, under a path
+
+Set `proxyBase: /spark-history` (Spark's `spark.ui.proxyBase`). Every link,
+redirect, asset URL and API call that Ember emits carries the prefix, in the
+new UI, the classic Spark UI and the SPA's client-side routes alike. Ember
+accepts requests with or without the prefix, so the ingress may pass the path
+through or strip it.
+
+```yaml
+proxyBase: /spark-history
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: tools.example.com
+      paths: [{path: /spark-history, pathType: Prefix}]
+```
+
+Without `proxyBase`, Ember also honours a Knox-style `X-Forwarded-Context`
+header per request, as Spark does.
+
+## Access control
+
+Ember follows Spark's history-server ACLs (`spark.history.ui.acls.enable`).
+Like Spark, it does not authenticate users itself. It reads the user, and
+optionally their groups, from headers set by an authenticating proxy in front
+of it, such as oauth2-proxy or an ingress with external auth:
+
+```yaml
+auth:
+  aclsEnabled: true
+  adminUsers: [alice]                 # spark.history.ui.admin.acls
+  adminGroups: [data-platform]        # spark.history.ui.admin.acls.groups
+  userHeader: X-Auth-Request-User
+  groupsHeader: X-Auth-Request-Groups # comma-separated
+networkPolicy:
+  enabled: true
+  from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: oauth2-proxy}}
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+```
+
+**Who may see an attempt.** These people may see an attempt, exactly as in Spark:
+
+- its owner (`sparkUser`);
+- the users in its own `spark.admin.acls` and `spark.ui.view.acls`;
+- members of the groups in its own `spark.admin.acls.groups` and `spark.ui.view.acls.groups`;
+- history admins.
+
+`*` admits everyone.
+
+**Behaviour per surface:**
+
+| Surface | With ACLs on, for a non-admin |
+|---|---|
+| `/api/v1/applications`, the classic history listing | unfiltered, as in Spark |
+| `/api/v1/applications/{id}/...`, `/history/{id}/...`, `/classic/...`, `/v2/apps/{id}/...`, `/v2/queries/{id}/...`, `/v2/diff` | 403 for an attempt the viewer may not see. The API returns Spark's message `user "bob" is not authorized`. |
+| Runs list, statement search, table and pipeline runs, query runs | only attempts the viewer may see; search counts and histograms exclude the rest |
+| SQL console, table and pipeline catalogues, cost profiles | history admins only: they span every application |
+| A request without the user header | 401: it did not come through the proxy |
+| `/healthz`, `/readyz`, `/metrics` | open, so probes and Prometheus need no identity |
+
+Two things follow from trusting headers:
+
+- **Only the proxy may reach Ember.** Enable `networkPolicy` and list the proxy, the ingress controller and Prometheus as peers. With the policy on and no peers listed, nothing can connect.
+- **ACLs need a user header.** With `aclsEnabled` but no `userHeader`, no request carries a user, and Spark's semantics then restrict nothing. Ember logs a warning at startup.
+
+An attempt's ACLs are read from the index. An attempt that is not indexed yet
+appears in lists only for its owner, and opening it loads it, as in Spark.
+
+## Sizing
+
+| | |
+|---|---|
+| Memory | Set requests equal to limits. Ember sizes its cache of loaded applications at 40% of the container's memory limit (`ember.cache.maxMemoryMb` overrides). The rest covers replays in progress: about 380 MB peak for a 1.1 GB log. It also covers the SQL console (`ember.query.maxMemoryMb`, 1 GiB, with spills to `/tmp`) and statement metadata (`ember.queries.cacheMb`, 256 MB). |
+| CPU | A cold replay uses every core it is given. `ember.replay.maxConcurrent` (default: half the cores) caps how many run at once. A running engine's tail costs a few percent of a core. |
+| Disk | Indexed data is about 1% of the event-log volume it covers: statements, catalog and warehouse. Snapshots of loaded applications are capped at `ember.snapshots.maxDiskUsage` (falls back to `spark.history.store.maxDiskUsage`, then 10g), and the least recently used are dropped. |
+
+Ember runs as a single replica: there is no HA mode. A restart re-scans the log
+directory, and every index it built survives on the volume.

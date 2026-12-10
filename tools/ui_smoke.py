@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import json
 import time
+import urllib.parse
 import urllib.request
 
 from playwright.async_api import async_playwright
@@ -24,7 +26,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 # (name, path, text that must appear, optional click selector)
 PAGES = [
-    ("runs", "/", "fixture skew", None),
+    ("engines", "/engines", "fixture skew", None),
     ("diagnosis", "/history/app-fixture-skew/", "Skewed tasks in stage 0", None),
     ("timeline", "/history/app-fixture-skew/jobs/", "40 tasks on 2 executors", None),
     ("queries", "/history/app-fixture-join-smj/SQL/", "SortMergeJoin", None),
@@ -37,6 +39,24 @@ PAGES = [
     ("query", "/query", "Run query", None),
     ("classic", "/classic/", "Spark", None),
 ]
+
+
+def statement_pages():
+    """Query history, a text search and a query profile, on the fixtures' own
+    statements (found through the API, so the test follows the fixtures)."""
+    get = lambda path: json.load(urllib.request.urlopen(BASE + path))
+    t = min(a["attempts"][0]["startTimeEpoch"] for a in get("/api/v1/applications"))
+    hits = get(f"/v2/queries?from={t - 3_600_000}&to={t + 20 * 3_600_000}&limit=50")["hits"]
+    assert hits, "the fixtures have no SQL statements"
+    s = max(hits, key=lambda h: len(h["executionIds"]))
+    words = s["sqlHead"].split()
+    needle = " ".join(words[: min(3, len(words))])
+    ref = "/".join(urllib.parse.quote(x, safe="") for x in (s["appId"], s["attemptId"] or "_", s["key"]))
+    return [
+        ("history", f"/?day={s['submitted']}", "statements", None),
+        ("search", f"/?day={s['submitted']}&q={urllib.parse.quote(needle)}", "match", None),
+        ("profile", f"/queries/{ref}", "Where the time went", None),
+    ]
 
 
 async def run():
@@ -53,6 +73,7 @@ async def run():
             except Exception:
                 pass
             time.sleep(0.2)
+        PAGES.extend(statement_pages())
         async with async_playwright() as p:
             chrome = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
             b = await p.chromium.launch(executable_path=chrome) if chrome else await p.chromium.launch()

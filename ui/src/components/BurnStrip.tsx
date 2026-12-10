@@ -10,7 +10,7 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
   const ref = useRef<HTMLCanvasElement>(null);
   const [hover, setHover] = useState<{ x: number; i: number } | null>(null);
   const s = data.series;
-  const maxAlloc = Math.max(1, ...s.map((b) => Math.max(b.allocated_cores, b.busy_cores)));
+  const maxAlloc = Math.max(1, ...s.map((b) => b.allocated_cores));
 
   useEffect(() => {
     const c = ref.current;

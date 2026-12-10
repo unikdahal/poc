@@ -52,7 +52,7 @@ pub fn route(p: &Arc<HistoryProvider>, path: &str, query: &Query) -> Response<Bo
     }
     if let Some(rest) = path.strip_prefix("/classic") {
         let rest = if rest.is_empty() { "/" } else { rest };
-        return crate::ui::route(p, rest, query);
+        return classic(p, rest, query);
     }
     // /static/* belongs to the classic UI (its pages use absolute /static paths)
     if path.starts_with("/static/") {
@@ -62,6 +62,38 @@ pub fn route(p: &Arc<HistoryProvider>, path: &str, query: &Query) -> Response<Bo
         return crate::webui::serve(path);
     }
     crate::ui::route(p, path, query)
+}
+
+/// The classic Spark UI, mounted under `/classic`: its root-relative links,
+/// redirects and the JS `uiRoot` get the prefix, and its API calls are
+/// served from `/classic/api/v1`.
+fn classic(p: &Arc<HistoryProvider>, rest: &str, query: &Query) -> Response<Body> {
+    if rest.starts_with("/api/v1") {
+        return route(p, rest, query);
+    }
+    let resp = crate::ui::route(p, rest, query);
+    let (mut parts, body) = resp.into_parts();
+    if let Some(loc) = parts.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()) {
+        if loc.starts_with('/') && !loc.starts_with("/classic/") {
+            if let Ok(v) = HeaderValue::from_str(&format!("/classic{loc}")) {
+                parts.headers.insert(header::LOCATION, v);
+            }
+        }
+    }
+    let html = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("text/html"));
+    if !html {
+        return Response::from_parts(parts, body);
+    }
+    let bytes = tokio::runtime::Handle::current().block_on(axum::body::to_bytes(body, usize::MAX)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes)
+        .replace("href=\"/", "href=\"/classic/")
+        .replace("src=\"/", "src=\"/classic/")
+        .replace("from \"/static/", "from \"/classic/static/")
+        .replace("setUIRoot('')", "setUIRoot('/classic')")
+        .replace("setAppBasePath('/", "setAppBasePath('/classic/")
+        .replace("/classic/classic/", "/classic/");
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(text))
 }
 
 async fn sql(p: &Arc<HistoryProvider>, req: Request) -> Response<Body> {

@@ -53,9 +53,9 @@ impl QueryEngine {
             if !has_table(&self.root, t) {
                 continue;
             }
-            let url = ListingTableUrl::parse(format!("{}/", self.root.canonicalize()?.display()))?;
+            let url = ListingTableUrl::parse(format!("{}/{t}/", self.root.canonicalize()?.display()))?;
             let opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
-                .with_file_extension(format!("{t}/data.parquet"))
+                .with_file_extension(".parquet")
                 .with_table_partition_cols(vec![
                     ("date".to_string(), DataType::Utf8),
                     ("app_id".to_string(), DataType::Utf8),
@@ -118,16 +118,14 @@ impl QueryEngine {
 }
 
 fn has_table(root: &Path, table: &str) -> bool {
-    // any date=*/app_id=*/attempt=*/<table>/data.parquet
-    let Ok(dates) = std::fs::read_dir(root) else { return false };
+    // any <table>/date=*/app_id=*/attempt=*/data.parquet
+    let Ok(dates) = std::fs::read_dir(root.join(table)) else { return false };
     for d in dates.flatten() {
         let Ok(apps) = std::fs::read_dir(d.path()) else { continue };
         for a in apps.flatten() {
             let Ok(atts) = std::fs::read_dir(a.path()) else { continue };
-            for t in atts.flatten() {
-                if t.path().join(table).join("data.parquet").exists() {
-                    return true;
-                }
+            if atts.flatten().any(|t| t.path().join("data.parquet").exists()) {
+                return true;
             }
         }
     }

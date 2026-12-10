@@ -91,10 +91,13 @@ export function AppPage({ path }: { path: string }) {
       <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-6 mb-5">
         <Stat label="Duration" value={ms(t.duration_ms ?? s.window.end - s.window.start)} />
         <Stat label="Estimated cost" value={usd(d?.cost.total_usd)} hint={d?.cost.assumptions.join("\n")} />
-        <Stat label="Core-hours allocated" value={d ? d.cost.core_hours.toFixed(1) : "–"} />
-        <Stat label="Of that, idle" value={pct(d?.utilization.idle_fraction)} />
-        <Stat label="Tasks" value={count(t.tasks)} hint={t.failed_tasks ? `${t.failed_tasks} failed` : undefined} />
-        <Stat label="Read, then shuffled" value={`${bytes(t.input_bytes)}, ${bytes(t.shuffle_read_bytes)}`} />
+        <Stat
+          label={d ? `Idle of ${d.cost.core_hours < 10 ? d.cost.core_hours.toFixed(2) : d.cost.core_hours.toFixed(0)} core-hours` : "Idle core time"}
+          value={pct(d?.utilization.idle_fraction)}
+        />
+        <Stat label={t.failed_tasks ? `Tasks, ${count(t.failed_tasks)} failed` : "Tasks"} value={count(t.tasks)} />
+        <Stat label="Input read" value={bytes(t.input_bytes)} />
+        <Stat label="Shuffle read" value={bytes(t.shuffle_read_bytes)} />
       </section>
 
       {util.data && util.data.series.length > 1 && (
@@ -192,7 +195,7 @@ function DiagnosisTab({ d, onStage, onQuery }: { d: Diagnostics; onStage: (s: st
                 <div className="text-[12.5px] text-mist mb-0.5 flex gap-3">
                   <SeverityMark severity={f.severity} label />
                   <span>{categoryName[f.category]}</span>
-                  {f.estimated_savings_pct != null && f.estimated_savings_pct >= 1 && <span className="num">up to {f.estimated_savings_pct.toFixed(0)}% of the affected time</span>}
+                  {f.estimated_savings_pct != null && f.estimated_savings_pct >= 1 && <span className="num">up to {f.estimated_savings_pct.toFixed(0)}% saving</span>}
                 </div>
                 <h3 className="text-[16px] font-medium leading-snug">{f.title}</h3>
                 <Evidence f={f} />

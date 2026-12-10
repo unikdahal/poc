@@ -1,7 +1,10 @@
-//! The Parquet warehouse: one directory per application attempt,
-//! hive-partitioned so DataFusion can query all runs at once:
+//! The Parquet warehouse: each table is hive-partitioned by run, so DataFusion
+//! can query all runs at once:
 //!
-//! `<root>/date=YYYY-MM-DD/app_id=<id>/attempt=<attempt|_>/<table>/data.parquet`
+//! `<root>/<table>/date=YYYY-MM-DD/app_id=<id>/attempt=<attempt|_>/data.parquet`
+//!
+//! (The spec put the table directory under the attempt; hive-style partition
+//! discovery needs the partition directories to be the innermost ones.)
 //!
 //! Tables follow the Ember spec (2.1.3): jobs, stages, tasks, executors,
 //! sql_executions, sql_plan_nodes, environment. They are written from the
@@ -49,9 +52,13 @@ fn list_utf8() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
 }
 
-pub fn app_dir(root: &Path, start_ms: i64, app_id: &str, attempt: Option<&str>) -> PathBuf {
+/// Partition directory of one attempt within a table.
+pub fn app_dir(root: &Path, table: &str, start_ms: i64, app_id: &str, attempt: Option<&str>) -> PathBuf {
     let date = chrono::DateTime::from_timestamp_millis(start_ms).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "1970-01-01".into());
-    root.join(format!("date={date}")).join(format!("app_id={}", sanitize(app_id))).join(format!("attempt={}", attempt.map(sanitize).unwrap_or_else(|| "_".into())))
+    root.join(table)
+        .join(format!("date={date}"))
+        .join(format!("app_id={}", sanitize(app_id)))
+        .join(format!("attempt={}", attempt.map(sanitize).unwrap_or_else(|| "_".into())))
 }
 
 fn sanitize(s: &str) -> String {
@@ -78,12 +85,9 @@ impl Warehouse {
         &self.root
     }
 
-    /// Write all tables for one attempt, replacing a previous version.
+    /// Write all tables for one attempt, replacing a previous version. Each
+    /// file is written under a temporary name and renamed into place.
     pub fn write_app(&self, store: &AppStore, app_id: &str, attempt: Option<&str>, start_ms: i64, extras: &SqlExtras) -> anyhow::Result<PathBuf> {
-        let dir = app_dir(&self.root, start_ms, app_id, attempt);
-        let tmp = dir.with_extension("tmp");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)?;
         let batches = [
             ("jobs", jobs(store)?),
             ("stages", stages(store)?),
@@ -94,9 +98,10 @@ impl Warehouse {
             ("environment", environment(store)?),
         ];
         for (name, batch) in batches {
-            let d = tmp.join(name);
+            let d = app_dir(&self.root, name, start_ms, app_id, attempt);
             std::fs::create_dir_all(&d)?;
-            let f = std::fs::File::create(d.join("data.parquet"))?;
+            let tmp = d.join(".data.parquet.tmp");
+            let f = std::fs::File::create(&tmp)?;
             let props = WriterProperties::builder()
                 .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
                 .set_dictionary_enabled(true)
@@ -105,14 +110,15 @@ impl Warehouse {
             let mut w = ArrowWriter::try_new(f, batch.schema(), Some(props))?;
             w.write(&batch)?;
             w.close()?;
+            std::fs::rename(&tmp, d.join("data.parquet"))?;
         }
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::rename(&tmp, &dir)?;
-        Ok(dir)
+        Ok(self.root.clone())
     }
 
     pub fn remove_app(&self, app_id: &str, attempt: Option<&str>, start_ms: i64) {
-        let _ = std::fs::remove_dir_all(app_dir(&self.root, start_ms, app_id, attempt));
+        for t in TABLES {
+            let _ = std::fs::remove_dir_all(app_dir(&self.root, t, start_ms, app_id, attempt));
+        }
     }
 }
 

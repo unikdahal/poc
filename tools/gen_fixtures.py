@@ -10,7 +10,7 @@ import sys
 out = sys.argv[1] if len(sys.argv) > 1 else "testdata/fixtures"
 os.makedirs(out, exist_ok=True)
 
-T0 = 1_800_000_000_000
+T0 = 1_796_400_000_000  # early December 2026
 
 
 class Log:
@@ -96,7 +96,7 @@ class Log:
         self.e({"Event": "SparkListenerApplicationEnd", "Timestamp": t})
         with open(os.path.join(out, self.app_id), "w") as f:
             for d in self.ev:
-                f.write(json.dumps(d) + "\n")
+                f.write(json.dumps(d, separators=(",", ":")) + "\n")  # compact, like Spark: listing matches on line prefixes
 
 
 def node(name, simple, children=(), metrics=()):

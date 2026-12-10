@@ -90,7 +90,7 @@ export function QueryGraph({ graph, onStage }: { graph: PlanGraph; onStage: (s: 
   return (
     <div className="flex gap-6 items-start">
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1 mb-3 text-[13px]" role="radiogroup" aria-label="Colour operators by">
+        <div className="flex flex-wrap items-center gap-1 mb-3 text-[13px] whitespace-nowrap" role="radiogroup" aria-label="Colour operators by">
           <span className="text-mist mr-2">Colour by</span>
           {(Object.keys(HEAT_LABEL) as HeatBy[]).map((k) => (
             <button
@@ -163,7 +163,7 @@ export function QueryGraph({ graph, onStage }: { graph: PlanGraph; onStage: (s: 
           )}
         </div>
       </div>
-      <aside className="w-[340px] shrink-0 sticky top-6" aria-live="polite">
+      <aside className="w-[300px] shrink-0 sticky top-6" aria-live="polite">
         {sel ? (
           <div>
             <h3 className="font-medium text-[15px] mb-1">{sel.name}</h3>

@@ -7,6 +7,7 @@ import { RunsPage } from "./pages/Runs";
 import { AppPage } from "./pages/App";
 import { PipelinesPage, TablesPage } from "./pages/Lakehouse";
 import { ComparePage } from "./pages/Compare";
+import { DevTimeline } from "./pages/DevTimeline";
 import { Empty, Link, Loading } from "./components/ui";
 
 const ConsolePage = lazy(() => import("./pages/Console").then((m) => ({ default: m.ConsolePage })));
@@ -19,6 +20,7 @@ function Routes() {
   else if (path.startsWith("/pipelines")) page = <PipelinesPage path={path} />;
   else if (path.startsWith("/tables")) page = <TablesPage path={path} />;
   else if (path.startsWith("/compare")) page = <ComparePage key={search} search={search} />;
+  else if (path.startsWith("/dev/timeline")) page = <DevTimeline search={search} />;
   else if (path.startsWith("/query")) page = (
       <Suspense fallback={<Loading what="the query editor" />}>
         <ConsolePage />

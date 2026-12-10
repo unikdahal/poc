@@ -111,10 +111,10 @@ function colors(d: TimelineData, mode: Mode): Float32Array {
       med.set(k, Math.max(1, v[Math.floor(v.length / 2)]));
     });
     for (let i = 0; i < d.n; i++) {
-      // 1× median = cool, 8× median and above = hottest
+      // at or under the median = coldest, 16× the median and above = hottest
       const r = d.duration[i] / med.get(d.stage[i])!;
-      const t = Math.min(1, Math.max(0, Math.log2(Math.max(r, 0.5)) / 3 + 0.12));
-      const [rr, gg, bb] = heatRgb(0.08 + 0.92 * t);
+      const t = Math.min(1, Math.max(0, Math.log2(Math.max(r, 1)) / 4));
+      const [rr, gg, bb] = heatRgb(0.12 + 0.88 * t);
       c.set([rr / 255, gg / 255, bb / 255], i * 3);
     }
   }
@@ -146,51 +146,78 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     view.current = { t0: 0, t1: Math.max(1, lay.end) * 1.01, rowOffset: 0 };
   }, [lay]);
 
-  // GL setup
+  // GL setup (falls back to Canvas 2D when WebGL2 is unavailable)
+  const [noGL, setNoGL] = useState(false);
+  const colorArr = useRef<Float32Array>(new Float32Array(0));
   useEffect(() => {
+    colorArr.current = colors(data, mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, mode]);
+  useEffect(() => {
+    if (noGL) {
+      draw();
+      return;
+    }
     const canvas = glRef.current!;
     const gl = canvas.getContext("webgl2", { antialias: false, alpha: true });
-    if (!gl) return;
-    const sh = (type: number, src: string) => {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? "shader");
-      return s;
-    };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
-    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
-    gl.linkProgram(prog);
-    const vao = gl.createVertexArray()!;
-    gl.bindVertexArray(vao);
-    const buf = (arr: Float32Array, name: string, size: number, divisor: number) => {
-      const b = gl.createBuffer()!;
-      gl.bindBuffer(gl.ARRAY_BUFFER, b);
-      gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
-      const loc = gl.getAttribLocation(prog, name);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-      gl.vertexAttribDivisor(loc, divisor);
-      return b;
-    };
-    buf(new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), "a_corner", 2, 0);
-    buf(data.start, "a_start", 1, 1);
-    buf(data.duration, "a_dur", 1, 1);
-    buf(lay.rows, "a_row", 1, 1);
-    const colorBuf = buf(colors(data, mode), "a_color", 3, 1);
-    glState.current = { gl, prog, vao, colorBuf };
+    if (!gl || gl.isContextLost()) {
+      setNoGL(true);
+      return;
+    }
+    const created: WebGLBuffer[] = [];
+    let prog: WebGLProgram | null = null;
+    let vao: WebGLVertexArrayObject | null = null;
+    try {
+      const sh = (type: number, src: string) => {
+        const s = gl.createShader(type)!;
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "shader compile failed");
+        return s;
+      };
+      prog = gl.createProgram()!;
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "link failed");
+      vao = gl.createVertexArray()!;
+      gl.bindVertexArray(vao);
+      const buf = (arr: Float32Array, name: string, size: number, divisor: number) => {
+        const b = gl.createBuffer()!;
+        created.push(b);
+        gl.bindBuffer(gl.ARRAY_BUFFER, b);
+        gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
+        const loc = gl.getAttribLocation(prog!, name);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+        gl.vertexAttribDivisor(loc, divisor);
+        return b;
+      };
+      buf(new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), "a_corner", 2, 0);
+      buf(data.start, "a_start", 1, 1);
+      buf(data.duration, "a_dur", 1, 1);
+      buf(lay.rows, "a_row", 1, 1);
+      const colorBuf = buf(colors(data, mode), "a_color", 3, 1);
+      glState.current = { gl, prog, vao, colorBuf };
+    } catch (e) {
+      console.warn("WebGL timeline unavailable, using Canvas 2D:", e);
+      setNoGL(true);
+      return;
+    }
     draw();
     return () => {
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      // keep the context: React may re-run this effect on the same canvas
+      created.forEach((b) => gl.deleteBuffer(b));
+      if (vao) gl.deleteVertexArray(vao);
+      if (prog) gl.deleteProgram(prog);
       glState.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, lay]);
+  }, [data, lay, noGL]);
 
   useEffect(() => {
     const s = glState.current;
-    if (!s) return;
+    if (!s) return draw();
     s.gl.bindBuffer(s.gl.ARRAY_BUFFER, s.colorBuf);
     s.gl.bufferData(s.gl.ARRAY_BUFFER, colors(data, mode), s.gl.STATIC_DRAW);
     draw();
@@ -202,7 +229,35 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     frame.current = requestAnimationFrame(render);
   }
 
+  function render2d() {
+    const canvas = glRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const g = canvas.getContext("2d");
+    if (!g) return;
+    g.scale(dpr, dpr);
+    const v = view.current;
+    const span = v.t1 - v.t0;
+    const c = colorArr.current;
+    const pad = rowH > 4 ? 1 : 0;
+    for (let i = 0; i < data.n; i++) {
+      const x = ((data.start[i] - v.t0) / span) * w;
+      const bw = Math.max((data.duration[i] / span) * w, 1);
+      if (x > w || x + bw < 0) continue;
+      const y = (lay.rows[i] - v.rowOffset) * rowH + pad;
+      if (y > h || y + rowH < 0) continue;
+      g.fillStyle = `rgb(${(c[i * 3] * 255) | 0},${(c[i * 3 + 1] * 255) | 0},${(c[i * 3 + 2] * 255) | 0})`;
+      g.fillRect(x, y, bw, Math.max(rowH - 2 * pad, 1));
+    }
+    drawOverlay();
+  }
+
   function render() {
+    if (noGL) return render2d();
     const s = glState.current;
     const canvas = glRef.current;
     if (!s || !canvas) return;
@@ -278,7 +333,11 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
       view.current.t0 += (view.current.t1 - view.current.t0) * 0.001;
       render();
       if (++n < 60) requestAnimationFrame(loop);
-      else setFps(Math.round((60 * 1000) / (performance.now() - t)));
+      else {
+        const f = Math.round((60 * 1000) / (performance.now() - t));
+        setFps(f);
+        (window as unknown as { __emberFps?: number }).__emberFps = f;
+      }
     };
     requestAnimationFrame(loop);
   }
@@ -338,7 +397,8 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     <div>
       <div className="flex items-center gap-4 mb-3 text-[13px]">
         <span className="text-mist num">
-          {data.n.toLocaleString()} tasks on {lay.laneStart.length} executors
+          {data.n.toLocaleString()} tasks on {lay.laneStart.length} {lay.laneStart.length === 1 ? "executor" : "executors"}
+          {noGL && " (drawn without WebGL, which this browser does not provide)"}
         </span>
         <div className="flex gap-1 ml-auto" role="radiogroup" aria-label="Colour tasks by">
           {(["slowness", "stage"] as Mode[]).map((m) => (

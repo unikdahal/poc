@@ -120,13 +120,9 @@ impl Indexer {
         }
         let att = a.info.attempt_id.clone().unwrap_or_default();
         let tot = |k: &str| report.totals.get(k).copied().unwrap_or(0.0);
-        let status = if !completed {
-            "RUNNING"
-        } else if store.jobs.values().any(|j| j.info.status == ember_core::status::model::JobStatus::Failed) {
-            "FAILED"
-        } else {
-            "COMPLETED"
-        };
+        // A failed job does not make the application fail (Spark keeps no
+        // app-level outcome in the log), so the status is only running/completed.
+        let status = if completed { "COMPLETED" } else { "RUNNING" };
         let row = AppRow {
             app_id: app_id.to_string(),
             attempt_id: att.clone(),

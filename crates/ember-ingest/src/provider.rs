@@ -233,9 +233,11 @@ impl HistoryProvider {
             if !a.info.completed || ix.is_indexed(&app.id, &a) {
                 continue;
             }
+            // go through the UI cache and its per-app load lock, so a request
+            // for the same app waits for this replay instead of starting another
             let store = match hint {
                 Some(s) => Some(s),
-                None => self.cached(&key, &a).map(|l| l.store.clone()).or_else(|| self.load_store(&app.id, &a).map(|x| Arc::new(x.0))),
+                None => self.get_app(&app.id, key.1.as_deref()).map(|l| l.store.clone()),
             };
             let Some(store) = store else { continue };
             match ix.index(&app.id, &app.name, &a, &store) {

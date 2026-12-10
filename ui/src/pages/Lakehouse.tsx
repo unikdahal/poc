@@ -67,7 +67,7 @@ function PipelineTrends({ fp }: { fp: string }) {
   const max = Math.max(1e-9, ...vals);
   const W = 900;
   const H = 220;
-  const bw = W / Math.max(runs.length, 1);
+  const bw = Math.min(W / Math.max(runs.length, 1), 40);
   return (
     <div className="max-w-[1100px]">
       <div className="text-mist text-[13px] mb-1">
@@ -99,7 +99,7 @@ function PipelineTrends({ fp }: { fp: string }) {
         <Empty title="No runs in this period">Choose a longer period.</Empty>
       ) : (
         <>
-          <svg viewBox={`0 0 ${W} ${H + 20}`} width="100%" role="img" aria-label={`${m.label} per run`}>
+          <svg viewBox={`0 -16 ${W} ${H + 36}`} width="100%" role="img" aria-label={`${m.label} per run`}>
             {runs.map((r, i) => {
               const v = vals[i];
               const h = Math.max(1, (v / max) * H);
@@ -108,6 +108,11 @@ function PipelineTrends({ fp }: { fp: string }) {
                   <title>{`${r.appId}: ${m.fmt(v)} (${when(r.startTime)})`}</title>
                   <rect x={i * bw + bw * 0.15} y={H - h} width={Math.max(1, bw * 0.7)} height={h} fill={heat(0.25 + 0.75 * (v / max))} />
                   {r.severity === "CRITICAL" && <rect x={i * bw + bw * 0.15} y={H + 6} width={Math.max(1, bw * 0.7)} height={3} fill="#ea7426" />}
+                  {runs.length <= 30 && (
+                    <text x={i * bw + bw / 2} y={H - h - 6} textAnchor="middle" fontSize={11} fill="#8592a6">
+                      {m.fmt(v)}
+                    </text>
+                  )}
                 </g>
               );
             })}

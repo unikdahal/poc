@@ -18,7 +18,9 @@ pub struct Conf {
 impl Conf {
     pub fn load(args: &[String]) -> anyhow::Result<Conf> {
         let mut props = HashMap::new();
-        let mut props_file: Option<PathBuf> = None;
+        // repeatable (Spark takes one): later files override earlier ones, so
+        // a ConfigMap and a Secret can each contribute a file
+        let mut props_files: Vec<PathBuf> = vec![];
         let mut ember_toml: Option<PathBuf> = std::env::var("EMBER_CONFIG").ok().map(PathBuf::from);
         let mut cli: Vec<(String, String)> = vec![];
         let mut i = 0;
@@ -30,7 +32,7 @@ impl Conf {
                 continue;
             }
             if a == "--properties-file" && i + 1 < args.len() {
-                props_file = Some(PathBuf::from(&args[i + 1]));
+                props_files.push(PathBuf::from(&args[i + 1]));
                 i += 2;
                 continue;
             }
@@ -41,22 +43,19 @@ impl Conf {
                 i += 2;
                 continue;
             }
-            if let Some(kv) = a.strip_prefix("-D") {
-                if let Some((k, v)) = kv.split_once('=') {
+            if let Some(kv) = a.strip_prefix("-D")
+                && let Some((k, v)) = kv.split_once('=') {
                     cli.push((k.to_string(), v.to_string()));
                 }
-            }
             i += 1;
         }
-        let file = props_file.or_else(|| {
-            let dir = std::env::var("SPARK_CONF_DIR")
-                .ok()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var("SPARK_HOME").ok().map(|h| PathBuf::from(h).join("conf")))?;
-            let f = dir.join("spark-defaults.conf");
-            f.exists().then_some(f)
-        });
-        if let Some(f) = file {
+        if props_files.is_empty() {
+            let dir = std::env::var("SPARK_CONF_DIR").ok().map(PathBuf::from).or_else(|| std::env::var("SPARK_HOME").ok().map(|h| PathBuf::from(h).join("conf")));
+            if let Some(f) = dir.map(|d| d.join("spark-defaults.conf")).filter(|f| f.exists()) {
+                props_files.push(f);
+            }
+        }
+        for f in props_files {
             let text = std::fs::read_to_string(&f)?;
             for line in text.lines() {
                 let line = line.trim();
@@ -64,11 +63,10 @@ impl Conf {
                     continue;
                 }
                 let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
-                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                    if k.starts_with("spark.") || k.starts_with("ember.") {
+                if let (Some(k), Some(v)) = (parts.next(), parts.next())
+                    && (k.starts_with("spark.") || k.starts_with("ember.")) {
                         props.insert(k.trim().to_string(), v.trim().to_string());
                     }
-                }
             }
         }
         // ember.toml (explicit, else ./ember.toml if present)
@@ -87,11 +85,10 @@ impl Conf {
         }
         if let Ok(opts) = std::env::var("SPARK_HISTORY_OPTS") {
             for tok in shell_split(&opts) {
-                if let Some(kv) = tok.strip_prefix("-D") {
-                    if let Some((k, v)) = kv.split_once('=') {
+                if let Some(kv) = tok.strip_prefix("-D")
+                    && let Some((k, v)) = kv.split_once('=') {
                         props.insert(k.to_string(), v.to_string());
                     }
-                }
             }
         }
         for (env, key) in [
@@ -107,6 +104,13 @@ impl Conf {
         }
         for (k, v) in cli {
             props.insert(alias(&k), v);
+        }
+        // Spark's ConfigReader: `${env:NAME}` in a value reads an environment
+        // variable (left as written if it is not set)
+        for v in props.values_mut() {
+            if v.contains("${env:") {
+                *v = substitute_env(v, |n| std::env::var(n).ok());
+            }
         }
         Ok(Conf { props })
     }
@@ -148,6 +152,10 @@ impl Conf {
             retained_dead_executors: self.get_usize("spark.ui.retainedDeadExecutors", 100),
             retained_executions: self.get_usize("spark.sql.ui.retainedExecutions", 1000),
             max_graph_root_nodes: self.get_usize("spark.ui.dagGraph.retainedRootRDDs", i32::MAX as usize),
+            streaming: crate::status::streaming::StreamingConf {
+                retained_queries: self.get_usize("spark.sql.streaming.ui.retainedQueries", 100),
+                retained_progress: self.get_usize("spark.sql.streaming.ui.retainedProgressUpdates", 100),
+            },
         }
     }
 
@@ -169,6 +177,7 @@ pub struct StatusConfig {
     pub retained_dead_executors: usize,
     pub retained_executions: usize,
     pub max_graph_root_nodes: usize,
+    pub streaming: crate::status::streaming::StreamingConf,
 }
 
 impl Default for StatusConfig {
@@ -180,6 +189,7 @@ impl Default for StatusConfig {
             retained_dead_executors: 100,
             retained_executions: 1000,
             max_graph_root_nodes: i32::MAX as usize,
+            streaming: Default::default(),
         }
     }
 }
@@ -199,6 +209,31 @@ pub fn parse_duration(v: &str, default_unit: &str) -> Option<Duration> {
         "d" => Duration::from_secs(n * 86400),
         _ => return None,
     })
+}
+
+pub fn substitute_env(v: &str, env: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    while let Some(i) = rest.find("${env:") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 6..];
+        match after.find('}') {
+            Some(j) => {
+                let name = &after[..j];
+                match env(name) {
+                    Some(val) => out.push_str(&val),
+                    None => out.push_str(&rest[i..i + 6 + j + 1]),
+                }
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn shell_split(s: &str) -> Vec<String> {
@@ -258,5 +293,33 @@ fn flatten_toml(prefix: &str, v: &toml::Value, out: &mut Vec<(String, String)>) 
             // poll interval in seconds needs a unit for Spark's duration parser
             if prefix == "ingest.poll_interval_secs" { out.push((prefix.to_string(), format!("{s}s"))) } else { out.push((prefix.to_string(), s)) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_references() {
+        let env = |n: &str| (n == "S3_SECRET").then(|| "s3cr3t".to_string());
+        assert_eq!(substitute_env("${env:S3_SECRET}", env), "s3cr3t");
+        assert_eq!(substitute_env("a-${env:S3_SECRET}-${env:MISSING}-b", env), "a-s3cr3t-${env:MISSING}-b");
+        assert_eq!(substitute_env("${env:UNCLOSED", env), "${env:UNCLOSED");
+    }
+
+    #[test]
+    fn later_properties_files_win() {
+        let dir = std::env::temp_dir().join(format!("ember-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.conf"), "spark.history.ui.port 18080\nember.data.dir /data\n").unwrap();
+        std::fs::write(dir.join("b.conf"), "spark.history.ui.port=19090\n").unwrap();
+        let args: Vec<String> = ["--properties-file", "a.conf", "--properties-file", "b.conf"]
+            .iter()
+            .map(|s| if s.ends_with(".conf") { dir.join(s).display().to_string() } else { s.to_string() })
+            .collect();
+        let c = Conf::load(&args).unwrap();
+        assert_eq!((c.get("spark.history.ui.port"), c.get("ember.data.dir")), (Some("19090"), Some("/data")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

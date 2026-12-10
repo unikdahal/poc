@@ -33,9 +33,16 @@ pub struct AppStore {
     /// them.
     #[serde(skip)]
     pub statements: StatementSet,
+    /// `spark.history.custom.executor.log.url` when it applies to this
+    /// attempt (set by the history provider; not part of a snapshot)
+    #[serde(skip)]
+    pub log_url_pattern: Option<String>,
     /// stage id -> parent stage ids (from StageInfo), for the warehouse DAG
     #[serde(default)]
     pub stage_parents: BTreeMap<i32, Vec<i32>>,
+    /// Structured Streaming runs by run id
+    #[serde(default)]
+    pub streaming: BTreeMap<String, crate::status::streaming::StreamingQuery>,
 }
 
 impl AppStore {
@@ -45,11 +52,10 @@ impl AppStore {
     }
 
     pub fn delete_task(&mut self, id: i64) {
-        if let Some(t) = self.tasks.remove(&id) {
-            if let Some(s) = self.stage_tasks.get_mut(&(t.stage_id, t.stage_attempt_id)) {
+        if let Some(t) = self.tasks.remove(&id)
+            && let Some(s) = self.stage_tasks.get_mut(&(t.stage_id, t.stage_attempt_id)) {
                 s.remove(&id);
             }
-        }
     }
 
     pub fn tasks_of_stage(&self, key: (i32, i32)) -> Vec<&TaskDataWrapper> {

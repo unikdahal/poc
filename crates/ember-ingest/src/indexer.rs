@@ -85,8 +85,8 @@ impl Indexer {
     pub fn profile_for(&self, tags: &serde_json::Map<String, serde_json::Value>) -> CostProfile {
         if let Ok(ps) = self.catalog.cost_profiles() {
             for p in ps {
-                if let (Some(k), Some(v)) = (&p.match_tag_key, &p.match_tag_value) {
-                    if tags.get(k).and_then(|x| x.as_str()) == Some(v.as_str()) {
+                if let (Some(k), Some(v)) = (&p.match_tag_key, &p.match_tag_value)
+                    && tags.get(k).and_then(|x| x.as_str()) == Some(v.as_str()) {
                         return CostProfile {
                             name: p.profile_name,
                             vcpu_hour_usd: p.vcpu_hour_usd,
@@ -94,7 +94,6 @@ impl Indexer {
                             spot_discount: p.spot_discount,
                         };
                     }
-                }
             }
         }
         self.default_profile.clone()
@@ -173,6 +172,7 @@ impl Indexer {
             last_updated_ms: a.info.last_updated,
             log_path: a.log_path.clone(),
             log_fingerprint: fingerprint_string(a),
+            view_acls: Some(ember_core::acl::AppAcls::of(store, &a.info.spark_user).to_json()),
             total_tasks: tot("tasks") as i64,
             failed_tasks: tot("failed_tasks") as i64,
             total_input_bytes: tot("input_bytes") as i64,

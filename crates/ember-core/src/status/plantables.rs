@@ -60,11 +60,10 @@ pub fn scan_table(name: &str, desc: &str) -> Option<String> {
         .or_else(|| head.strip_prefix("Scan ").map(|r| r.split_once(' ').map(|x| x.1).unwrap_or("")))
         .or_else(|| head.strip_prefix("HiveTableScan "))
         .unwrap_or("");
-    if let Some(m) = IDENT.find(after_kw.trim()) {
-        if m.start() == 0 {
+    if let Some(m) = IDENT.find(after_kw.trim())
+        && m.start() == 0 {
             return Some(clean(m.as_str()));
         }
-    }
     if let Some(c) = LOCATION.captures(d) {
         return Some(format!("path:{}", c[1].trim()));
     }
@@ -93,11 +92,10 @@ pub fn write_table(name: &str, desc: &str) -> Option<String> {
     }
     if is_v2 {
         // "AppendData ..., local.db.t" style: take the last identifier
-        if let Some(m) = IDENT.find_iter(d).last() {
-            if !m.as_str().contains("org.apache") {
+        if let Some(m) = IDENT.find_iter(d).last()
+            && !m.as_str().contains("org.apache") {
                 return Some(clean(m.as_str()));
             }
-        }
     }
     PATH_ARG.captures(d).map(|c| format!("path:{}", &c[1]))
 }

@@ -43,8 +43,11 @@ pub struct LoadedApp {
     pub events: u64,
 }
 
+/// (size for the last index, modification time, last rolling-file index)
+type LogFingerprint = (u64, i64, Option<u64>);
+
 struct LogEntry {
-    fingerprint: (u64, i64, Option<u64>),
+    fingerprint: LogFingerprint,
     app_id: Option<String>,
     attempt_id: Option<String>,
 }
@@ -66,18 +69,25 @@ pub struct HistoryProvider {
     pub indexed_total: AtomicU64,
     known: Mutex<std::collections::HashSet<Key>>,
     last_retention: Mutex<i64>,
+    /// when the event-log cleaner last ran
+    last_clean: Mutex<i64>,
     pub index_failures: AtomicU64,
     retained_apps: usize,
     replay_threads: usize,
     end_chunk: u64,
     fast_in_progress: bool,
     pub last_scan_ms: Mutex<i64>,
+    /// When the running scan started (0: none running), and the error of the
+    /// last scan that could not list the log directory: for /healthz, /readyz
+    pub scan_started_ms: std::sync::atomic::AtomicI64,
+    pub scans_done: AtomicU64,
+    pub scan_error: Mutex<Option<String>>,
     /// memory budget of the UI cache (`ember.cache.maxMemoryMb`)
     cache_budget: usize,
     /// cold replays at once (`ember.replay.maxConcurrent`)
     replays: ember_core::util::Slots,
     /// running attempts: the log fingerprint of the last background refresh
-    live_seen: Mutex<HashMap<Key, (u64, i64, Option<u64>)>>,
+    live_seen: Mutex<HashMap<Key, LogFingerprint>>,
 }
 
 impl HistoryProvider {
@@ -105,6 +115,7 @@ impl HistoryProvider {
             indexed_total: AtomicU64::new(0),
             known: Mutex::new(Default::default()),
             last_retention: Mutex::new(0),
+            last_clean: Mutex::new(0),
             index_failures: AtomicU64::new(0),
             fast_in_progress: conf.get_bool("spark.history.fs.inProgressOptimization.enabled", true),
             end_chunk,
@@ -115,6 +126,9 @@ impl HistoryProvider {
             cache: Mutex::new(vec![]),
             loading: Mutex::new(HashMap::new()),
             last_scan_ms: Mutex::new(-1),
+            scan_started_ms: Default::default(),
+            scans_done: AtomicU64::new(0),
+            scan_error: Mutex::new(None),
             cache_budget: cache_budget(&conf_for_budget),
             replays: ember_core::util::Slots::new(replays),
             live_seen: Mutex::new(HashMap::new()),
@@ -123,10 +137,100 @@ impl HistoryProvider {
 
     /// `checkForLogs`: pick up new and changed logs, drop deleted ones.
     pub fn scan(&self) {
+        use std::sync::atomic::Ordering;
+        self.scan_started_ms.store(ember_core::util::now_ms(), Ordering::Relaxed);
+        // before listing, so this scan already reflects what was deleted
+        self.clean_logs();
+        self.scan_inner();
+        self.scan_started_ms.store(0, Ordering::Relaxed);
+        self.scans_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `FsHistoryProvider.cleanLogs`, with `spark.history.fs.cleaner.enabled`:
+    /// at most every `cleaner.interval` (1d), delete the logs of attempts not
+    /// updated for `cleaner.maxAge` (7d) and of files that are not an
+    /// application log and as old; then, while there are more than
+    /// `cleaner.maxNum` logs, the completed attempts of the applications with
+    /// the oldest attempts. This is the only time Ember writes to the log
+    /// directory. Indexed data (catalog, statements, warehouse) has its own
+    /// retention and stays searchable.
+    pub fn clean_logs(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.conf.get_bool("spark.history.fs.cleaner.enabled", false) || self.scans_done.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = ember_core::util::now_ms();
+        let interval = self.conf.get_duration("spark.history.fs.cleaner.interval", Duration::from_secs(86_400)).as_millis() as i64;
+        {
+            let mut last = self.last_clean.lock();
+            if *last != 0 && now - *last < interval {
+                return;
+            }
+            *last = now;
+        }
+        let max_time = now - self.conf.get_duration("spark.history.fs.cleaner.maxAge", Duration::from_secs(7 * 86_400)).as_millis() as i64;
+        let max_num = self.conf.get_usize("spark.history.fs.cleaner.maxNum", i32::MAX as usize);
+        let apps: Vec<AppListing> = self.apps.read().values().cloned().collect();
+        let logs: Vec<(String, bool, i64)> = self.logs.lock().iter().map(|(p, e)| (p.clone(), e.app_id.is_some(), e.fingerprint.1)).collect();
+        let mut deleted: std::collections::HashSet<String> = Default::default();
+        let delete = |deleted: &mut std::collections::HashSet<String>, path: &str| -> bool {
+            if deleted.contains(path) {
+                return false;
+            }
+            let is_dir = self.store.stat(path).map(|e| e.is_dir).unwrap_or(false);
+            match self.store.delete(path, is_dir) {
+                Ok(()) => tracing::info!("cleaner: deleted {path}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!("cleaner: could not delete {path}: {e}");
+                    return false;
+                }
+            }
+            deleted.insert(path.to_string());
+            true
+        };
+        for app in &apps {
+            for a in app.attempts.iter().filter(|a| a.info.last_updated < max_time) {
+                delete(&mut deleted, &a.log_path);
+            }
+        }
+        for (path, is_app, mtime) in &logs {
+            if !is_app && *mtime < max_time {
+                tracing::info!("cleaner: deleting {path}, which is not a readable application log");
+                delete(&mut deleted, path);
+            }
+        }
+        let left = logs.len().saturating_sub(deleted.len());
+        if left > max_num {
+            let mut count = left - max_num;
+            tracing::info!("cleaner: deleting {count} old event logs to keep {max_num} in total");
+            let mut by_age: Vec<&AppListing> = apps.iter().collect();
+            by_age.sort_by_key(|a| a.attempts.iter().map(|t| t.info.last_updated).min().unwrap_or(i64::MAX));
+            for app in by_age {
+                if count == 0 {
+                    break;
+                }
+                for a in app.attempts.iter().filter(|a| a.info.completed) {
+                    if delete(&mut deleted, &a.log_path) {
+                        count = count.saturating_sub(1);
+                    }
+                }
+            }
+            if count > 0 {
+                tracing::warn!("cleaner: could not get down to spark.history.fs.cleaner.maxNum={max_num} logs (the rest are running)");
+            }
+        }
+    }
+
+    fn scan_inner(&self) {
         let entries = match self.store.list("") {
-            Ok(e) => e,
+            Ok(e) => {
+                *self.scan_error.lock() = None;
+                e
+            }
             Err(e) => {
                 tracing::warn!("cannot list log directory {}: {e}", self.store.display());
+                *self.scan_error.lock() = Some(e.to_string());
                 return;
             }
         };
@@ -155,7 +259,8 @@ impl HistoryProvider {
             }
         }
         // parse listings in parallel
-        let results: Vec<(String, (u64, i64, Option<u64>), Option<(String, String, AttemptListing)>)> = std::thread::scope(|s| {
+        type Listed = (String, LogFingerprint, Option<(String, String, AttemptListing)>);
+        let results: Vec<Listed> = std::thread::scope(|s| {
             let chunks: Vec<Vec<EventLogReader>> = split(changed, num_threads());
             let handles: Vec<_> = chunks
                 .into_iter()
@@ -185,7 +290,7 @@ impl HistoryProvider {
                     app.name = name;
                     app.attempts.retain(|a| a.info.attempt_id != attempt_id && a.log_path != path);
                     app.attempts.push(attempt);
-                    app.attempts.sort_by(|a, b| b.info.start_time.cmp(&a.info.start_time));
+                    app.attempts.sort_by_key(|a| std::cmp::Reverse(a.info.start_time));
                     // invalidate the loaded UI for this attempt
                     self.cache.lock().retain(|(k, _)| !(k.0 == id && k.1 == attempt_id));
                     logs.insert(path, LogEntry { fingerprint: fp, app_id: Some(id.clone()), attempt_id });
@@ -198,8 +303,8 @@ impl HistoryProvider {
         // logs that disappeared
         let gone: Vec<String> = logs.keys().filter(|p| !seen.contains(*p)).cloned().collect();
         for p in gone {
-            if let Some(e) = logs.remove(&p) {
-                if let Some(id) = e.app_id {
+            if let Some(e) = logs.remove(&p)
+                && let Some(id) = e.app_id {
                     if let Some(app) = apps.get_mut(&id) {
                         app.attempts.retain(|a| a.log_path != p);
                         if app.attempts.is_empty() {
@@ -208,7 +313,6 @@ impl HistoryProvider {
                     }
                     self.cache.lock().retain(|(k, _)| !(k.0 == id && k.1 == e.attempt_id));
                 }
-            }
         }
         drop(apps);
         drop(logs);
@@ -408,18 +512,36 @@ impl HistoryProvider {
         let (store, source, events) = self.load_store(app_id, &attempt, false)?;
         let store = Arc::new(store);
         tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
-        if attempt.info.completed && source != Source::Snapshot {
-            if let Some(ix) = &self.index {
-                if !ix.is_indexed(app_id, &attempt) {
+        if attempt.info.completed && source != Source::Snapshot
+            && let Some(ix) = &self.index
+                && !ix.is_indexed(app_id, &attempt) {
                     let mut q = self.queue.lock();
                     q.retain(|(k, _)| *k != key);
                     q.push_front((key.clone(), Some(store.clone())));
                 }
-            }
-        }
         let loaded = self.loaded(&app, &attempt, store, source, events, t);
         self.cache_put(key, loaded.clone());
         Some(loaded)
+    }
+
+    /// Who an attempt's own settings let view it (`attempt_id: None`: the
+    /// latest attempt): from the catalog when the attempt is indexed, else
+    /// from its store, loaded as a page view would load it. `None`: no such
+    /// attempt.
+    pub fn app_acls(&self, app_id: &str, attempt_id: Option<&str>) -> Option<ember_core::acl::AppAcls> {
+        let app = self.app_listing(app_id)?;
+        let attempt = match attempt_id {
+            Some(id) => app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == Some(id))?,
+            None => app.attempts.first()?,
+        };
+        let att = attempt.info.attempt_id.as_deref();
+        if let Some(ix) = &self.index
+            && let Some(acls) = ix.catalog.app(app_id, att.unwrap_or("")).and_then(|r| r.view_acls).and_then(|j| ember_core::acl::AppAcls::from_json(&j))
+        {
+            return Some(acls);
+        }
+        let loaded = self.get_app(app_id, att)?;
+        Some(ember_core::acl::AppAcls::of(&loaded.store, &attempt.info.spark_user))
     }
 
     /// The store of a finished attempt for the indexer: from the UI cache if
@@ -448,6 +570,15 @@ impl HistoryProvider {
     /// Produce the store for an attempt without touching the UI cache:
     /// a running app's live tail, a finished tail, a snapshot, or a replay.
     pub fn load_store(&self, app_id: &str, attempt: &AttemptListing, hand_off: bool) -> Option<(AppStore, Source, u64)> {
+        let (mut store, source, events) = self.load_store_raw(app_id, attempt, hand_off)?;
+        // HistoryAppStatusStore: the custom executor log URL applies to
+        // finished apps, and to running ones unless turned off
+        let applies = attempt.info.completed || self.conf.get_bool("spark.history.custom.executor.log.url.applyIncompleteApplication", true);
+        store.log_url_pattern = self.conf.get("spark.history.custom.executor.log.url").filter(|_| applies).map(String::from);
+        Some((store, source, events))
+    }
+
+    fn load_store_raw(&self, app_id: &str, attempt: &AttemptListing, hand_off: bool) -> Option<(AppStore, Source, u64)> {
         let key: Key = (app_id.to_string(), attempt.info.attempt_id.clone());
         let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
         if self.tail_enabled {
@@ -485,11 +616,10 @@ impl HistoryProvider {
     }
 
     fn load_completed(&self, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
-        if let Some(ix) = &self.index {
-            if let Some(s) = ix.load_snapshot(attempt) {
+        if let Some(ix) = &self.index
+            && let Some(s) = ix.load_snapshot(attempt) {
                 return Some((s, Source::Snapshot, 0));
             }
-        }
         let _slot = self.replays.acquire();
         let (store, stats) = eventlog::parallel::replay_parallel(reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads);
         tracing::info!(

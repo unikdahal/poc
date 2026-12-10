@@ -116,16 +116,14 @@ pub fn make_operation_graph(stage: &StageInfo, retained_nodes: usize) -> RddOper
                 for w in idxs.windows(2) {
                     clusters[w[0]].clusters.push(w[1]);
                 }
-                if let Some(first) = idxs.first() {
-                    if !clusters[0].clusters.contains(first) {
+                if let Some(first) = idxs.first()
+                    && !clusters[0].clusters.contains(first) {
                         clusters[0].clusters.push(*first);
                     }
-                }
-                if is_allowed {
-                    if let Some(last) = idxs.last() {
+                if is_allowed
+                    && let Some(last) = idxs.last() {
                         clusters[*last].nodes.push(node);
                     }
-                }
             }
         }
     }

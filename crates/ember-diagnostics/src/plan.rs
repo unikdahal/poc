@@ -88,11 +88,10 @@ impl<'a> PlanView<'a> {
             if !seen.insert(c) {
                 continue;
             }
-            if let Some(n) = self.node(c) {
-                if pred(n) {
+            if let Some(n) = self.node(c)
+                && pred(n) {
                     return Some(n);
                 }
-            }
             q.extend(self.children(c).iter().copied());
         }
         None
@@ -141,11 +140,10 @@ pub fn write_table(n: &PlanNode) -> Option<String> {
 pub fn execution_tables(v: &PlanView) -> ExecutionTables {
     let mut t = ExecutionTables::default();
     for n in v.nodes() {
-        if is_scan(&n.name) {
-            if let Some(x) = scan_table(n) {
+        if is_scan(&n.name)
+            && let Some(x) = scan_table(n) {
                 t.read.insert(x);
             }
-        }
         if let Some(x) = write_table(n) {
             t.written.insert(x);
         }

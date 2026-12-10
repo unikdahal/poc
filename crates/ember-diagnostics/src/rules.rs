@@ -44,6 +44,7 @@ pub enum Category {
     SmallFiles,
     Idle,
     Broadcast,
+    Streaming,
 }
 
 impl Category {
@@ -56,6 +57,7 @@ impl Category {
             Category::SmallFiles => "SMALL_FILES",
             Category::Idle => "IDLE",
             Category::Broadcast => "BROADCAST",
+            Category::Streaming => "STREAMING",
         }
     }
 }
@@ -121,7 +123,7 @@ pub fn quantile(sorted: &[i64], q: f64) -> i64 {
     sorted[i]
 }
 
-fn successful<'a>(store: &'a AppStore, key: (i32, i32)) -> Vec<&'a TaskDataWrapper> {
+fn successful(store: &AppStore, key: (i32, i32)) -> Vec<&TaskDataWrapper> {
     store.tasks_of_stage(key).into_iter().filter(|t| t.status == "SUCCESS").collect()
 }
 
@@ -146,7 +148,6 @@ fn stage_keys(store: &AppStore) -> Vec<(i32, i32)> {
     }
     latest
         .into_iter()
-        .map(|(s, a)| (s, a))
         .filter(|k| store.stages.get(k).is_some_and(|s| s.info.status != StageStatus::Skipped && s.info.status != StageStatus::Pending))
         .collect()
 }
@@ -382,6 +383,52 @@ pub fn oom(store: &AppStore, p: &Props) -> Vec<Finding> {
         ),
         estimated_savings_pct: None,
     }]
+}
+
+/// Structured Streaming runs whose input arrives faster than they process it
+/// (median over the last 20 batches with data; at least 5 such batches).
+pub fn streaming(store: &AppStore) -> Vec<Finding> {
+    let mut out = vec![];
+    for q in store.streaming.values() {
+        let Some(b) = ember_core::status::streaming::falling_behind(q, 5, 1.2) else { continue };
+        let name = q.name.clone().unwrap_or_else(|| q.id.clone());
+        // where the newest batch spends its time, other than the whole trigger
+        let slowest = q.progress.back().and_then(|p| p.durations_ms.iter().filter(|(k, _)| k != "triggerExecution").max_by_key(|(_, v)| *v).cloned());
+        let ratio = b.input_rps / b.processed_rps.max(f64::MIN_POSITIVE);
+        let mut rec = format!(
+            "Rows arrive at about {:.0}/s and are processed at {:.0}/s, so the backlog grows with every batch. ",
+            b.input_rps, b.processed_rps
+        );
+        if let Some((part, ms)) = &slowest {
+            rec.push_str(&format!("Most of a batch goes to {part} ({ms} ms in the newest one); start there. "));
+        }
+        rec.push_str(
+            "Give the query more parallelism (executors, or more partitions for its shuffles and state), or bound each batch \
+             (maxOffsetsPerTrigger / maxFilesPerTrigger) so batches stay short while it catches up.",
+        );
+        out.push(Finding {
+            id: fid(Category::Streaming, &q.run_id),
+            category: Category::Streaming,
+            severity: if q.active && ratio >= 2.0 { Severity::Critical } else { Severity::Warn },
+            stage_id: None,
+            stage_attempt_id: None,
+            sql_execution_id: None,
+            title: format!("Streaming query {name} falls behind its input"),
+            evidence: json!({
+                "queryId": q.id,
+                "runId": q.run_id,
+                "active": q.active,
+                "batches": b.batches,
+                "inputRowsPerSecond": b.input_rps,
+                "processedRowsPerSecond": b.processed_rps,
+                "maxOffsetsBehindLatest": b.max_offsets_behind,
+                "slowestPart": slowest.map(|(k, v)| json!({"name": k, "ms": v})),
+            }),
+            recommendation: rec,
+            estimated_savings_pct: None,
+        });
+    }
+    out
 }
 
 pub fn small_files(store: &AppStore, views: &[PlanView], th: &Thresholds) -> Vec<Finding> {

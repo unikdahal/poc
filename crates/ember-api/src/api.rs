@@ -458,13 +458,22 @@ pub fn executor_list(st: &AppStore, active_only: bool) -> Value {
     let mut execs: Vec<&ExecutorSummary> = st.executors.values().collect();
     if active_only {
         // index("active").reverse().first(true).last(true): natural key descending
-        execs = execs.into_iter().filter(|e| e.is_active).collect();
+        execs.retain(|e| e.is_active);
         execs.reverse();
     }
     Value::Array(execs.into_iter().filter(|e| e.id != "fallback").map(|e| replace_exec(st, e).to_json()).collect())
 }
 
+/// `AppStatusStore.replaceExec` (driver), then `HistoryAppStatusStore.replaceLogUrls`.
 pub fn replace_exec(st: &AppStore, e: &ExecutorSummary) -> ExecutorSummary {
+    let mut e = replace_driver(st, e);
+    if let Some(pattern) = &st.log_url_pattern {
+        e.executor_logs = crate::status::logurl::apply_pattern(&e.executor_logs, &e.attributes, pattern);
+    }
+    e
+}
+
+fn replace_driver(st: &AppStore, e: &ExecutorSummary) -> ExecutorSummary {
     if e.id != "driver" {
         return e.clone();
     }
@@ -617,7 +626,8 @@ pub fn construct_task_data(st: &AppStore, tasks: &[&TaskDataWrapper]) -> Vec<Tas
         .map(|t| {
             let logs = logs_cache
                 .entry(t.executor_id.clone())
-                .or_insert_with(|| st.executors.get(&t.executor_id).map(|e| e.executor_logs.clone()).unwrap_or_default())
+                // executorSummary(id).executorLogs: with the custom log URL applied
+                .or_insert_with(|| st.executors.get(&t.executor_id).map(|e| replace_exec(st, e).executor_logs).unwrap_or_default())
                 .clone();
             let metrics = t.api_metrics();
             let duration = if t.duration > 0 { Some(t.duration) } else { None };

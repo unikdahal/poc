@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { api, appBase, type RunRow } from "../api";
 import { bytes, count, ms, usd, when } from "../format";
 import { useLoad } from "../hooks";
-import { navigate } from "../router";
+import { navigate, withBase } from "../router";
 import { Empty, ErrorNote, Loading, SeverityMark } from "../components/ui";
 
 type SortKey = "startTime" | "duration" | "costUsd" | "findings" | "name";
@@ -107,12 +107,12 @@ export function RunsPage() {
 function RunLine({ r }: { r: RunRow }) {
   const to = `/history/${appBase(r.id, r.attemptId)}/`;
   return (
-    <tr className="cursor-pointer" onClick={(e) => (e.metaKey || e.ctrlKey ? window.open(to) : navigate(to))}>
+    <tr className="cursor-pointer" onClick={(e) => (e.metaKey || e.ctrlKey ? window.open(withBase(to)) : navigate(to))}>
       <td>
         <SeverityMark severity={r.indexed ? r.severity : null} />
       </td>
       <td className="max-w-[420px]">
-        <a href={to} onClick={(e) => e.preventDefault()} className="font-medium hover:underline decoration-steel-3 underline-offset-4">
+        <a href={withBase(to)} onClick={(e) => e.preventDefault()} className="font-medium hover:underline decoration-steel-3 underline-offset-4">
           {r.name}
         </a>
         <div className="text-mist text-[12.5px] truncate">

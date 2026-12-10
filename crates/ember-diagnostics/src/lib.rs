@@ -38,6 +38,7 @@ pub fn analyze(store: &AppStore, profile: &CostProfile, th: &Thresholds) -> Repo
     findings.extend(rules::small_files(store, &views, th));
     findings.extend(rules::idle(store, &p, th, profile));
     findings.extend(rules::broadcast(&views, &p, th));
+    findings.extend(rules::streaming(store));
     findings.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
     let tables = views.iter().map(|v| (v.exec.execution_id, plan::execution_tables(v))).collect();
     let severity_max = findings.iter().map(|f| f.severity).max();

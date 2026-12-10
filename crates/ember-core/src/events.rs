@@ -298,6 +298,9 @@ pub struct ResourceRequest {
 }
 
 #[derive(Debug, Clone)]
+// Parsed once per line and consumed at once; boxing the large variants
+// would add an allocation per event on the replay path.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     LogStart { version: String },
     ApplicationStart {
@@ -377,6 +380,8 @@ pub enum Event {
     /// Events Kyuubi's Spark SQL engine posts to the listener bus
     /// (`SessionEvent`, `SparkOperationEvent`, ...), kept raw. Spark ignores them.
     Kyuubi { kind: String, fields: serde_json::Value },
+    /// `StreamingQueryListener` events (Structured Streaming), kept raw
+    Streaming { kind: String, fields: serde_json::Value },
     Other,
 }
 
@@ -1064,6 +1069,7 @@ pub fn event_from_value(v: &Value) -> Event {
             },
         },
         k if name.starts_with("org.apache.kyuubi") => Event::Kyuubi { kind: k.to_string(), fields: to_serde(v) },
+        k if name.starts_with(crate::status::streaming::EVENT_PREFIX) => Event::Streaming { kind: k.to_string(), fields: to_serde(v) },
         _ => Event::Other,
     }
 }

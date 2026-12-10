@@ -535,7 +535,7 @@ impl SqlListener {
 
     fn update(&mut self, store: &mut AppStore, id: i64, force: bool) {
         let Some(e) = self.live.get(&id) else { return };
-        if e.end_events >= e.jobs.len() + 1 {
+        if e.end_events > e.jobs.len() {
             self.write(store, id);
             self.remove_stale_metrics(id);
             self.live.remove(&id);
@@ -556,8 +556,8 @@ impl SqlListener {
 
     pub fn on_job_start(&mut self, store: &mut AppStore, job_id: i32, stage_ids: &[i32], stages: &[(i32, i32)], exec_id: Option<i64>) {
         let Some(exec_id) = exec_id else { return };
-        if !self.live.contains_key(&exec_id) {
-            if let Some(d) = store.sql_executions.get(&exec_id) {
+        if !self.live.contains_key(&exec_id)
+            && let Some(d) = store.sql_executions.get(&exec_id) {
                 let mut e = LiveExecution::new(exec_id);
                 e.root_execution_id = d.root_execution_id;
                 e.description = d.description.clone();
@@ -575,7 +575,6 @@ impl SqlListener {
                 e.end_events = d.jobs.len() + 1;
                 self.live.insert(exec_id, e);
             }
-        }
         let exec = self.get_or_create(exec_id);
         let types = exec.metric_types.clone();
         let has_types = !types.lock().unwrap().is_empty();
@@ -597,12 +596,11 @@ impl SqlListener {
         if !self.is_sql_stage(stage_id) {
             return;
         }
-        if let Some(sm) = self.stage_metrics.get(&stage_id) {
-            if sm.attempt_id != attempt {
+        if let Some(sm) = self.stage_metrics.get(&stage_id)
+            && sm.attempt_id != attempt {
                 let n = LiveStageMetrics::new(stage_id, attempt, sm.num_tasks, sm.accum_types.clone());
                 self.stage_metrics.insert(stage_id, n);
             }
-        }
     }
 
     pub fn on_job_end(&mut self, store: &mut AppStore, job_id: i32, succeeded: bool) {
@@ -616,34 +614,33 @@ impl SqlListener {
     }
 
     pub fn on_task_start(&mut self, stage_id: i32, attempt: i32, task_id: i64, index: i32) {
-        if let Some(sm) = self.stage_metrics.get_mut(&stage_id) {
-            if sm.attempt_id == attempt {
+        if let Some(sm) = self.stage_metrics.get_mut(&stage_id)
+            && sm.attempt_id == attempt {
                 sm.task_indices.insert(task_id, index);
             }
-        }
     }
 
     pub fn on_task_end(&mut self, stage_id: i32, attempt: i32, task_id: i64, index: i32, accums: &[AccumulableInfo], successful: bool) {
         if !self.is_sql_stage(stage_id) {
             return;
         }
-        if let Some(sm) = self.stage_metrics.get_mut(&stage_id) {
-            if sm.attempt_id == attempt {
+        if let Some(sm) = self.stage_metrics.get_mut(&stage_id)
+            && sm.attempt_id == attempt {
                 sm.update(task_id, index, successful, accums);
             }
-        }
     }
 
     pub fn on_executor_metrics_update(&mut self, updates: &[(i64, i32, i32, Vec<AccumulableInfo>)]) {
         for (task_id, stage_id, attempt, accums) in updates {
-            if let Some(sm) = self.stage_metrics.get_mut(stage_id) {
-                if sm.attempt_id == *attempt {
+            if let Some(sm) = self.stage_metrics.get_mut(stage_id)
+                && sm.attempt_id == *attempt {
                     sm.update(*task_id, -1, false, accums);
                 }
-            }
         }
     }
 
+    // the fields of SparkListenerSQLExecutionStart, as Spark's listener takes them
+    #[allow(clippy::too_many_arguments)]
     pub fn on_execution_start(
         &mut self,
         store: &mut AppStore,
@@ -762,11 +759,10 @@ impl SqlListener {
             }
             match all.get_mut(aid) {
                 Some(prev) => {
-                    if let Some(m) = maxes.get(aid) {
-                        if *value > m[0] {
+                    if let Some(m) = maxes.get(aid)
+                        && *value > m[0] {
                             maxes.remove(aid);
                         }
-                    }
                     prev.push(*value);
                 }
                 None => {
@@ -859,8 +855,8 @@ fn printable_nodes(g: &SparkPlanGraph, values: &HashMap<i64, String>) -> Vec<Val
     let all = g.all_nodes();
     let mut wscg: HashMap<i64, Option<i64>> = HashMap::new();
     for n in &all {
-        if n.name.trim().starts_with("WholeStageCodegen") {
-            if let Some(children) = &n.cluster {
+        if n.name.trim().starts_with("WholeStageCodegen")
+            && let Some(children) = &n.cluster {
                 let name = n.name.trim();
                 let prefix = "WholeStageCodegen (".len();
                 let id = if name.len() > prefix { name[prefix..name.len() - 1].parse::<i64>().ok() } else { None };
@@ -868,7 +864,6 @@ fn printable_nodes(g: &SparkPlanGraph, values: &HashMap<i64, String>) -> Vec<Val
                     wscg.insert(c.id, id);
                 }
             }
-        }
     }
     let mut nodes: Vec<(i64, Value)> = all
         .iter()

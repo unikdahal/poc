@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { api } from "../api";
 import { useLoad } from "../hooks";
 import { Link } from "./ui";
+import { withBase } from "../router";
 
 const NAV = [
   { to: "/", label: "Queries", match: (p: string) => p === "/" || p.startsWith("/queries") },
@@ -64,7 +65,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
               {s!.liveTails} running
             </span>
           )}
-          <a href="/classic/" className="hover:text-ink">
+          <a href={withBase("/classic/")} className="hover:text-ink">
             Classic Spark UI
           </a>
         </div>

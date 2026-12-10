@@ -1,4 +1,5 @@
 // Typed access to Ember's /v2 API and Spark's /api/v1.
+import { withBase } from "./router";
 
 export type Severity = "CRITICAL" | "WARN" | "INFO" | "NONE";
 
@@ -31,7 +32,7 @@ export interface RunRow {
 
 export interface Finding {
   id: string;
-  category: "SKEW" | "SPILL" | "GC" | "OOM" | "SMALL_FILES" | "IDLE" | "BROADCAST";
+  category: "SKEW" | "SPILL" | "GC" | "OOM" | "SMALL_FILES" | "IDLE" | "BROADCAST" | "STREAMING";
   severity: Severity;
   stage_id: number | null;
   stage_attempt_id: number | null;
@@ -101,7 +102,35 @@ export interface Summary {
   source: "replay" | "snapshot" | "tail";
   loadMillis: number;
   window: { start: number; end: number };
-  counts: { jobs: number; stages: number; tasksRetained: number; executors: number; sqlExecutions: number };
+  counts: { jobs: number; stages: number; tasksRetained: number; executors: number; sqlExecutions: number; streamingQueries?: number };
+}
+
+export interface StreamingProgress {
+  batchId: number;
+  timestampMs: number;
+  batchDurationMs: number;
+  numInputRows: number;
+  inputRowsPerSecond: number | null;
+  processedRowsPerSecond: number | null;
+  durationsMs: [string, number][];
+  watermark: string | null;
+  stateRowsTotal: number;
+  stateRowsUpdated: number;
+  stateMemoryBytes: number;
+  sources: { description: string; numInputRows: number; inputRowsPerSecond: number | null; processedRowsPerSecond: number | null; maxOffsetsBehindLatest: number | null }[];
+  sink: string | null;
+}
+
+export interface StreamingQuery {
+  id: string;
+  runId: string;
+  name: string | null;
+  startMs: number;
+  endMs: number | null;
+  exception: string | null;
+  active: boolean;
+  batchesSeen: number;
+  progress: StreamingProgress[];
 }
 
 export interface UtilSeries {
@@ -142,7 +171,7 @@ export class ApiError extends Error {
 }
 
 async function get<T>(url: string): Promise<T> {
-  const r = await fetch(url);
+  const r = await fetch(withBase(url));
   if (!r.ok) {
     let msg = await r.text();
     try {
@@ -166,6 +195,7 @@ export const api = {
   summary: (id: string, a?: string | null) => get<Summary>(`/v2/apps/${appBase(id, a)}/summary`),
   diagnostics: (id: string, a?: string | null) => get<Diagnostics>(`/v2/apps/${appBase(id, a)}/diagnostics`),
   utilization: (id: string, a?: string | null) => get<UtilSeries>(`/v2/apps/${appBase(id, a)}/utilization`),
+  streaming: (id: string, a?: string | null) => get<{ queries: StreamingQuery[] }>(`/v2/apps/${appBase(id, a)}/streaming`),
   plan: (id: string, a: string | null | undefined, exec: number) =>
     get<PlanGraph>(`/v2/apps/${appBase(id, a)}/sql/${exec}/graph`),
   stageTasks: (id: string, a: string | null | undefined, s: number, sa: number) =>
@@ -173,7 +203,7 @@ export const api = {
       `/v2/apps/${appBase(id, a)}/stages/${s}/${sa}/skew`,
     ),
   timeline: async (id: string, a?: string | null) => {
-    const r = await fetch(`/v2/apps/${appBase(id, a)}/timeline/tasks`);
+    const r = await fetch(withBase(`/v2/apps/${appBase(id, a)}/timeline/tasks`));
     if (!r.ok) throw new ApiError(r.status, await r.text());
     return decodeTimeline(await r.arrayBuffer());
   },
@@ -201,7 +231,7 @@ export const api = {
     }>(`/v2/diff?base=${encodeURIComponent(base)}&target=${encodeURIComponent(target)}`),
   sqlSchema: () => get<{ table: string; columns: { name: string; type: string }[] }[]>("/v2/sql/schema"),
   sql: async (sql: string, limit = 1000) => {
-    const r = await fetch("/v2/sql", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql, limit }) });
+    const r = await fetch(withBase("/v2/sql"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql, limit }) });
     const j = await r.json();
     if (!r.ok) throw new ApiError(r.status, j.error ?? "query failed");
     return j as { columns: { name: string; type: string }[]; rows: Record<string, unknown>[]; rowCount: number; truncated: boolean; elapsedMs: number };

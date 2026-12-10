@@ -184,4 +184,35 @@ def join_run(app_id, smj, start):
 
 join_run("app-fixture-join-good", False, T0 - 86_400_000)
 join_run("app-fixture-join-smj", True, T0)
+
+
+# 8. a Structured Streaming query whose input outpaces its processing
+L = Log("app-fixture-streaming", "orders stream", start=T0)
+L.executor(1, T0 + 100)
+SQ = "org.apache.spark.sql.streaming.StreamingQueryListener$"
+
+
+def iso(ms):
+    import datetime
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{ms % 1000:03d}Z"
+
+
+L.e({"Event": SQ + "QueryStartedEvent", "id": "6f1c0d2e-0000-4000-8000-000000000001", "runId": "9a7b5c3d-0000-4000-8000-000000000002",
+     "name": "orders_to_lake", "timestamp": iso(T0 + 500)})
+t = T0 + 1000
+for b in range(20):
+    end = L.job(b, b, f"start at stream.py:{b}", [{"duration": 1900} for _ in range(4)], t)
+    L.e({"Event": SQ + "QueryProgressEvent", "progress": {
+        "id": "6f1c0d2e-0000-4000-8000-000000000001", "runId": "9a7b5c3d-0000-4000-8000-000000000002", "name": "orders_to_lake",
+        "timestamp": iso(t), "batchId": b, "batchDuration": end - t, "numInputRows": 4000,
+        "inputRowsPerSecond": 4000.0 if b else "NaN", "processedRowsPerSecond": 2000.0,
+        "durationMs": {"addBatch": end - t - 60, "getBatch": 5, "latestOffset": 20, "queryPlanning": 25, "walCommit": 10, "triggerExecution": end - t},
+        "eventTime": {"watermark": iso(t - 60_000)},
+        "stateOperators": [{"operatorName": "stateStoreSave", "numRowsTotal": 1000 * (b + 1), "numRowsUpdated": 1000, "memoryUsedBytes": 1 << 20}],
+        "sources": [{"description": "KafkaV2[Subscribe[orders]]", "numInputRows": 4000, "inputRowsPerSecond": 4000.0, "processedRowsPerSecond": 2000.0,
+                     "metrics": {"maxOffsetsBehindLatest": str(2000 * (b + 1)), "avgOffsetsBehindLatest": str(1000 * (b + 1))}}],
+        "sink": {"description": "DeltaSink[s3a://lake/orders]", "numOutputRows": -1}, "observedMetrics": {}}})
+    t = end + 10
+L.e({"Event": SQ + "QueryTerminatedEvent", "id": "6f1c0d2e-0000-4000-8000-000000000001", "runId": "9a7b5c3d-0000-4000-8000-000000000002", "exception": None})
+L.finish(t + 100)
 print("wrote", len(os.listdir(out)), "logs to", out)

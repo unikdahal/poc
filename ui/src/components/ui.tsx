@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
-import { onLinkClick } from "../router";
+import { onLinkClick, withBase } from "../router";
 import { severityColor } from "../format";
 
 export function Link({ to, children, className = "" }: { to: string; children: ReactNode; className?: string }) {
   return (
-    <a href={to} onClick={(e) => onLinkClick(e, to)} className={className}>
+    <a href={withBase(to)} onClick={(e) => onLinkClick(e, to)} className={className}>
       {children}
     </a>
   );

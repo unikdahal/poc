@@ -584,6 +584,12 @@ impl QueryStore {
 
     /// Search statements submitted in `[from, to)`, at most 24 hours wide.
     pub fn search(&self, q: &Search) -> anyhow::Result<SearchResult> {
+        self.search_visible(q, &|_, _| true)
+    }
+
+    /// `search` over the engines `visible(app_id, attempt_id)` lets through
+    /// (access control): the others' statements are not counted either.
+    pub fn search_visible(&self, q: &Search, visible: &dyn Fn(&str, Option<&str>) -> bool) -> anyhow::Result<SearchResult> {
         let t0 = Instant::now();
         anyhow::ensure!(q.to > q.from, "the time range is empty");
         anyhow::ensure!(q.to - q.from <= MAX_RANGE_MS, "the time range is limited to 24 hours");
@@ -606,6 +612,8 @@ impl QueryStore {
                     None
                 }
             })
+            // a part holds one engine's statements
+            .filter(|(_, m)| m.rows.first().is_none_or(|r| visible(&r.row.app_id, r.row.attempt_id.as_deref())))
             .collect();
         let key_of = |r: &Row| -> i64 {
             match sort.as_str() {

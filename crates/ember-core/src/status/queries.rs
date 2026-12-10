@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(closed.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), vec!["g"]);
         assert_eq!(t.len(), 1);
         // its mappings are gone, and late events for it are ignored
-        assert!(t.job_key.get(&0).is_none() && t.stage_key.get(&0).is_none());
+        assert!(!t.job_key.contains_key(&0) && !t.stage_key.contains_key(&0));
         obs(&mut t, &[job_start(2, 100_010, 2, &pg)]);
         assert_eq!(t.len(), 1);
         // batching: one ready statement waits for more, or for max_wait

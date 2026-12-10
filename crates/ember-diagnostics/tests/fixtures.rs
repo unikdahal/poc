@@ -96,3 +96,16 @@ fn cost_uses_executor_config() {
     assert!((r.cost.executors[0].memory_gb - 8.8).abs() < 0.01, "{:?}", r.cost.executors[0]);
     assert!(r.cost.total_usd > 0.0);
 }
+
+#[test]
+fn streaming_backlog() {
+    check("app-fixture-streaming", Category::Streaming, Severity::Warn);
+    let store = load("app-fixture-streaming");
+    let q = store.streaming.values().next().unwrap();
+    assert_eq!((q.name.as_deref(), q.active, q.batches_seen, q.progress.len()), (Some("orders_to_lake"), false, 20, 20));
+    assert_eq!(q.progress[0].input_rows_per_second, None, "NaN in the first batch");
+    let f = &analyze(&store, &CostProfile::default(), &Thresholds::default()).findings[0];
+    assert_eq!(f.evidence["inputRowsPerSecond"], 4000.0);
+    assert_eq!(f.evidence["slowestPart"]["name"], "addBatch");
+    assert!(f.recommendation.contains("addBatch"), "{}", f.recommendation);
+}

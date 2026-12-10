@@ -1,4 +1,5 @@
 import type { PlanGraph } from "./api";
+import { withBase } from "./router";
 
 // Statement search: the /v2/queries API.
 
@@ -89,7 +90,7 @@ export class SearchUnavailable extends Error {}
 async function call<T>(url: string): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(url);
+    r = await fetch(withBase(url));
   } catch {
     throw new SearchUnavailable("Ember is not reachable.");
   }

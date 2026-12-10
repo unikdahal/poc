@@ -10,6 +10,8 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use ember_core::status::store::AppStore;
 use ember_diagnostics::{cost, diff, plan};
 use ember_ingest::provider::{HistoryProvider, LoadedApp};
+
+use crate::access::Scope;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -42,29 +44,31 @@ pub fn error(e: V2Error) -> Response<Body> {
         .unwrap()
 }
 
-const APP_RESOURCES: [&str; 7] = ["summary", "diagnostics", "timeline", "utilization", "sql", "stages", "report"];
+const APP_RESOURCES: [&str; 8] = ["summary", "diagnostics", "timeline", "utilization", "sql", "stages", "report", "streaming"];
 
-pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query) -> Response<Body> {
+/// `scope` has already let the request through (`Scope::gate`); here it
+/// trims lists to the attempts the viewer may see.
+pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) -> Response<Body> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let r = match segs.as_slice() {
         ["status"] => status(p),
-        ["apps"] => apps(p, q),
+        ["apps"] => apps(p, q, scope),
         ["apps", id, rest @ ..] => {
             let (attempt, rest) = match rest.first() {
                 Some(a) if !APP_RESOURCES.contains(a) => (Some(*a), &rest[1..]),
                 _ => (None, rest),
             };
-            app(p, id, attempt, rest, q)
+            app(p, id, attempt, rest, q, scope)
         }
         ["tables"] => tables(p),
-        ["tables", name, "runs"] => table_runs(p, &decode(name)),
+        ["tables", name, "runs"] => table_runs(p, &decode(name), scope),
         ["pipelines"] => pipelines(p),
-        ["pipelines", fp, "trends"] => trends(p, &decode(fp), q),
+        ["pipelines", fp, "trends"] => trends(p, &decode(fp), q, scope),
         ["diff"] => run_diff(p, q),
         ["cost-profiles"] => cost_profiles(p),
-        ["queries"] => queries_search(p, q),
+        ["queries"] => queries_search(p, q, scope),
         ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan") != Some("false")),
-        ["query-runs", fp] => query_runs(p, &decode(fp), q),
+        ["query-runs", fp] => query_runs(p, &decode(fp), q, scope),
         _ => Err(nf(format!("no such resource: /v2{path}"))),
     };
     r.unwrap_or_else(error)
@@ -118,7 +122,7 @@ pub fn metrics(p: &Arc<HistoryProvider>) -> Response<Body> {
     Response::builder().status(200).header(header::CONTENT_TYPE, "text/plain; version=0.0.4").body(Body::from(body)).unwrap()
 }
 
-fn apps(p: &Arc<HistoryProvider>, q: &Query) -> R {
+fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let query = q_first(q, "q").filter(|s| !s.trim().is_empty());
     let severity = q_first(q, "severity").filter(|s| !s.is_empty());
     let limit: i64 = q_first(q, "limit").and_then(|v| v.parse().ok()).unwrap_or(500);
@@ -134,6 +138,9 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query) -> R {
         for a in &app.attempts {
             let key = (app.id.clone(), a.attempt_id.clone().unwrap_or_default());
             let row = rows.get(&key);
+            if !scope.can_view_listed(&app.id, &key.1, row.and_then(|r| r.view_acls.as_deref()), &a.spark_user) {
+                continue;
+            }
             let matches_text = ql.as_ref().is_none_or(|s| {
                 app.name.to_ascii_lowercase().contains(s) || app.id.to_ascii_lowercase().contains(s) || a.spark_user.to_ascii_lowercase().contains(s)
             });
@@ -181,13 +188,18 @@ fn load(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>) -> Result<Arc
     p.get_app(id, att.as_deref()).ok_or_else(|| nf(format!("unknown app {id}, attempt {}", att.unwrap_or_default())))
 }
 
-fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str], q: &Query) -> R {
+fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str], q: &Query, scope: &Scope) -> R {
     let ui = load(p, id, attempt)?;
     let st: &AppStore = &ui.store;
     match rest {
         ["summary"] | [] => summary(p, &ui),
-        ["diagnostics"] => diagnostics(p, &ui),
-        ["report"] => diagnostics(p, &ui),
+        ["diagnostics"] | ["report"] => diagnostics(p, &ui, scope),
+        // Structured Streaming runs, newest first, with their retained progress
+        ["streaming"] => {
+            let mut runs: Vec<&ember_core::status::streaming::StreamingQuery> = st.streaming.values().collect();
+            runs.sort_by_key(|q| std::cmp::Reverse(q.start_ms));
+            Ok(json(&json!({"queries": runs})))
+        }
         ["timeline", "tasks"] => Ok(timeline(st, q)),
         ["utilization"] => {
             let bucket = match q_first(q, "bucket").unwrap_or("auto") {
@@ -231,6 +243,7 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
             "stages": st.stages.len(),
             "tasksRetained": st.tasks.len(),
             "executors": st.executors.len(),
+            "streamingQueries": st.streaming.len(),
             "sqlExecutions": st.sql_executions.len(),
         },
         "catalog": row,
@@ -240,13 +253,26 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
 
 /// The diagnosis is computed once per loaded store (a running app's store is
 /// replaced when its log changes) and kept with it.
-fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
+fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope) -> R {
     let ix = index(p)?;
-    if let Some(v) = ui.report.get() {
-        return Ok(json(v));
+    let v = match ui.report.get() {
+        Some(v) => v,
+        None => {
+            let v = diagnose(p, ix, ui);
+            ui.report.get_or_init(|| v)
+        }
+    };
+    // the report is cached for everyone; the previous run it compares with
+    // may belong to someone this viewer cannot see
+    let prev = &v["previousRun"];
+    if let Some(prev_id) = prev["appId"].as_str()
+        && !scope.can_view(prev_id, prev["attemptId"].as_str().filter(|a| !a.is_empty()))
+    {
+        let mut v = v.clone();
+        v["previousRun"] = Value::Null;
+        return Ok(json(&v));
     }
-    let v = diagnose(p, &ix, ui);
-    Ok(json(ui.report.get_or_init(|| v)))
+    Ok(json(v))
 }
 
 fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
@@ -254,8 +280,8 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
     // config changes against the previous run of the same pipeline, if indexed
     let mut previous = Value::Null;
     let fp = ember_store::catalog::pipeline_fingerprint(&ui.app_name);
-    if let Ok(runs) = ix.catalog.pipeline_runs(&fp, 0) {
-        if let Some(prev) = runs.iter().rev().find(|r| r.start_time_ms < ui.attempt.info.start_time) {
+    if let Ok(runs) = ix.catalog.pipeline_runs(&fp, 0)
+        && let Some(prev) = runs.iter().rev().find(|r| r.start_time_ms < ui.attempt.info.start_time) {
             let att = (!prev.attempt_id.is_empty()).then_some(prev.attempt_id.as_str());
             // loaded without entering the UI cache: viewing one run must not
             // evict others
@@ -264,7 +290,6 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
                 previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas});
             }
         }
-    }
     json!({
         "appId": ui.app_id,
         "attemptId": ui.attempt.info.attempt_id,
@@ -339,7 +364,7 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     })
     .to_string();
     let mut h = header.into_bytes();
-    while (8 + h.len()) % 8 != 0 {
+    while !(8 + h.len()).is_multiple_of(8) {
         h.push(b' ');
     }
     let mut out = Vec::with_capacity(8 + h.len() + n * 28);
@@ -473,11 +498,14 @@ fn tables(p: &Arc<HistoryProvider>) -> R {
     Ok(json(&Value::Array(t.into_iter().map(|(n, r, w)| json!({"table": n, "readRuns": r, "writeRuns": w})).collect())))
 }
 
-fn table_runs(p: &Arc<HistoryProvider>, name: &str) -> R {
+fn table_runs(p: &Arc<HistoryProvider>, name: &str, scope: &Scope) -> R {
     let ix = index(p)?;
     let runs = ix.catalog.table_runs(name).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut by_app: BTreeMap<(i64, String, String), (Value, Vec<Value>)> = BTreeMap::new();
     for (row, mode, exec) in runs {
+        if !scope.can_view_row(&row.app_id, &row.attempt_id, row.view_acls.as_deref()) {
+            continue;
+        }
         let k = (-row.start_time_ms, row.app_id.clone(), row.attempt_id.clone());
         let e = by_app.entry(k).or_insert_with(|| {
             (
@@ -506,11 +534,12 @@ fn pipelines(p: &Arc<HistoryProvider>) -> R {
     )))
 }
 
-fn trends(p: &Arc<HistoryProvider>, fp: &str, q: &Query) -> R {
+fn trends(p: &Arc<HistoryProvider>, fp: &str, q: &Query, scope: &Scope) -> R {
     let ix = index(p)?;
     let days: i64 = q_first(q, "days").and_then(|d| d.parse().ok()).unwrap_or(30);
     let since = if days <= 0 { 0 } else { ember_core::util::now_ms() - days * 86_400_000 };
-    let runs = ix.catalog.pipeline_runs(fp, since).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut runs = ix.catalog.pipeline_runs(fp, since).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    runs.retain(|r| scope.can_view_row(&r.app_id, &r.attempt_id, r.view_acls.as_deref()));
     Ok(json(&json!({
         "fingerprint": fp,
         "days": days,
@@ -568,7 +597,7 @@ fn q_text(q: &Query, k: &str) -> Option<String> {
 ///
 /// SQL statements submitted in `[from, to)` (epoch milliseconds, at most
 /// 24 hours apart). Without `from`/`to`, the last 24 hours.
-fn queries_search(p: &Arc<HistoryProvider>, q: &Query) -> R {
+fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let ix = index(p)?;
     let now = ember_core::util::now_ms();
     let to = q_i64(q, "to")?.unwrap_or(now);
@@ -596,7 +625,7 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query) -> R {
         limit,
         bin_ms: q_i64(q, "binMs")?,
     };
-    let r = ix.queries.search(&search).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
+    let r = ix.queries.search_visible(&search, &|app, attempt| scope.can_view(app, attempt)).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
     Ok(json(&serde_json::to_value(&r).unwrap_or(Value::Null)))
 }
 
@@ -641,10 +670,11 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, w
 
 /// `GET /v2/query-runs/{fingerprint}?around=&limit=`: runs of the same query
 /// nearest in time to `around`, oldest first.
-fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query) -> R {
+fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query, scope: &Scope) -> R {
     let ix = index(p)?;
     let around = q_i64(q, "around")?.unwrap_or_else(ember_core::util::now_ms);
     let limit = q_first(q, "limit").and_then(|s| s.parse().ok()).unwrap_or(60usize).clamp(1, 500);
-    let runs = ix.queries.runs(fp, around, limit).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut runs = ix.queries.runs(fp, around, limit).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    runs.retain(|r| scope.can_view(&r.app_id, r.attempt_id.as_deref()));
     Ok(json(&json!({ "fingerprint": fp, "runs": runs })))
 }

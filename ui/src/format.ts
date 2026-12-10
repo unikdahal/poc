@@ -90,6 +90,7 @@ export const categoryName: Record<string, string> = {
   SMALL_FILES: "Small files",
   IDLE: "Idle cores",
   BROADCAST: "Missed broadcast",
+  STREAMING: "Streaming backlog",
 };
 
 /**

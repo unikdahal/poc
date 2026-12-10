@@ -36,6 +36,11 @@ pub trait LogStore: Send + Sync {
     fn local_path(&self, _path: &str) -> Option<PathBuf> {
         None
     }
+    /// Remove a log file, or a rolling log directory and its contents
+    /// (only the event-log cleaner deletes anything).
+    fn delete(&self, path: &str, _is_dir: bool) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, format!("cannot delete {path}: the store is read-only")))
+    }
 }
 
 pub fn join(dir: &str, name: &str) -> String {
@@ -100,5 +105,12 @@ impl LogStore for FsStore {
 
     fn local_path(&self, path: &str) -> Option<PathBuf> {
         Some(self.abs(path))
+    }
+
+    fn delete(&self, path: &str, is_dir: bool) -> io::Result<()> {
+        if path.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to delete the log directory itself"));
+        }
+        if is_dir { std::fs::remove_dir_all(self.abs(path)) } else { std::fs::remove_file(self.abs(path)) }
     }
 }

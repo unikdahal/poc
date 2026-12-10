@@ -4,6 +4,7 @@
 pub use ember_core::{compat, config, eventlog, events, status, util};
 pub use ember_ingest::provider;
 
+pub mod access;
 pub mod api;
 pub mod server;
 pub mod ui;

@@ -122,7 +122,7 @@ fn progress_bar(started: i32, completed: i32, failed: i32, skipped: i32, killed:
     let bounded = started.min(total - completed);
     let start_ratio = if total == 0 { 0.0 } else { bounded as f64 / total as f64 * 100.0 };
     let mut kills: Vec<&(String, i32)> = killed.entries.iter().collect();
-    kills.sort_by(|a, b| b.1.cmp(&a.1));
+    kills.sort_by_key(|k| std::cmp::Reverse(k.1));
     let kill_text: String = kills.iter().map(|(r, c)| format!(" ({c} killed: {r})")).collect();
     let mut title = format!("{completed}/{total}");
     if started > 0 {
@@ -189,6 +189,13 @@ fn job_table(ctx: &Ctx, jobs: &[&JobData], id: &str) -> String {
                 Some(g) => format!("{} ({})", j.job_id, esc(g)),
                 None => j.job_id.to_string(),
             };
+            let sp = format!(
+                "{}/{}{}{}",
+                j.num_completed_stages,
+                j.stage_ids.len() as i32 - j.num_skipped_stages,
+                if j.num_failed_stages > 0 { format!(" ({} failed)", j.num_failed_stages) } else { String::new() },
+                if j.num_skipped_stages > 0 { format!(" ({} skipped)", j.num_skipped_stages) } else { String::new() }
+            );
             format!(
                 r###"<tr id="job-{id}"><td sorttable_customkey="{jid}">{id_col}</td><td><span class="description-input">{desc}</span> <a href="{base}/jobs/job/?id={jid}" class="name-link">{name}</a></td><td sorttable_customkey="{sub_key}">{sub}</td><td sorttable_customkey="{dur_key}">{dur}</td><td class="stage-progress-cell">{sp}</td><td class="progress-cell">{tp}</td></tr>"###,
                 id = j.job_id,
@@ -200,13 +207,6 @@ fn job_table(ctx: &Ctx, jobs: &[&JobData], id: &str) -> String {
                 sub = j.submission_time.map(ui_format_date).unwrap_or_else(|| "Unknown".into()),
                 dur_key = duration.unwrap_or(-1),
                 dur = duration.map(ui_format_duration).unwrap_or_else(|| "Unknown".into()),
-                sp = format!(
-                    "{}/{}{}{}",
-                    j.num_completed_stages,
-                    j.stage_ids.len() as i32 - j.num_skipped_stages,
-                    if j.num_failed_stages > 0 { format!(" ({} failed)", j.num_failed_stages) } else { String::new() },
-                    if j.num_skipped_stages > 0 { format!(" ({} skipped)", j.num_skipped_stages) } else { String::new() }
-                ),
                 tp = progress_bar(
                     j.num_active_tasks,
                     j.num_completed_indices,
@@ -422,7 +422,7 @@ pub fn job_page(ctx: &Ctx, q: &Query) -> String {
         .collect();
     let by_status = |s: StageStatus| -> Vec<&StageData> {
         let mut v: Vec<&StageData> = stages.iter().copied().filter(|x| x.status == s).collect();
-        v.sort_by(|a, b| (b.stage_id, b.attempt_id).cmp(&(a.stage_id, a.attempt_id)));
+        v.sort_by_key(|s| std::cmp::Reverse((s.stage_id, s.attempt_id)));
         v
     };
     let active = by_status(StageStatus::Active);
@@ -704,7 +704,7 @@ fn task_timeline(ctx: &Ctx, key: (i32, i32)) -> String {
                 execs.push(t.executor_id.clone());
             }
             let total = (finish - launch).max(1) as f64;
-            let m = t.task_metrics.clone().unwrap_or_default();
+            let m = t.task_metrics.unwrap_or_default();
             let deser = m.executor_deserialize_time as f64;
             let ser = m.result_serialization_time as f64;
             let shuffle_read = m.shuffle_fetch_wait_time as f64;

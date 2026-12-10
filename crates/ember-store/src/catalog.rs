@@ -111,6 +111,8 @@ pub struct AppRow {
     pub last_updated_ms: i64,
     pub log_path: String,
     pub log_fingerprint: String,
+    /// JSON `ember_core::acl::AppAcls`: who the attempt's own settings let in
+    pub view_acls: Option<String>,
     pub total_tasks: i64,
     pub failed_tasks: i64,
     pub total_input_bytes: i64,
@@ -294,7 +296,7 @@ impl Catalog {
               start_time_ms, end_time_ms, duration_ms, last_updated_ms, log_path, log_fingerprint, view_acls, total_tasks, failed_tasks,
               total_input_bytes, total_shuffle_bytes, total_spill_bytes, estimated_cost_usd, core_hours, idle_fraction, severity_max,
               findings_count, tags_json, indexed_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,NULL,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?26,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
             params![
                 row.app_id,
                 row.attempt_id,
@@ -320,7 +322,8 @@ impl Catalog {
                 row.severity_max,
                 row.findings_count,
                 row.tags_json,
-                row.indexed_at_ms
+                row.indexed_at_ms,
+                row.view_acls
             ],
         )?;
         tx.execute("DELETE FROM diagnostics_findings WHERE app_id=?1 AND attempt_id=?2", params![row.app_id, row.attempt_id])?;
@@ -382,6 +385,7 @@ impl Catalog {
             last_updated_ms: r.get("last_updated_ms")?,
             log_path: r.get("log_path")?,
             log_fingerprint: r.get("log_fingerprint")?,
+            view_acls: r.get("view_acls")?,
             total_tasks: r.get("total_tasks")?,
             failed_tasks: r.get("failed_tasks")?,
             total_input_bytes: r.get("total_input_bytes")?,

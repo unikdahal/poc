@@ -42,7 +42,7 @@ pub fn codec_name(name: &str) -> Option<String> {
     let n = n.strip_suffix(IN_PROGRESS).unwrap_or(n);
     let mut parts = n.split('.');
     parts.next();
-    parts.last().map(|s| s.to_string())
+    parts.next_back().map(|s| s.to_string())
 }
 
 #[derive(Debug, Clone)]

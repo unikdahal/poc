@@ -780,13 +780,12 @@ impl AppStatusListener {
                 };
                 self.store.app_info =
                     Some(ApplicationInfo { id: id.clone().unwrap_or_default(), name: name.clone(), attempts: vec![attempt] });
-                if let Some(logs) = driver_logs {
-                    if let Some(i) = self.live_executors.get("driver").copied() {
+                if let Some(logs) = driver_logs
+                    && let Some(i) = self.live_executors.get("driver").copied() {
                         self.executors[i].executor_logs = SMap::from_vec(logs.clone());
                         self.executors[i].attributes = SMap::from_vec(driver_attributes.clone().unwrap_or_default());
                         self.write_executor(i, false);
                     }
-                }
             }
             Event::ResourceProfileAdded { id, executor, task } => {
                 let rp = ResourceProfileInfo { id: *id, executor_resources: executor.clone(), task_resources: task.clone() };
@@ -805,11 +804,10 @@ impl AppStatusListener {
                     metrics_properties: details.get("Metrics Properties").cloned().unwrap_or_default(),
                     classpath_entries: details.get("Classpath Entries").cloned().unwrap_or_default(),
                 };
-                if let Some((_, v)) = env.spark_properties.iter().rev().find(|(k, _)| k == "spark.task.cpus") {
-                    if let Ok(n) = v.trim().parse() {
+                if let Some((_, v)) = env.spark_properties.iter().rev().find(|(k, _)| k == "spark.task.cpus")
+                    && let Ok(n) = v.trim().parse() {
                         self.default_cpus_per_task = n;
                     }
-                }
                 self.store.environment = Some(env);
             }
             Event::ApplicationEnd { time } => {
@@ -934,11 +932,10 @@ impl AppStatusListener {
             }
             Event::StageExecutorMetrics { exec_id, stage_id, stage_attempt_id, metrics } => {
                 let idx = self.live_executors.get(exec_id).or_else(|| self.dead_executors.get(exec_id)).copied();
-                if let Some(i) = idx {
-                    if self.executors[i].peak.compare_and_update_peak_values(metrics) {
+                if let Some(i) = idx
+                    && self.executors[i].peak.compare_and_update_peak_values(metrics) {
                         self.write_executor(i, false);
                     }
-                }
                 self.update_stage_peak((*stage_id, *stage_attempt_id), exec_id, metrics);
             }
             Event::BlockUpdated { executor_id, host_port, block_id, storage_level, mem_size, disk_size } => {
@@ -982,6 +979,7 @@ impl AppStatusListener {
             Event::DriverAccumUpdates { execution_id, updates } => {
                 self.sql.on_driver_accum_updates(&mut self.store, *execution_id, updates)
             }
+            Event::Streaming { kind, fields } => crate::status::streaming::on_event(&mut self.store.streaming, kind, fields, &self.conf.streaming),
             Event::Other | Event::Kyuubi { .. } => {}
         }
     }
@@ -1281,12 +1279,11 @@ impl AppStatusListener {
                 }
                 stage.failed_tasks += failed_d;
                 stage.killed_tasks += killed_d;
-                if killed_d > 0 {
-                    if let Some(k) = &killed_key {
+                if killed_d > 0
+                    && let Some(k) = &killed_key {
                         let c = stage.killed_summary.get(k).copied().unwrap_or(0) + 1;
                         stage.killed_summary.insert(k.clone(), c);
                     }
-                }
                 *stage.active_tasks_per_executor.entry(info.executor_id.clone()).or_default() -= active_d;
                 stage.peak.compare_and_update_peak_values(executor_metrics);
                 stage.exec_summary(&info.executor_id).peak.compare_and_update_peak_values(executor_metrics);
@@ -1306,12 +1303,11 @@ impl AppStatusListener {
                 }
                 job.failed_tasks += failed_d;
                 job.killed_tasks += killed_d;
-                if killed_d > 0 {
-                    if let Some(k) = &killed_key {
+                if killed_d > 0
+                    && let Some(k) = &killed_key {
                         let c = job.killed_summary.get(k).copied().unwrap_or(0) + 1;
                         job.killed_summary.insert(k.clone(), c);
                     }
-                }
                 if remove_stage {
                     self.write_job(j, false);
                 }
@@ -1487,11 +1483,10 @@ impl AppStatusListener {
             }
         }
         for (key, peak) in executor_updates {
-            if let Some(i) = self.live_executors.get(exec_id).copied() {
-                if self.executors[i].peak.compare_and_update_peak_values(peak) {
+            if let Some(i) = self.live_executors.get(exec_id).copied()
+                && self.executors[i].peak.compare_and_update_peak_values(peak) {
                     self.write_executor(i, false);
                 }
-            }
             self.update_stage_peak(*key, exec_id, peak);
         }
     }
@@ -1515,13 +1510,12 @@ impl AppStatusListener {
         if let Some(rest) = block_id.strip_prefix("rdd_") {
             let rdd_id: i32 = rest.split('_').next().and_then(|x| x.parse().ok()).unwrap_or(-1);
             self.update_rdd_block(exec_id, rdd_id, block_id, level, mem, disk);
-        } else if block_id.starts_with("broadcast_") {
-            if let Some(i) = self.live_executors.get(exec_id).copied() {
+        } else if block_id.starts_with("broadcast_")
+            && let Some(i) = self.live_executors.get(exec_id).copied() {
                 let disk_d = disk * if level.use_disk { 1 } else { -1 };
                 let mem_d = mem * if level.use_memory { 1 } else { -1 };
                 update_exec_mem(&mut self.executors[i], level, mem_d, disk_d);
             }
-        }
     }
 
     fn update_rdd_block(&mut self, exec_id: &str, rdd_id: i32, block: &str, level: &StorageLevel, mem: i64, disk: i64) {

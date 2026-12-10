@@ -1,8 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { api, appBase, type Diagnostics, type Finding, type PlanGraph, type TimelineData } from "../api";
+import { api, appBase, type Diagnostics, type Finding, type PlanGraph, type StreamingQuery, type TimelineData } from "../api";
 import { bytes, categoryName, count, heat, ms, pct, usd, when } from "../format";
 import { useLoad } from "../hooks";
-import { navigate } from "../router";
+import { navigate, withBase } from "../router";
 import { BurnStrip } from "../components/BurnStrip";
 import { Timeline } from "../components/Timeline";
 import { Empty, ErrorNote, Link, Loading, SeverityMark, Stat, Tabs } from "../components/ui";
@@ -10,7 +10,7 @@ import { Empty, ErrorNote, Link, Loading, SeverityMark, Stat, Tabs } from "../co
 // elkjs is large: load the plan view only when a query is opened
 const QueryGraph = lazy(() => import("../components/QueryGraph").then((m) => ({ default: m.QueryGraph })));
 
-type Tab = "diagnosis" | "timeline" | "queries" | "stages" | "executors" | "cost";
+type Tab = "diagnosis" | "timeline" | "queries" | "streaming" | "stages" | "executors" | "cost";
 
 // Spark UI tab paths map onto Ember's views so existing links keep working.
 const FROM_PATH: Record<string, Tab> = {
@@ -21,11 +21,14 @@ const FROM_PATH: Record<string, Tab> = {
   SQL: "queries",
   sql: "queries",
   queries: "queries",
+  // Spark's Structured Streaming tab
+  StreamingQuery: "streaming",
+  streaming: "streaming",
   stages: "stages",
   executors: "executors",
   cost: "cost",
 };
-const TO_PATH: Record<Tab, string> = { diagnosis: "", timeline: "jobs", queries: "SQL", stages: "stages", executors: "executors", cost: "cost" };
+const TO_PATH: Record<Tab, string> = { diagnosis: "", timeline: "jobs", queries: "SQL", streaming: "StreamingQuery", stages: "stages", executors: "executors", cost: "cost" };
 
 export function parseAppPath(path: string): { id: string; attempt: string | null; tab: Tab; classic?: string } {
   const segs = path.split("/").filter(Boolean).slice(1).map(decodeURIComponent);
@@ -43,7 +46,7 @@ export function parseAppPath(path: string): { id: string; attempt: string | null
 export function AppPage({ path }: { path: string }) {
   const { id, attempt, tab, classic } = parseAppPath(path);
   useEffect(() => {
-    if (classic) window.location.replace(`/classic/history/${appBase(id, attempt)}/${classic}/`);
+    if (classic) window.location.replace(withBase(`/classic/history/${appBase(id, attempt)}/${classic}/`));
   }, [classic, id, attempt]);
   const summary = useLoad(() => api.summary(id, attempt), [id, attempt], undefined);
   const running = summary.data && !summary.data.attempt.completed;
@@ -118,6 +121,7 @@ export function AppPage({ path }: { path: string }) {
           { id: "diagnosis", label: "Diagnosis", badge: findings.length || undefined },
           { id: "timeline", label: "Timeline" },
           { id: "queries", label: "Queries", badge: s.counts.sqlExecutions || undefined },
+          ...(s.counts.streamingQueries ? [{ id: "streaming" as Tab, label: "Streaming", badge: s.counts.streamingQueries }] : []),
           { id: "stages", label: "Stages", badge: s.counts.stages },
           { id: "executors", label: "Executors", badge: s.counts.executors },
           { id: "cost", label: "Cost" },
@@ -127,6 +131,7 @@ export function AppPage({ path }: { path: string }) {
         {tab === "diagnosis" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <DiagnosisTab d={d} onStage={openStage} onQuery={openQuery} /> : <Loading what="diagnosis" />)}
         {tab === "timeline" && <TimelineTab id={id} attempt={attempt} onStage={openStage} />}
         {tab === "queries" && <QueriesTab id={id} attempt={attempt} focus={focusQuery} onStage={openStage} />}
+        {tab === "streaming" && <StreamingTab id={id} attempt={attempt} running={!!running} />}
         {tab === "stages" && <StagesTab id={id} attempt={attempt} focus={focusStage} />}
         {tab === "executors" && <ExecutorsTab id={id} attempt={attempt} />}
         {tab === "cost" && d && <CostTab d={d} />}
@@ -162,6 +167,10 @@ function Evidence({ f }: { f: Finding }) {
       break;
     case "BROADCAST":
       facts.push(["Join input sizes", (e.sideShuffleBytes as number[]).map((b) => (b >= 0 ? bytes(b) : "?")).join(" and ")]);
+      break;
+    case "STREAMING":
+      facts.push(["Rows in, per second", count(Math.round(e.inputRowsPerSecond))], ["Rows processed, per second", count(Math.round(e.processedRowsPerSecond))], ["Batches compared", String(e.batches)]);
+      if (e.maxOffsetsBehindLatest != null) facts.push(["Offsets behind (max)", count(e.maxOffsetsBehindLatest)]);
       break;
   }
   return (
@@ -531,6 +540,139 @@ interface ExecRow {
   addTime: string;
   removeTime?: string;
   removeReason?: string;
+}
+
+function StreamingTab({ id, attempt, running }: { id: string; attempt: string | null; running: boolean }) {
+  const r = useLoad(() => api.streaming(id, attempt), [id, attempt], running ? 10_000 : undefined);
+  const [open, setOpen] = useState<string | null>(null);
+  if (r.error) return <ErrorNote error={r.error} />;
+  if (!r.data) return <Loading what="streaming queries" />;
+  const qs = r.data.queries;
+  if (!qs.length) return <Empty title="No streaming queries">This application's log has no Structured Streaming progress.</Empty>;
+  const sel = qs.find((q) => q.runId === open) ?? qs[0];
+  return (
+    <div>
+      <table className="grid-table">
+        <thead>
+          <tr>
+            <th>Query</th>
+            <th>Status</th>
+            <th>Started</th>
+            <th className="r">Batches</th>
+            <th className="r">In, rows/s</th>
+            <th className="r">Processed, rows/s</th>
+            <th className="r">Last batch</th>
+            <th className="r">State rows</th>
+          </tr>
+        </thead>
+        <tbody>
+          {qs.map((q) => {
+            const last = q.progress[q.progress.length - 1];
+            const behind = last && last.inputRowsPerSecond != null && last.processedRowsPerSecond != null && last.inputRowsPerSecond > last.processedRowsPerSecond * 1.2;
+            return (
+              <tr key={q.runId} className={`cursor-pointer ${q.runId === sel.runId ? "bg-steel-1" : ""}`} onClick={() => setOpen(q.runId)}>
+                <td>
+                  <div className="font-medium">{q.name ?? <span className="text-mist">unnamed</span>}</div>
+                  <div className="code text-[12px] text-mist">run {q.runId}</div>
+                </td>
+                <td>{q.active ? <span className="text-run">Running</span> : q.exception ? <span className="text-fail">Failed</span> : <span className="text-ok">Stopped</span>}</td>
+                <td className="num text-mist">{when(q.startMs)}</td>
+                <td className="r num">{count(q.batchesSeen)}</td>
+                <td className={`r num ${behind ? "text-heat-3" : ""}`}>{last?.inputRowsPerSecond != null ? count(Math.round(last.inputRowsPerSecond)) : "–"}</td>
+                <td className="r num">{last?.processedRowsPerSecond != null ? count(Math.round(last.processedRowsPerSecond)) : "–"}</td>
+                <td className="r num">{last ? ms(last.batchDurationMs) : "–"}</td>
+                <td className="r num text-mist">{last ? count(last.stateRowsTotal) : "–"}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <StreamingRun q={sel} />
+    </div>
+  );
+}
+
+function StreamingRun({ q }: { q: StreamingQuery }) {
+  const last = q.progress[q.progress.length - 1];
+  return (
+    <section className="mt-8">
+      <h3 className="font-medium mb-1">{q.name ?? q.id}</h3>
+      <p className="text-mist text-[13px] mb-4">
+        The last {q.progress.length} of {count(q.batchesSeen)} batches
+        {q.batchesSeen > q.progress.length && " (spark.sql.streaming.ui.retainedProgressUpdates)"}.
+        {last?.watermark && <> Watermark {last.watermark}.</>}
+      </p>
+      {q.exception && <ErrorNote error={q.exception} />}
+      <div className="grid lg:grid-cols-2 gap-8">
+        <figure>
+          <figcaption className="text-[13px] mb-1">
+            Rows per second: <span className="text-heat-3">arriving</span> and <span className="text-cool">processed</span>
+          </figcaption>
+          <Lines series={[q.progress.map((p) => p.inputRowsPerSecond), q.progress.map((p) => p.processedRowsPerSecond)]} colors={["var(--color-heat-3)", "var(--color-cool)"]} />
+        </figure>
+        <figure>
+          <figcaption className="text-[13px] mb-1">Batch duration</figcaption>
+          <Lines series={[q.progress.map((p) => p.batchDurationMs)]} colors={["var(--color-ink)"]} format={ms} />
+        </figure>
+      </div>
+      {last && (
+        <div className="grid lg:grid-cols-2 gap-8 mt-6">
+          <div>
+            <h4 className="text-[13px] text-mist mb-2">Where batch {last.batchId} spent its time</h4>
+            <dl className="grid grid-cols-[1fr_auto] gap-x-6 gap-y-1">
+              {last.durationsMs
+                .filter(([k]) => k !== "triggerExecution")
+                .sort((a, b) => b[1] - a[1])
+                .map(([k, v]) => (
+                  <div key={k} className="contents">
+                    <dt className="code text-[12.5px]">{k}</dt>
+                    <dd className="num r">{ms(v)}</dd>
+                  </div>
+                ))}
+            </dl>
+          </div>
+          <div>
+            <h4 className="text-[13px] text-mist mb-2">Sources and sink</h4>
+            {last.sources.map((s) => (
+              <div key={s.description} className="mb-2">
+                <div className="code text-[12.5px] break-all">{s.description}</div>
+                <div className="text-mist text-[12.5px] num">
+                  {count(s.numInputRows)} rows in the last batch
+                  {s.maxOffsetsBehindLatest != null && <>, up to {count(s.maxOffsetsBehindLatest)} offsets behind</>}
+                </div>
+              </div>
+            ))}
+            {last.sink && <div className="code text-[12.5px] break-all text-mist">→ {last.sink}</div>}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** A small line chart over batches; gaps where a value is missing. */
+function Lines({ series, colors, format = (v: number) => count(Math.round(v)) }: { series: (number | null)[][]; colors: string[]; format?: (v: number) => string }) {
+  const W = 560;
+  const H = 140;
+  const n = Math.max(...series.map((s) => s.length));
+  const max = Math.max(1, ...series.flat().filter((v): v is number => v != null));
+  const x = (i: number) => (n <= 1 ? W / 2 : (i / (n - 1)) * (W - 8) + 4);
+  const y = (v: number) => H - 4 - (v / max) * (H - 12);
+  const path = (s: (number | null)[]) =>
+    s.map((v, i) => (v == null ? "" : `${i && s[i - 1] != null ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`)).join("");
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-[140px] bg-steel-1 rounded" preserveAspectRatio="none" role="img">
+        {series.map((s, i) => (
+          <path key={i} d={path(s)} fill="none" stroke={colors[i]} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+        ))}
+      </svg>
+      <div className="flex justify-between text-[12px] text-mist num mt-1">
+        <span>0</span>
+        <span>peak {format(max)}</span>
+      </div>
+    </div>
+  );
 }
 
 function ExecutorsTab({ id, attempt }: { id: string; attempt: string | null }) {

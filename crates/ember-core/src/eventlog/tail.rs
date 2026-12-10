@@ -137,12 +137,11 @@ impl TailState {
                 // an earlier file is complete: its last line counts even without '\n'
                 if let Some(t) = trailing {
                     let t = t.trim_end_matches('\r');
-                    if !t.is_empty() {
-                        if let Ok(ev) = events::parse_event(t) {
+                    if !t.is_empty()
+                        && let Ok(ev) = events::parse_event(t) {
                             self.listener.on_event(&ev);
                             applied += 1;
                         }
-                    }
                     pos += t.len() as u64;
                 }
                 self.done.push(norm(&f.path));
@@ -180,11 +179,10 @@ impl TailState {
         l.set_last_update_time(last_updated);
         if let Some(p) = &self.partial {
             let t = p.trim_end_matches('\r');
-            if !t.is_empty() {
-                if let Ok(ev) = events::parse_event(t) {
+            if !t.is_empty()
+                && let Ok(ev) = events::parse_event(t) {
                     l.on_event(&ev);
                 }
-            }
         }
         let store = l.finish();
         if self.handed_off

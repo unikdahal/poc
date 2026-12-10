@@ -4,6 +4,7 @@
 pub mod compat;
 pub mod config;
 pub mod eventlog;
+pub mod acl;
 pub mod redact;
 pub mod events;
 pub mod status;

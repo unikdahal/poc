@@ -7,7 +7,7 @@ export function DevTimeline({ search }: { search: string }) {
   const n = Number(new URLSearchParams(search).get("n") ?? 500000);
   const data = useMemo<TimelineData>(() => {
     const execs = 200;
-    const start = new Float32Array(n);
+    const start = new Float64Array(n);
     const duration = new Float32Array(n);
     const lane = new Int32Array(n);
     const stage = new Int32Array(n);

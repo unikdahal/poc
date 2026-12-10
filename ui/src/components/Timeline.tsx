@@ -14,17 +14,21 @@ import { heatRgb, ms } from "../format";
 const VS = `#version 300 es
 in vec2 a_corner;
 in float a_start;
+in float a_startLo;
 in float a_dur;
 in float a_row;
 in vec3 a_color;
 uniform vec2 u_view;
+uniform vec2 u_viewLo;
 uniform float u_rowH;
 uniform float u_rowOffset;
 uniform vec2 u_size;
 out vec3 v_color;
 void main() {
-  float span = u_view.y - u_view.x;
-  float x0 = (a_start - u_view.x) / span * u_size.x;
+  // starts and the view are split into a high and a low f32 each, so tasks
+  // on an engine that has run for days still land on the right millisecond
+  float span = (u_view.y - u_view.x) + (u_viewLo.y - u_viewLo.x);
+  float x0 = ((a_start - u_view.x) + (a_startLo - u_viewLo.x)) / span * u_size.x;
   float w = max(a_dur / span * u_size.x, 1.0);
   float y0 = (a_row - u_rowOffset) * u_rowH + (u_rowH > 4.0 ? 1.0 : 0.0);
   float h = max(u_rowH - (u_rowH > 4.0 ? 2.0 : 0.0), 1.0);
@@ -194,7 +198,9 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
         return b;
       };
       buf(new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), "a_corner", 2, 0);
-      buf(data.start, "a_start", 1, 1);
+      const hi = Float32Array.from(data.start);
+      buf(hi, "a_start", 1, 1);
+      buf(Float32Array.from(data.start, (s, i) => s - hi[i]), "a_startLo", 1, 1);
       buf(data.duration, "a_dur", 1, 1);
       buf(lay.rows, "a_row", 1, 1);
       const colorBuf = buf(colors(data, mode), "a_color", 3, 1);
@@ -275,7 +281,9 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
     const v = view.current;
-    gl.uniform2f(gl.getUniformLocation(prog, "u_view"), v.t0, v.t1);
+    const [h0, h1] = [Math.fround(v.t0), Math.fround(v.t1)];
+    gl.uniform2f(gl.getUniformLocation(prog, "u_view"), h0, h1);
+    gl.uniform2f(gl.getUniformLocation(prog, "u_viewLo"), v.t0 - h0, v.t1 - h1);
     gl.uniform1f(gl.getUniformLocation(prog, "u_rowH"), rowH * dpr);
     gl.uniform1f(gl.getUniformLocation(prog, "u_rowOffset"), v.rowOffset);
     gl.uniform2f(gl.getUniformLocation(prog, "u_size"), canvas.width, canvas.height);

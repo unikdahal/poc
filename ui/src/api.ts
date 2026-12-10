@@ -219,7 +219,8 @@ export interface TimelineData {
   stages: { stageId: number; attemptId: number; name: string | null }[];
   statuses: string[];
   taskId: Float64Array;
-  start: Float32Array;
+  /** ms after t0; f64 so a days-long engine keeps millisecond precision */
+  start: Float64Array;
   duration: Float32Array;
   lane: Int32Array;
   stage: Int32Array;
@@ -230,15 +231,15 @@ export interface TimelineData {
 export function decodeTimeline(buf: ArrayBuffer): TimelineData {
   const dv = new DataView(buf);
   const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-  if (magic !== "EMB1") throw new Error("not an Ember timeline");
+  if (magic !== "EMB2") throw new Error("not an Ember timeline (reload the page after an upgrade)");
   const hl = dv.getUint32(4, true);
   const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, hl)));
   const n: number = header.n;
   let off = 8 + hl;
   const taskId = new Float64Array(buf, off, n);
   off += n * 8;
-  const start = new Float32Array(buf, off, n);
-  off += n * 4;
+  const start = new Float64Array(buf, off, n);
+  off += n * 8;
   const duration = new Float32Array(buf, off, n);
   off += n * 4;
   const lane = new Int32Array(buf, off, n);

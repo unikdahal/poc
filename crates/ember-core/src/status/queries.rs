@@ -19,7 +19,7 @@
 //! statement that failed before Spark ran anything (an unknown column or
 //! table fails during analysis, which posts no job and no SQL execution).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,31 @@ pub struct QueryTracker {
     exec_root: HashMap<i64, i64>,
     sessions: HashMap<String, String>,
     app_ended: bool,
+    /// jobs and SQL executions of each statement that have not ended
+    open_jobs: HashMap<String, u32>,
+    open_execs: HashMap<String, u32>,
+    /// stages each statement ran, to forget them when it is handed off
+    key_stages: HashMap<String, Vec<i32>>,
+    /// statements handed off by `take_closed` (key -> event time), so late
+    /// events for them (Kyuubi's CLOSED, a speculative task) are ignored
+    done: HashMap<String, i64>,
+    done_order: VecDeque<(i64, String)>,
+    /// the latest event time seen
+    last_time: i64,
+}
+
+fn dec(m: &mut HashMap<String, u32>, k: &str) -> u32 {
+    match m.get_mut(k) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            *n
+        }
+        Some(_) => {
+            m.remove(k);
+            0
+        }
+        None => 0,
+    }
 }
 
 fn prop<'a>(props: &'a Option<Vec<(String, String)>>, k: &str) -> Option<&'a str> {
@@ -96,18 +121,106 @@ impl QueryTracker {
         self.exec_root.get(&exec).copied().unwrap_or(exec)
     }
 
+    /// The statement a job or stage belongs to, from its properties: Kyuubi's
+    /// statement id, else the job group, else the root SQL execution.
+    fn key_of(&self, properties: &Option<Vec<(String, String)>>) -> Option<String> {
+        let exec: Option<i64> = prop(properties, "spark.sql.execution.id").and_then(|s| s.parse().ok());
+        match (prop(properties, "kyuubi.statement.id"), prop(properties, "spark.jobGroup.id"), exec) {
+            (Some(s), _, _) => Some(s.to_string()),
+            (None, Some(g), _) => Some(g.to_string()),
+            (None, None, Some(e)) => Some(self.exec_key.get(&self.root(e)).cloned().unwrap_or_else(|| format!("exec-{}", self.root(e)))),
+            _ => None,
+        }
+    }
+
+    /// A stage's tasks count for one statement. A job lists the stages it
+    /// needs, including ones another statement already ran (reused shuffles),
+    /// so jobs only claim unclaimed stages; the submitting job's properties
+    /// (`overwrite`) are authoritative.
+    fn claim_stage(&mut self, stage: i32, key: &str, overwrite: bool) {
+        if overwrite || !self.stage_key.contains_key(&stage) {
+            self.stage_key.insert(stage, key.to_string());
+            self.key_stages.entry(key.to_string()).or_default().push(stage);
+        }
+    }
+
+    fn idle(&self, key: &str) -> bool {
+        self.open_jobs.get(key).copied().unwrap_or(0) == 0 && self.open_execs.get(key).copied().unwrap_or(0) == 0
+    }
+
+    /// Statements that have ended and seen no event for `quiet_ms` of event
+    /// time, removed from the tracker together with their job, stage and
+    /// execution mappings, for the caller to write out. A long-running
+    /// engine (Kyuubi) thus keeps only its recent statements in memory.
+    /// Nothing is handed off until `min_batch` statements are ready or the
+    /// oldest has waited `max_wait_ms`, so writes come in batches.
+    pub fn take_closed(&mut self, quiet_ms: i64, min_batch: usize, max_wait_ms: i64) -> Vec<Statement> {
+        let now = self.last_time;
+        let ready: Vec<(String, i64)> = self
+            .statements
+            .iter()
+            .filter(|(k, s)| matches!(s.state.as_str(), "FINISHED" | "FAILED" | "CANCELED") && self.idle(k))
+            .filter_map(|(k, s)| s.finished.filter(|f| *f <= now - quiet_ms).map(|f| (k.clone(), f)))
+            .collect();
+        let oldest = ready.iter().map(|x| x.1).min();
+        if ready.is_empty() || (ready.len() < min_batch && oldest.is_some_and(|o| o > now - max_wait_ms)) {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity(ready.len());
+        for (k, _) in ready {
+            let Some(s) = self.statements.remove(&k) else { continue };
+            for j in &s.job_ids {
+                self.job_key.remove(j);
+            }
+            for e in &s.execution_ids {
+                let r = self.root(*e);
+                if self.exec_key.get(&r) == Some(&k) {
+                    self.exec_key.remove(&r);
+                }
+                self.exec_root.remove(e);
+            }
+            for st in self.key_stages.remove(&k).unwrap_or_default() {
+                if self.stage_key.get(&st) == Some(&k) {
+                    self.stage_key.remove(&st);
+                }
+            }
+            self.open_jobs.remove(&k);
+            self.open_execs.remove(&k);
+            self.done.insert(k.clone(), now);
+            self.done_order.push_back((now, k));
+            out.push(s);
+        }
+        // forget handed-off keys after an hour of event time
+        while self.done_order.front().is_some_and(|(t, _)| *t < now - 3_600_000) {
+            if let Some((_, k)) = self.done_order.pop_front() {
+                self.done.remove(&k);
+            }
+        }
+        finalize(out, false)
+    }
+
+    /// Statements in the tracker now (not yet handed off).
+    pub fn len(&self) -> usize {
+        self.statements.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.statements.is_empty()
+    }
+
     pub fn observe(&mut self, ev: &Event) {
         match ev {
             Event::JobStart { job_id, time, stage_ids, properties, .. } => {
                 let exec: Option<i64> = prop(properties, "spark.sql.execution.id").and_then(|s| s.parse().ok());
                 let stmt_id = prop(properties, "kyuubi.statement.id").map(String::from);
-                let group = prop(properties, "spark.jobGroup.id").map(String::from);
-                let key = match (&stmt_id, &group, exec) {
-                    (Some(s), _, _) => s.clone(),
-                    (None, Some(g), _) => g.clone(),
-                    (None, None, Some(e)) => self.exec_key.get(&self.root(e)).cloned().unwrap_or_else(|| format!("exec-{}", self.root(e))),
-                    _ => return, // a plain RDD job: not a statement
-                };
+                let group = prop(properties, "spark.jobGroup.id");
+                self.last_time = self.last_time.max(*time);
+                // a plain RDD job is not a statement
+                let Some(key) = self.key_of(properties) else { return };
+                if self.done.contains_key(&key) {
+                    return;
+                }
+                *self.open_jobs.entry(key.clone()).or_default() += 1;
                 let desc = prop(properties, "spark.job.description").map(String::from);
                 let user = prop(properties, "kyuubi.session.user").map(String::from);
                 let session = prop(properties, "kyuubi.session.id").map(String::from);
@@ -119,6 +232,12 @@ impl QueryTracker {
                     if stale != key
                         && let Some(old) = self.statements.remove(&stale)
                     {
+                        if let Some(n) = self.open_execs.remove(&stale) {
+                            *self.open_execs.entry(key.clone()).or_default() += n;
+                        }
+                        if let Some(st) = self.key_stages.remove(&stale) {
+                            self.key_stages.entry(key.clone()).or_default().extend(st);
+                        }
                         let s = self.entry(&key, old.submitted);
                         s.submitted = s.submitted.min(old.submitted);
                         for x in old.execution_ids {
@@ -164,15 +283,19 @@ impl QueryTracker {
                 s.finished = None;
                 self.job_key.insert(*job_id, key.clone());
                 for st in stage_ids {
-                    self.stage_key.insert(*st, key.clone());
+                    self.claim_stage(*st, &key, false);
                 }
             }
             Event::JobEnd { job_id, time, succeeded, error } => {
                 let Some(key) = self.job_key.get(job_id).cloned() else { return };
+                self.last_time = self.last_time.max(*time);
+                dec(&mut self.open_jobs, &key);
+                // a statement can run several jobs, one after another or at once
+                let idle = self.idle(&key);
                 let s = self.entry(&key, *time);
                 s.finished = Some(s.finished.unwrap_or(*time).max(*time));
                 if *succeeded {
-                    if s.state == "RUNNING" {
+                    if s.state == "RUNNING" && idle {
                         s.state = "FINISHED".into();
                     }
                 } else if s.source != "kyuubi-event" || s.state == "RUNNING" {
@@ -187,15 +310,19 @@ impl QueryTracker {
                     }
                 }
             }
-            Event::StageSubmitted { info, .. } => {
-                // stages added to a running job later (rare) inherit its statement
-                let _ = info;
+            Event::StageSubmitted { info, properties } => {
+                // the submitting job's properties say whose tasks these are
+                if let Some(k) = self.key_of(properties).filter(|k| self.statements.contains_key(k)) {
+                    self.claim_stage(info.stage_id, &k, true);
+                }
             }
             Event::TaskEnd { stage_id, reason, metrics: m, .. } => {
                 let Some(key) = self.stage_key.get(stage_id).cloned() else { return };
                 let s = self.entry(&key, 0);
                 s.tasks += 1;
-                if !matches!(reason, TaskEndReason::Success) {
+                // as Spark counts them: killed tasks (a speculative copy that
+                // lost, a cancelled job) and denied commits are not failures
+                if !matches!(reason, TaskEndReason::Success | TaskEndReason::TaskKilled { .. } | TaskEndReason::TaskCommitDenied { .. }) {
                     s.failed_tasks += 1;
                 }
                 s.run_time_ms += m.executor_run_time.max(0);
@@ -212,6 +339,8 @@ impl QueryTracker {
                 self.exec_root.insert(*execution_id, root);
                 let key = self.exec_key.get(&root).cloned().unwrap_or_else(|| format!("exec-{root}"));
                 self.exec_key.insert(root, key.clone());
+                self.last_time = self.last_time.max(*time);
+                *self.open_execs.entry(key.clone()).or_default() += 1;
                 let s = self.entry(&key, *time);
                 s.submitted = s.submitted.min(*time);
                 if !s.execution_ids.contains(execution_id) {
@@ -234,12 +363,15 @@ impl QueryTracker {
             Event::SqlExecutionEnd { execution_id, time, error_message } => {
                 let root = self.root(*execution_id);
                 let Some(key) = self.exec_key.get(&root).cloned() else { return };
+                self.last_time = self.last_time.max(*time);
+                dec(&mut self.open_execs, &key);
+                let idle = self.idle(&key);
                 let s = self.entry(&key, *time);
                 s.finished = Some(s.finished.unwrap_or(*time).max(*time));
                 if let Some(e) = error_message.as_ref().filter(|e| !e.is_empty()) {
                     s.error = Some(e.clone());
                     s.state = "FAILED".into();
-                } else if s.state == "RUNNING" && *execution_id == root {
+                } else if s.state == "RUNNING" && *execution_id == root && idle {
                     s.state = "FINISHED".into();
                 }
             }
@@ -260,6 +392,12 @@ impl QueryTracker {
             }
             "SparkOperationEvent" => {
                 let Some(id) = jstr(v, &["statementId"]) else { return };
+                if self.done.contains_key(&id) {
+                    return;
+                }
+                if let Some(t) = jlong(v, &["eventTime"]) {
+                    self.last_time = self.last_time.max(t);
+                }
                 let created = jlong(v, &["createTime", "eventTime", "startTime"]).unwrap_or(0);
                 let session = jstr(v, &["sessionId"]);
                 let user = jstr(v, &["sessionUser"]).or_else(|| session.as_ref().and_then(|s| self.sessions.get(s).cloned()));
@@ -315,26 +453,27 @@ impl QueryTracker {
     /// Statements in submission order. `ended` marks statements that never
     /// finished in a log that did (the engine died with them in flight).
     pub fn statements(&self) -> Vec<Statement> {
-        let ended = self.app_ended;
-        let mut v: Vec<Statement> = self
-            .statements
-            .values()
-            // a job group that ran no SQL (RDD work, a cancelled warm-up) is
-            // not a statement unless Kyuubi says it is one
-            .filter(|s| !s.execution_ids.is_empty() || s.statement_id.is_some())
-            .cloned()
-            .collect();
-        fold_result_executions(&mut v);
-        for s in &mut v {
-            if ended && s.state == "RUNNING" {
-                s.state = "INCOMPLETE".into();
-            }
-            s.sql = s.sql.trim().to_string();
-            s.execution_ids.sort_unstable();
-        }
-        v.sort_by(|a, b| a.submitted.cmp(&b.submitted).then_with(|| a.key.cmp(&b.key)));
-        v
+        finalize(self.statements.values().cloned().collect(), self.app_ended)
     }
+}
+
+/// Statements as they are stored: job groups that ran no SQL dropped,
+/// result executions folded in, still-running ones of an ended app marked
+/// INCOMPLETE, sorted by submission time.
+fn finalize(v: Vec<Statement>, ended: bool) -> Vec<Statement> {
+    // a job group that ran no SQL (RDD work, a cancelled warm-up) is not a
+    // statement unless Kyuubi says it is one
+    let mut v: Vec<Statement> = v.into_iter().filter(|s| !s.execution_ids.is_empty() || s.statement_id.is_some()).collect();
+    fold_result_executions(&mut v);
+    for s in &mut v {
+        if ended && s.state == "RUNNING" {
+            s.state = "INCOMPLETE".into();
+        }
+        s.sql = s.sql.trim().to_string();
+        s.execution_ids.sort_unstable();
+    }
+    v.sort_by(|a, b| a.submitted.cmp(&b.submitted).then_with(|| a.key.cmp(&b.key)));
+    v
 }
 
 /// Spark runs some statements as more than one SQL execution: an INSERT or a
@@ -522,6 +661,56 @@ mod tests {
 
     fn props(group: &str, desc: &str, extra: &str) -> String {
         format!(r#"{{"spark.jobGroup.id":"{group}","spark.job.description":{}{extra}}}"#, serde_json::to_string(desc).unwrap())
+    }
+
+    fn exec_start(id: i64, t: i64, sql: &str) -> String {
+        format!(r#"{{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart","executionId":{id},"description":"{sql}","details":"","physicalPlanDescription":"","sparkPlanInfo":{{"nodeName":"Scan","simpleString":"Scan","children":[],"metadata":{{}},"metrics":[]}},"time":{t}}}"#)
+    }
+    fn exec_end(id: i64, t: i64) -> String {
+        format!(r#"{{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd","executionId":{id},"time":{t}}}"#)
+    }
+    fn job_start(job: i32, t: i64, stage: i32, p: &str) -> String {
+        format!(r#"{{"Event":"SparkListenerJobStart","Job ID":{job},"Submission Time":{t},"Stage Infos":[],"Stage IDs":[{stage}],"Properties":{p}}}"#)
+    }
+    fn job_end(job: i32, t: i64) -> String {
+        format!(r#"{{"Event":"SparkListenerJobEnd","Job ID":{job},"Completion Time":{t},"Job Result":{{"Result":"JobSucceeded"}}}}"#)
+    }
+    fn obs(t: &mut QueryTracker, lines: &[String]) {
+        for l in lines {
+            t.observe(&parse_event(l).expect(l));
+        }
+    }
+
+    #[test]
+    fn statement_finishes_when_its_last_job_ends() {
+        let p = props("g", "SELECT 1", r#","spark.sql.execution.id":"0""#);
+        let mut t = QueryTracker::default();
+        obs(&mut t, &[exec_start(0, 10, "SELECT 1"), job_start(0, 11, 0, &p), job_start(1, 12, 1, &p), job_end(0, 20)]);
+        assert_eq!(t.statements()[0].state, "RUNNING", "job 1 still runs");
+        obs(&mut t, &[job_end(1, 30), exec_end(0, 31)]);
+        assert_eq!(t.statements()[0].state, "FINISHED");
+    }
+
+    #[test]
+    fn finished_statements_are_handed_off_and_forgotten() {
+        let pg = props("g", "SELECT 1", r#","spark.sql.execution.id":"0""#);
+        let ph = props("h", "SELECT 2", r#","spark.sql.execution.id":"1""#);
+        let mut t = QueryTracker::default();
+        obs(&mut t, &[exec_start(0, 10, "SELECT 1"), job_start(0, 11, 0, &pg), job_end(0, 20), exec_end(0, 21)]);
+        // not quiet long enough yet
+        assert!(t.take_closed(60_000, 1, 0).is_empty());
+        obs(&mut t, &[exec_start(1, 100_000, "SELECT 2"), job_start(1, 100_001, 1, &ph)]);
+        let closed = t.take_closed(60_000, 1, 0);
+        assert_eq!(closed.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), vec!["g"]);
+        assert_eq!(t.len(), 1);
+        // its mappings are gone, and late events for it are ignored
+        assert!(t.job_key.get(&0).is_none() && t.stage_key.get(&0).is_none());
+        obs(&mut t, &[job_start(2, 100_010, 2, &pg)]);
+        assert_eq!(t.len(), 1);
+        // batching: one ready statement waits for more, or for max_wait
+        obs(&mut t, &[job_end(1, 100_020), exec_end(1, 100_021), exec_start(9, 200_000, "SELECT 9")]);
+        assert!(t.take_closed(60_000, 10, 1_000_000).is_empty());
+        assert_eq!(t.take_closed(60_000, 10, 50_000).len(), 1);
     }
 
     #[test]

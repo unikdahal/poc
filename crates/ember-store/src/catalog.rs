@@ -157,30 +157,90 @@ pub struct Catalog {
 /// Normalised application name for grouping runs of the same pipeline:
 /// lower-case, with dates, numbers, hex ids and UUIDs collapsed to `#`.
 pub fn pipeline_fingerprint(name: &str) -> String {
+    // Names are split into words at - _ : . / and spaces. A word that looks
+    // like a run id, date, time or hash becomes '#', and neighbouring '#'
+    // words merge, so "daily_etl 2026-12-01" and "daily_etl 2026-12-02T10:00"
+    // match. Words like "v2", "s3" or "tier1" are part of the name.
+    let lower = uuid_free(&name.to_ascii_lowercase());
+    let is_sep = |c: char| matches!(c, '-' | '_' | ':' | '.' | '/' | ' ');
     let mut out = String::new();
-    let lower = name.to_ascii_lowercase();
-    let mut chars = lower.chars().peekable();
+    let mut pending_sep = String::new();
     let mut last_hash = false;
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
-            // swallow the whole number-ish token (digits, -, _, :, ., hex letters glued to digits)
-            while let Some(n) = chars.peek() {
-                if n.is_ascii_hexdigit() || matches!(n, '-' | '_' | ':' | '.' | 't' | 'z') {
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            if !last_hash {
-                out.push('#');
-            }
-            last_hash = true;
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String, pending_sep: &mut String, last_hash: &mut bool| {
+        if word.is_empty() {
+            return;
+        }
+        let hash = is_id_like(word);
+        if hash && *last_hash {
+            // "#-#" -> "#"
         } else {
-            out.push(c);
-            last_hash = false;
+            out.push_str(pending_sep);
+            out.push_str(if hash { "#" } else { word });
+        }
+        pending_sep.clear();
+        *last_hash = hash;
+        word.clear();
+    };
+    for c in lower.chars() {
+        if is_sep(c) {
+            flush(&mut word, &mut out, &mut pending_sep, &mut last_hash);
+            pending_sep.push(c);
+        } else {
+            word.push(c);
         }
     }
+    flush(&mut word, &mut out, &mut pending_sep, &mut last_hash);
+    out.push_str(&pending_sep);
     out.trim().to_string()
+}
+
+/// A word that identifies a run rather than a pipeline: digits; a hex hash
+/// of six or more characters; an ISO time piece such as "02t10" or "00z".
+fn is_id_like(w: &str) -> bool {
+    let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    if digits == w.len() || (w.len() >= 6 && w.chars().all(|c| c.is_ascii_hexdigit())) {
+        return true;
+    }
+    // 02t10, 10z, 0000z
+    let t = w.trim_end_matches('z');
+    match t.split_once('t') {
+        Some((a, b)) => !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()),
+        None => t.len() < w.len() && t.chars().all(|c| c.is_ascii_digit()),
+    }
+}
+
+/// Replaces UUIDs (8-4-4-4-12 hex) with "0" so they read as one id word.
+fn uuid_free(s: &str) -> String {
+    let b = s.as_bytes();
+    let groups = [8, 4, 4, 4, 12];
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    'outer: while i < b.len() {
+        let mut j = i;
+        for (g, n) in groups.iter().enumerate() {
+            if j + n > b.len() || !b[j..j + n].iter().all(|c| c.is_ascii_hexdigit()) {
+                break;
+            }
+            j += n;
+            if g < 4 {
+                if b.get(j) != Some(&b'-') {
+                    break;
+                }
+                j += 1;
+            } else if b.get(j).is_none_or(|c| !c.is_ascii_alphanumeric()) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+                out.push('0');
+                i = j;
+                continue 'outer;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
 }
 
 impl Catalog {
@@ -468,6 +528,15 @@ mod tests {
         assert_eq!(pipeline_fingerprint("Daily_ETL 2026-12-02T10:00"), "daily_etl #");
         assert_eq!(pipeline_fingerprint("orders-backfill-17"), "orders-backfill-#");
         assert_ne!(pipeline_fingerprint("orders"), pipeline_fingerprint("payments"));
+        // digits inside names are part of the name
+        assert_eq!(pipeline_fingerprint("etl_v2_daily_orders"), "etl_v2_daily_orders");
+        assert_eq!(pipeline_fingerprint("tier1_cdc_pipeline"), "tier1_cdc_pipeline");
+        assert_eq!(pipeline_fingerprint("s3_backup_job"), "s3_backup_job");
+        assert_eq!(pipeline_fingerprint("e2e_tests"), "e2e_tests");
+        // run ids, hashes and UUIDs are not
+        assert_eq!(pipeline_fingerprint("load_orders_20261210T0300Z"), "load_orders_#");
+        assert_eq!(pipeline_fingerprint("job-3f9a7c21e0"), "job-#");
+        assert_eq!(pipeline_fingerprint("sync 550e8400-e29b-41d4-a716-446655440000 done"), "sync # done");
     }
 
     #[test]

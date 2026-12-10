@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use ember_core::config::StatusConfig;
 use ember_core::status::store::AppStore;
 
-/// Bump when the store layout changes.
-const FORMAT: u32 = 1;
+/// Bump when the store layout changes. A new format also re-indexes every
+/// application (catalog, warehouse, statements), and old snapshots become
+/// orphans that the data-directory clean-up removes.
+const FORMAT: u32 = 2;
 
 pub struct Snapshots {
     dir: PathBuf,

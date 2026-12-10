@@ -59,8 +59,17 @@ pub struct Utilization {
     pub driver_gaps: Vec<(i64, i64)>,
 }
 
-/// Executor memory in GiB including overhead, as the cluster manager sizes
-/// the container (`max(384 MiB, factor × heap)` unless set explicitly).
+/// Executor container memory in GiB as YARN and Kubernetes size it: heap,
+/// overhead (`max(384 MiB, factor × heap)` unless set), off-heap memory when
+/// `spark.memory.offHeap.enabled`, and `spark.executor.pyspark.memory`.
+fn executor_gb(p: &Props) -> f64 {
+    let base = container_gb(p, "spark.executor.memory", "spark.executor.memoryOverhead", "spark.executor.memoryOverheadFactor");
+    let off_heap = if p.bool_or("spark.memory.offHeap.enabled", false) { p.bytes_or("spark.memory.offHeap.size", 1, Some(0)).unwrap_or(0) } else { 0 };
+    let pyspark = p.bytes_or("spark.executor.pyspark.memory", 1 << 20, Some(0)).unwrap_or(0);
+    base + (off_heap + pyspark) as f64 / (1u64 << 30) as f64
+}
+
+/// Heap plus overhead in GiB (`max(384 MiB, factor × heap)` unless set).
 fn container_gb(p: &Props, heap_key: &str, overhead_key: &str, factor_key: &str) -> f64 {
     let heap = p.bytes_or(heap_key, 1 << 20, Some(1 << 30)).unwrap_or(1 << 30) as f64;
     let factor: f64 = p.get(factor_key).and_then(|v| v.parse().ok()).unwrap_or(0.1);
@@ -81,7 +90,7 @@ pub fn app_window(store: &AppStore) -> (i64, i64) {
 pub fn estimate(store: &AppStore, profile: &CostProfile) -> CostEstimate {
     let p = Props::of(store);
     let (start, end) = app_window(store);
-    let exec_gb = container_gb(&p, "spark.executor.memory", "spark.executor.memoryOverhead", "spark.executor.memoryOverheadFactor");
+    let exec_gb = executor_gb(&p);
     let driver_gb = container_gb(&p, "spark.driver.memory", "spark.driver.memoryOverhead", "spark.driver.memoryOverheadFactor");
     let driver_cores = p.i64_or("spark.driver.cores", 1) as i32;
     let mut out = vec![];
@@ -90,7 +99,9 @@ pub fn estimate(store: &AppStore, profile: &CostProfile) -> CostEstimate {
         let rem = e.remove_time.unwrap_or(end).min(end.max(add));
         let hours = (rem - add).max(0) as f64 / 3_600_000.0;
         let (cores, gb) = if e.id == "driver" { (e.total_cores.max(driver_cores), driver_gb) } else { (e.total_cores, exec_gb) };
-        let usd = hours * (cores as f64 * profile.vcpu_hour_usd + gb * profile.memory_gb_hour_usd) * (1.0 - profile.spot_discount);
+        // drivers run on on-demand capacity; the spot discount is for executors
+        let discount = if e.id == "driver" { 0.0 } else { profile.spot_discount };
+        let usd = hours * (cores as f64 * profile.vcpu_hour_usd + gb * profile.memory_gb_hour_usd) * (1.0 - discount);
         out.push(ExecutorCost { executor_id: e.id.clone(), cores, memory_gb: gb, hours, usd });
     }
     let total_usd = out.iter().map(|e| e.usd).sum();
@@ -98,13 +109,13 @@ pub fn estimate(store: &AppStore, profile: &CostProfile) -> CostEstimate {
     let memory_gb_hours = out.iter().map(|e| e.hours * e.memory_gb).sum();
     let assumptions = vec![
         format!(
-            "price profile '{}': ${}/vCPU-hour, ${}/GiB-hour, spot discount {:.0}%",
+            "price profile '{}': ${}/vCPU-hour, ${}/GiB-hour, spot discount {:.0}% on executors",
             profile.name,
             profile.vcpu_hour_usd,
             profile.memory_gb_hour_usd,
             profile.spot_discount * 100.0
         ),
-        format!("executor container {exec_gb:.2} GiB (spark.executor.memory {} + overhead)", p.display("spark.executor.memory")),
+        format!("executor container {exec_gb:.2} GiB (spark.executor.memory {} + overhead + off-heap + PySpark memory)", p.display("spark.executor.memory")),
         "executor lifetime from add/remove events; executors still alive are counted to the app's end".into(),
         "cluster-manager, storage and network charges are not included".into(),
     ];
@@ -117,7 +128,9 @@ pub fn utilization(store: &AppStore) -> Utilization {
     let (start, end) = app_window(store);
     let mut allocated = 0f64;
     let mut busy = 0f64;
-    for e in store.executors.values() {
+    // the driver runs no tasks unless it is the only executor (local mode)
+    let only_driver = store.executors.values().all(|e| e.id == "driver");
+    for e in store.executors.values().filter(|e| only_driver || e.id != "driver") {
         let add = e.add_time.max(start);
         let rem = e.remove_time.unwrap_or(end).min(end.max(add));
         allocated += (rem - add).max(0) as f64 * e.total_cores as f64;

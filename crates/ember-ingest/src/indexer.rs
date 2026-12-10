@@ -8,6 +8,7 @@ use ember_core::config::{Conf, StatusConfig};
 use ember_core::eventlog::AttemptListing;
 use ember_core::status::store::AppStore;
 use ember_diagnostics::{CostProfile, Report, Thresholds};
+use ember_core::status::store::Statements;
 use ember_store::catalog::{AppRow, Catalog, FindingRow, pipeline_fingerprint};
 use ember_store::snapshot::{self, Snapshots};
 use ember_store::warehouse::{SqlExtras, Warehouse};
@@ -45,7 +46,7 @@ impl Indexer {
         };
         Ok(Indexer {
             snapshots: Snapshots::new(data_dir.join("snapshots"))?,
-            warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?,
+            warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?.with_redaction(conf.redactor()),
             queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(conf.get_usize("ember.queries.cacheMb", 256) << 20),
             query_retention_days: conf.get_usize("ember.queries.retentionDays", 30) as i64,
             catalog,
@@ -135,7 +136,18 @@ impl Indexer {
             spark_user: a.info.spark_user.clone(),
             usd_per_core_ms: if allocated > 0.0 { report.cost.total_usd / allocated } else { 0.0 },
         };
-        self.queries.write_engine(&engine, &store.statements)?;
+        // statements are taken from the store (it may stay cached) and put
+        // back if writing fails, so the next attempt has them
+        if let Some(set) = store.statements.take() {
+            let written = match &set {
+                Statements::Full(all) => self.queries.write_engine(&engine, all).map(|_| ()),
+                Statements::Live { closed, open } => self.queries.append_closed(&engine, closed).and_then(|_| self.queries.write_open(&engine, open)),
+            };
+            if let Err(e) = written {
+                store.statements.put(set);
+                return Err(e);
+            }
+        }
         let att = a.info.attempt_id.clone().unwrap_or_default();
         let tot = |k: &str| report.totals.get(k).copied().unwrap_or(0.0);
         // A failed job does not make the application fail (Spark keeps no

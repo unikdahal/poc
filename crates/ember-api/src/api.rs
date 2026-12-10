@@ -484,15 +484,9 @@ pub fn replace_exec(st: &AppStore, e: &ExecutorSummary) -> ExecutorSummary {
 
 fn environment(provider: &Arc<HistoryProvider>, st: &AppStore) -> Result<Value, ApiError> {
     let env = st.environment.clone().ok_or_else(|| not_found("no environment"))?;
-    let re = provider.conf.redaction_regex();
+    let redactor = provider.conf.redactor();
     let redact = |kvs: &[(String, String)]| -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = kvs
-            .iter()
-            .map(|(k, val)| match &re {
-                Some(r) if r.is_match(k) || r.is_match(val) => (k.clone(), "*********(redacted)".to_string()),
-                _ => (k.clone(), val.clone()),
-            })
-            .collect();
+        let mut v: Vec<(String, String)> = redactor.pairs(kvs);
         v.sort_by(|a, b| java_str_cmp(&a.0, &b.0));
         v
     };

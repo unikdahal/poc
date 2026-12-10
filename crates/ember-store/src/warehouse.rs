@@ -36,6 +36,8 @@ pub struct SqlExtras {
 }
 
 pub struct Warehouse {
+    /// applied to the environment table: the SQL console must not show secrets
+    redact: ember_core::redact::Redactor,
     root: PathBuf,
 }
 
@@ -78,7 +80,13 @@ impl Warehouse {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<Warehouse> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        Ok(Warehouse { root })
+        Ok(Warehouse { root, redact: Default::default() })
+    }
+
+    /// Hide configuration values matching `spark.redaction.regex`.
+    pub fn with_redaction(mut self, r: ember_core::redact::Redactor) -> Warehouse {
+        self.redact = r;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -95,7 +103,7 @@ impl Warehouse {
             ("executors", executors(store)?),
             ("sql_executions", sql_executions(store, extras)?),
             ("sql_plan_nodes", sql_plan_nodes(extras)?),
-            ("environment", environment(store)?),
+            ("environment", environment(store, &self.redact)?),
         ];
         for (name, batch) in batches {
             let d = app_dir(&self.root, name, start_ms, app_id, attempt);
@@ -211,7 +219,10 @@ fn stages(s: &AppStore) -> anyhow::Result<RecordBatch> {
         b_status.append_value(format!("{:?}", i.status).to_ascii_uppercase());
         b_nt.append_value(i.num_tasks);
         b_nf.append_value(i.num_failed_tasks);
-        b_parents.append(true); // parent ids are not kept in the store
+        for p in s.stage_parents.get(&i.stage_id).into_iter().flatten() {
+            b_parents.values().append_value(*p as i64);
+        }
+        b_parents.append(true);
         b_sub.append_option(i.submission_time);
         b_first.append_option(i.first_task_launched_time);
         b_comp.append_option(i.completion_time);
@@ -582,7 +593,7 @@ fn sql_plan_nodes(x: &SqlExtras) -> anyhow::Result<RecordBatch> {
     )
 }
 
-fn environment(s: &AppStore) -> anyhow::Result<RecordBatch> {
+fn environment(s: &AppStore, redact: &ember_core::redact::Redactor) -> anyhow::Result<RecordBatch> {
     let mut cat = StringBuilder::new();
     let mut key = StringBuilder::new();
     let mut val = StringBuilder::new();
@@ -598,7 +609,7 @@ fn environment(s: &AppStore) -> anyhow::Result<RecordBatch> {
             for (k, v) in kv {
                 cat.append_value(c);
                 key.append_value(k);
-                val.append_value(v);
+                val.append_value(redact.value(k, v));
             }
         }
         for (k, v) in [("Java Version", &env.java_version), ("Java Home", &env.java_home), ("Scala Version", &env.scala_version)] {

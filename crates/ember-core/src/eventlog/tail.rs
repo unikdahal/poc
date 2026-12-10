@@ -16,7 +16,7 @@ use super::{EventLogReader, LogFile, codec_name};
 use crate::config::StatusConfig;
 use crate::events;
 use crate::status::listener::AppStatusListener;
-use crate::status::store::AppStore;
+use crate::status::store::{AppStore, Statements};
 
 fn norm(p: &str) -> String {
     p.replace(super::IN_PROGRESS, "")
@@ -143,8 +143,11 @@ impl TailState {
         Ok(applied)
     }
 
-    /// The store a full replay would produce right now.
-    pub fn view(&self, last_updated: i64) -> AppStore {
+    /// The store a full replay would produce right now. Statements that
+    /// ended at least a minute (of event time) ago leave the live state here
+    /// and are handed to the indexer to append; the rest go as the open set.
+    pub fn view(&mut self, last_updated: i64) -> AppStore {
+        let closed = self.listener.take_closed_statements(60_000, 1000, 300_000);
         let mut l = self.listener.clone();
         l.set_last_update_time(last_updated);
         if let Some(p) = &self.partial {
@@ -155,11 +158,15 @@ impl TailState {
                 }
             }
         }
-        l.finish()
+        let store = l.finish();
+        if let Some(Statements::Full(open)) = store.statements.take() {
+            store.statements.put(Statements::Live { closed, open });
+        }
+        store
     }
 
     /// Finish for good (the application ended): the final store.
-    pub fn into_store(self, last_updated: i64) -> AppStore {
+    pub fn into_store(mut self, last_updated: i64) -> AppStore {
         self.view(last_updated)
     }
 

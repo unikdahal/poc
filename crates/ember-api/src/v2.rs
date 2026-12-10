@@ -248,7 +248,7 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
         if let Some(prev) = runs.iter().rev().find(|r| r.start_time_ms < ui.attempt.info.start_time) {
             let att = (!prev.attempt_id.is_empty()).then_some(prev.attempt_id.as_str());
             if let Some(base) = p.get_app(&prev.app_id, att) {
-                let d = diff::diff(&base.store, &ui.store, &report.cost.profile);
+                let d = diff::diff(&base.store, &ui.store, &report.cost.profile, &p.conf.redactor());
                 previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas});
             }
         }
@@ -271,10 +271,12 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
 
 /// Packed task timeline for the WebGL renderer.
 ///
-/// Layout (little-endian): `"EMB1"`, u32 header length H, H bytes of JSON
-/// header (space-padded to a multiple of 8), then N × f64 task id, N × f32
+/// Layout (little-endian): `"EMB2"`, u32 header length H, H bytes of JSON
+/// header (space-padded to a multiple of 8), then N × f64 task id, N × f64
 /// start (ms after `t0`), N × f32 duration (ms), N × i32 executor lane,
-/// N × i32 stage index, N × i32 status index.
+/// N × i32 stage index, N × i32 status index. Starts are f64 because an
+/// engine that runs for days needs more than f32's 24 bits (16.7 M ms,
+/// 4.6 hours) to place tasks to the millisecond.
 fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     let stage: Option<i32> = q_first(q, "stage").and_then(|s| s.parse().ok());
     let attempt: Option<i32> = q_first(q, "attempt").and_then(|s| s.parse().ok());
@@ -297,7 +299,7 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     let statuses = ["SUCCESS", "FAILED", "KILLED", "RUNNING"];
     let n = tasks.len();
     let mut ids = Vec::with_capacity(n * 8);
-    let mut s0 = Vec::with_capacity(n * 4);
+    let mut s0 = Vec::with_capacity(n * 8);
     let mut du = Vec::with_capacity(n * 4);
     let mut ln = Vec::with_capacity(n * 4);
     let mut sg = Vec::with_capacity(n * 4);
@@ -307,7 +309,7 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
         let running = t.status == "RUNNING";
         let d = if running { now - t.launch_time } else { t.duration };
         ids.extend_from_slice(&(t.task_id as f64).to_le_bytes());
-        s0.extend_from_slice(&((t.launch_time - t0) as f32).to_le_bytes());
+        s0.extend_from_slice(&((t.launch_time - t0) as f64).to_le_bytes());
         du.extend_from_slice(&(d.max(0) as f32).to_le_bytes());
         ln.extend_from_slice(&lane.get(t.executor_id.as_str()).copied().unwrap_or(-1).to_le_bytes());
         sg.extend_from_slice(&stage_idx.get(&(t.stage_id, t.stage_attempt_id)).copied().unwrap_or(-1).to_le_bytes());
@@ -321,7 +323,7 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
         "executors": execs.iter().map(|e| json!({"id": e, "cores": st.executors.get(e).map(|x| x.total_cores), "host": st.executors.get(e).map(|x| x.host_port.clone())})).collect::<Vec<_>>(),
         "stages": stages.iter().map(|k| json!({"stageId": k.0, "attemptId": k.1, "name": st.stages.get(k).map(|s| s.info.name.clone())})).collect::<Vec<_>>(),
         "statuses": statuses,
-        "columns": ["taskId:f64", "start:f32", "duration:f32", "lane:i32", "stage:i32", "status:i32"],
+        "columns": ["taskId:f64", "start:f64", "duration:f32", "lane:i32", "stage:i32", "status:i32"],
     })
     .to_string();
     let mut h = header.into_bytes();
@@ -329,7 +331,7 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
         h.push(b' ');
     }
     let mut out = Vec::with_capacity(8 + h.len() + n * 28);
-    out.extend_from_slice(b"EMB1");
+    out.extend_from_slice(b"EMB2");
     out.extend_from_slice(&(h.len() as u32).to_le_bytes());
     out.extend_from_slice(&h);
     for part in [ids, s0, du, ln, sg, ss] {
@@ -523,7 +525,7 @@ fn run_diff(p: &Arc<HistoryProvider>, q: &Query) -> R {
     let base = load(p, &bid, batt.as_deref())?;
     let target = load(p, &tid, tatt.as_deref())?;
     let profile = p.index.as_ref().map(|i| i.profile_for(&serde_json::Map::new())).unwrap_or_default();
-    let d = diff::diff(&base.store, &target.store, &profile);
+    let d = diff::diff(&base.store, &target.store, &profile, &p.conf.redactor());
     Ok(json(&json!({
         "base": {"appId": base.app_id, "attemptId": base.attempt.info.attempt_id, "name": base.app_name, "startTime": base.attempt.info.start_time},
         "target": {"appId": target.app_id, "attemptId": target.attempt.info.attempt_id, "name": target.app_name, "startTime": target.attempt.info.start_time},

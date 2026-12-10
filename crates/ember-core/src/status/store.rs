@@ -27,9 +27,15 @@ pub struct AppStore {
     pub processes: BTreeMap<String, ProcessSummary>,
     pub sql_executions: BTreeMap<i64, SqlExecutionUiData>,
     pub sql_graphs: BTreeMap<i64, SparkPlanGraph>,
-    /// Ember: every SQL statement of the run, independent of Spark's retention
+    /// Ember: the SQL statements this replay produced, independent of
+    /// Spark's retention, for the indexer to write once. Not part of
+    /// snapshots, and taken rather than cloned, so cached stores don't hold
+    /// them.
+    #[serde(skip)]
+    pub statements: StatementSet,
+    /// stage id -> parent stage ids (from StageInfo), for the warehouse DAG
     #[serde(default)]
-    pub statements: Vec<crate::status::queries::Statement>,
+    pub stage_parents: BTreeMap<i32, Vec<i32>>,
 }
 
 impl AppStore {
@@ -70,5 +76,43 @@ impl AppStore {
             .take_while(|((s, a, _), _)| *s == stage && *a == attempt)
             .map(|((_, _, e), v)| (e, v))
             .collect()
+    }
+}
+
+/// What a replay found out about SQL statements, handed to the indexer once.
+#[derive(Debug, Clone)]
+pub enum Statements {
+    /// every statement of the application (a full replay): replaces what is stored
+    Full(Vec<crate::status::queries::Statement>),
+    /// a running application: statements that ended since the last refresh,
+    /// to append, and those still open, to replace the previous open set
+    Live { closed: Vec<crate::status::queries::Statement>, open: Vec<crate::status::queries::Statement> },
+}
+
+#[derive(Default)]
+pub struct StatementSet(std::sync::Mutex<Option<Statements>>);
+
+impl StatementSet {
+    pub fn new(s: Statements) -> StatementSet {
+        StatementSet(std::sync::Mutex::new(Some(s)))
+    }
+
+    pub fn take(&self) -> Option<Statements> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn put(&self, s: Statements) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    }
+
+    /// For tests and tools: the statements without taking them.
+    pub fn peek(&self) -> Option<Statements> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Clone for StatementSet {
+    fn clone(&self) -> StatementSet {
+        StatementSet(std::sync::Mutex::new(self.peek()))
     }
 }

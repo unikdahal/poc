@@ -897,6 +897,9 @@ impl AppStatusListener {
                 self.sql.on_job_end(&mut self.store, *job_id, *succeeded);
             }
             Event::StageSubmitted { info, properties } => {
+                if !info.parent_ids.is_empty() {
+                    self.store.stage_parents.insert(info.stage_id, info.parent_ids.clone());
+                }
                 self.on_stage_submitted(info, properties);
                 self.sql.on_stage_submitted(info.stage_id, info.attempt_id);
             }
@@ -1627,6 +1630,12 @@ impl AppStatusListener {
         }
     }
 
+    /// Hands off statements that ended a while ago (see
+    /// `QueryTracker::take_closed`), for a running application.
+    pub fn take_closed_statements(&mut self, quiet_ms: i64, min_batch: usize, max_wait_ms: i64) -> Vec<crate::status::queries::Statement> {
+        self.queries.take_closed(quiet_ms, min_batch, max_wait_ms)
+    }
+
     pub fn finish(mut self) -> AppStore {
         let mut keys: Vec<(i32, i32)> = self.live_stages.keys().copied().collect();
         keys.sort();
@@ -1661,7 +1670,7 @@ impl AppStatusListener {
         }
         let mut sql = std::mem::take(&mut self.sql);
         sql.flush(&mut self.store);
-        self.store.statements = self.queries.statements();
+        self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.statements()));
         self.store
     }
 }

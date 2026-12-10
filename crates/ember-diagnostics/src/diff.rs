@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ember_core::redact::{REDACTED, Redactor};
 use ember_core::status::store::AppStore;
 use serde::Serialize;
 use serde_json::json;
@@ -91,8 +92,15 @@ fn stage_durations(store: &AppStore) -> Vec<(String, i32, i64)> {
     // match stages by name + occurrence index, since ids shift between runs
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut out = vec![];
+    // the final attempt of each stage: a stage that failed and was retried
+    // is compared by the attempt that produced its output
+    let mut last: BTreeMap<i32, i32> = BTreeMap::new();
+    for (id, att) in store.stages.keys() {
+        let e = last.entry(*id).or_insert(*att);
+        *e = (*e).max(*att);
+    }
     for ((id, att), s) in &store.stages {
-        if *att != 0 {
+        if last.get(id) != Some(att) {
             continue;
         }
         let d = match (s.info.first_task_launched_time, s.info.completion_time) {
@@ -106,7 +114,9 @@ fn stage_durations(store: &AppStore) -> Vec<(String, i32, i64)> {
     out
 }
 
-pub fn diff(base: &AppStore, target: &AppStore, profile: &CostProfile) -> RunDiff {
+/// Compares two runs. Configuration values matching `spark.redaction.regex`
+/// are reported as changed without showing either value.
+pub fn diff(base: &AppStore, target: &AppStore, profile: &CostProfile, redact: &Redactor) -> RunDiff {
     let mut notes = vec![];
     // 1. configuration
     let (pb, pt) = (Props::of(base), Props::of(target));
@@ -127,7 +137,15 @@ pub fn diff(base: &AppStore, target: &AppStore, profile: &CostProfile) -> RunDif
         .filter(|k| !NOISY.contains(&k.as_str()) && !k.starts_with("spark.driver.extraJavaOptions"))
         .filter_map(|k| {
             let (a, b) = (pb.get(k).map(String::from), pt.get(k).map(String::from));
-            (a != b).then(|| ConfigChange { key: k.clone(), base: a, target: b })
+            if a == b {
+                return None;
+            }
+            let hide = |v: &Option<String>| v.as_deref().is_some_and(|v| redact.hides(k, v));
+            if hide(&a) || hide(&b) {
+                let r = |v: Option<String>| v.map(|_| REDACTED.to_string());
+                return Some(ConfigChange { key: k.clone(), base: r(a), target: r(b) });
+            }
+            Some(ConfigChange { key: k.clone(), base: a, target: b })
         })
         .collect();
 

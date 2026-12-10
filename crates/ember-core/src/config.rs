@@ -155,6 +155,10 @@ impl Conf {
         let r = self.get_or("spark.redaction.regex", "(?i)secret|password|token|access[.]?key");
         regex::Regex::new(&r).ok()
     }
+
+    pub fn redactor(&self) -> crate::redact::Redactor {
+        crate::redact::Redactor::new(self.redaction_regex())
+    }
 }
 
 #[derive(Debug, Clone)]

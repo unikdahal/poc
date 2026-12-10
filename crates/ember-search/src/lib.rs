@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_RANGE_MS: i64 = 24 * 3_600_000;
 const BLOCK_BYTES: usize = 2 << 20;
 const BLOOM_BITS: usize = 1 << 18;
-const MAGIC: &[u8; 4] = b"EMQ2";
+const MAGIC: &[u8; 4] = b"EMQ3";
 /// Characters of SQL kept with each statement's metadata for list views
 /// (two lines of a list row); the full text stays in the compressed blocks.
 const HEAD_CHARS: usize = 200;
@@ -154,26 +154,34 @@ fn fold_needle(q: &str) -> Vec<u8> {
     f
 }
 
+/// The two bit positions of a trigram in a filter of `nbits` (a power of two).
 #[inline]
-fn tri_hash(a: u8, b: u8, c: u8) -> usize {
+fn tri_hash(a: u8, b: u8, c: u8, nbits: usize) -> [usize; 2] {
     let x = (a as u64) << 16 | (b as u64) << 8 | c as u64;
-    (x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 46) as usize & (BLOOM_BITS - 1)
+    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let g = x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F).rotate_left(31);
+    [(h >> 32) as usize & (nbits - 1), (g >> 32) as usize & (nbits - 1)]
 }
 
+/// A Bloom filter of the block's trigrams, sized to about ten bits per
+/// distinct trigram (512 bits up to `BLOOM_BITS`), with two hash functions:
+/// a block of a few short statements costs a few hundred bytes of metadata,
+/// a full block keeps a false-positive rate near 1% per trigram.
 fn bloom_of(folded: &[u8]) -> Vec<u64> {
-    let mut bits = vec![0u64; BLOOM_BITS / 64];
-    for w in folded.windows(3) {
-        let h = tri_hash(w[0], w[1], w[2]);
-        bits[h >> 6] |= 1 << (h & 63);
+    let distinct: std::collections::HashSet<u32> = folded.windows(3).map(|w| (w[0] as u32) << 16 | (w[1] as u32) << 8 | w[2] as u32).collect();
+    let nbits = (distinct.len() * 10).next_power_of_two().clamp(512, BLOOM_BITS);
+    let mut bits = vec![0u64; nbits / 64];
+    for t in distinct {
+        for h in tri_hash((t >> 16) as u8, (t >> 8) as u8, t as u8, nbits) {
+            bits[h >> 6] |= 1 << (h & 63);
+        }
     }
     bits
 }
 
 fn bloom_may_contain(bits: &[u64], needle: &[u8]) -> bool {
-    needle.windows(3).all(|w| {
-        let h = tri_hash(w[0], w[1], w[2]);
-        bits[h >> 6] & (1 << (h & 63)) != 0
-    })
+    let nbits = bits.len() * 64;
+    needle.windows(3).all(|w| tri_hash(w[0], w[1], w[2], nbits).iter().all(|h| bits[h >> 6] & (1 << (h & 63)) != 0))
 }
 
 fn head(sql: &str) -> String {
@@ -217,6 +225,12 @@ impl MetaCache {
         }
         c.used = self.clock;
         Some(c.meta.clone())
+    }
+
+    fn forget(&mut self, p: &Path) {
+        if let Some(c) = self.parts.remove(p) {
+            self.bytes -= c.bytes;
+        }
     }
 
     /// Adds a part and evicts the least recently used ones beyond the budget.
@@ -265,9 +279,20 @@ fn day_of(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "1970-01-01".into())
 }
 
-fn part_name(app_id: &str, attempt: Option<&str>) -> String {
-    format!("{}__{}.emq", sanitize(app_id), attempt.map(sanitize).unwrap_or_else(|| "_".into()))
+/// An engine's files in a day directory: `<base>.emq` holds a full write,
+/// `<base>+c<seq>.emq` batches of statements that ended while the engine ran,
+/// `<base>+open.emq` its statements still running. `+` never occurs in a
+/// sanitized id, so one engine's files can't be mistaken for another's.
+fn engine_base(app_id: &str, attempt: Option<&str>) -> String {
+    format!("{}__{}", sanitize(app_id), attempt.map(sanitize).unwrap_or_else(|| "_".into()))
 }
+
+fn is_engine_file(name: &str, base: &str) -> bool {
+    name.ends_with(".emq") && (name.strip_suffix(".emq") == Some(base) || name.strip_prefix(base).is_some_and(|r| r.starts_with('+')))
+}
+
+/// Closed batches per engine and day before they are merged into one.
+const MAX_CLOSED_PARTS: usize = 16;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Search {
@@ -360,18 +385,17 @@ impl QueryStore {
     }
 
     /// Replace everything stored for one engine with `statements`.
+    /// Replaces everything stored for an engine with `statements` (a full
+    /// replay of its log).
     pub fn write_engine(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<usize> {
-        let name = part_name(&engine.app_id, engine.attempt_id.as_deref());
-        let mut by_day: std::collections::BTreeMap<String, Vec<&Statement>> = Default::default();
-        for s in statements {
-            by_day.entry(day_of(s.submitted)).or_default().push(s);
-        }
-        // drop parts on days this engine no longer has
+        let base = engine_base(&engine.app_id, engine.attempt_id.as_deref());
+        let name = format!("{base}.emq");
+        let by_day = by_day(statements);
         for d in self.days()? {
-            if !by_day.contains_key(&d) {
-                let p = self.root.join(&d).join(&name);
-                if p.exists() {
-                    std::fs::remove_file(&p)?;
+            for p in self.engine_files(&d, &base)? {
+                // the full part of a day still written is replaced in place
+                if !(by_day.contains_key(&d) && p.file_name().is_some_and(|f| f == name.as_str())) {
+                    self.remove_part(&p)?;
                 }
             }
         }
@@ -383,12 +407,96 @@ impl QueryStore {
         Ok(statements.len())
     }
 
-    pub fn remove_engine(&self, app_id: &str, attempt: Option<&str>) -> anyhow::Result<()> {
-        let name = part_name(app_id, attempt);
+    /// Adds statements that ended while the engine runs, as a new batch per
+    /// day; a day's batches are merged once there are more than
+    /// `MAX_CLOSED_PARTS`.
+    pub fn append_closed(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<()> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        let base = engine_base(&engine.app_id, engine.attempt_id.as_deref());
+        for (day, ss) in by_day(statements) {
+            let dir = self.root.join(&day);
+            std::fs::create_dir_all(&dir)?;
+            let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            write_part(&dir.join(format!("{base}+c{seq:x}.emq")), engine, &ss)?;
+            let closed: Vec<PathBuf> =
+                self.engine_files(&day, &base)?.into_iter().filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(&format!("{base}+c")))).collect();
+            if closed.len() > MAX_CLOSED_PARTS {
+                self.merge_parts(&closed, &dir.join(format!("{base}+c{:x}.emq", seq + 1)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces an engine's open statements (still running).
+    pub fn write_open(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<()> {
+        let base = engine_base(&engine.app_id, engine.attempt_id.as_deref());
+        let name = format!("{base}+open.emq");
+        let by_day = by_day(statements);
         for d in self.days()? {
             let p = self.root.join(&d).join(&name);
-            if p.exists() {
-                std::fs::remove_file(&p)?;
+            if p.exists() && !by_day.contains_key(&d) {
+                self.remove_part(&p)?;
+            }
+        }
+        for (day, ss) in &by_day {
+            let dir = self.root.join(day);
+            std::fs::create_dir_all(&dir)?;
+            write_part(&dir.join(&name), engine, ss)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_engine(&self, app_id: &str, attempt: Option<&str>) -> anyhow::Result<()> {
+        let base = engine_base(app_id, attempt);
+        for d in self.days()? {
+            for p in self.engine_files(&d, &base)? {
+                self.remove_part(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn engine_files(&self, day: &str, base: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let mut v = vec![];
+        let Ok(rd) = std::fs::read_dir(self.root.join(day)) else { return Ok(v) };
+        for e in rd.flatten() {
+            if is_engine_file(&e.file_name().to_string_lossy(), base) {
+                v.push(e.path());
+            }
+        }
+        v.sort();
+        Ok(v)
+    }
+
+    fn remove_part(&self, p: &Path) -> anyhow::Result<()> {
+        self.cache.lock().forget(p);
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Rewrites several parts of one engine and day as one.
+    fn merge_parts(&self, parts: &[PathBuf], to: &Path) -> anyhow::Result<()> {
+        let mut rows: Vec<(Row, String)> = vec![];
+        for p in parts {
+            let meta = self.meta(p)?;
+            let mut blocks: HashMap<u32, Vec<u8>> = HashMap::new();
+            for r in &meta.rows {
+                if let std::collections::hash_map::Entry::Vacant(v) = blocks.entry(r.block) {
+                    v.insert(Self::read_block(p, &meta, &meta.blocks[r.block as usize])?);
+                }
+                let raw = &blocks[&r.block];
+                rows.push((r.row.clone(), String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).into_owned()));
+            }
+        }
+        rows.sort_by_key(|(r, _)| r.submitted);
+        write_rows(to, rows)?;
+        for p in parts {
+            if p != to {
+                self.remove_part(p)?;
             }
         }
         Ok(())
@@ -691,17 +799,19 @@ impl QueryStore {
 
     /// One statement with its full SQL text.
     pub fn get(&self, app_id: &str, attempt: Option<&str>, key: &str) -> anyhow::Result<Option<(Row, String)>> {
-        let name = part_name(app_id, attempt);
+        let base = engine_base(app_id, attempt);
         for d in self.days()?.into_iter().rev() {
-            let p = self.root.join(&d).join(&name);
-            if !p.exists() {
-                continue;
-            }
-            let meta = self.meta(&p)?;
-            if let Some(r) = meta.rows.iter().find(|r| r.row.key == key) {
-                let raw = Self::read_block(&p, &meta, &meta.blocks[r.block as usize])?;
-                let text = String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).to_string();
-                return Ok(Some((hydrate(r), text)));
+            // a statement moving from the open set to a closed batch may be in
+            // both for a moment; the closed copy is final
+            let mut files = self.engine_files(&d, &base)?;
+            files.sort_by_key(|p| p.to_string_lossy().ends_with("+open.emq"));
+            for p in files {
+                let meta = self.meta(&p)?;
+                if let Some(r) = meta.rows.iter().find(|r| r.row.key == key) {
+                    let raw = Self::read_block(&p, &meta, &meta.blocks[r.block as usize])?;
+                    let text = String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).to_string();
+                    return Ok(Some((hydrate(r), text)));
+                }
             }
         }
         Ok(None)
@@ -829,7 +939,62 @@ fn snippet(text: &[u8], start: usize, end: usize) -> Snippet {
     Snippet { before: part(&out[..ms]), hit: part(&out[ms..me]), after: part(&out[me..]) }
 }
 
+fn by_day(statements: &[Statement]) -> std::collections::BTreeMap<String, Vec<&Statement>> {
+    let mut m: std::collections::BTreeMap<String, Vec<&Statement>> = Default::default();
+    for s in statements {
+        m.entry(day_of(s.submitted)).or_default().push(s);
+    }
+    m
+}
+
+fn row_of(engine: &Engine, s: &Statement) -> Row {
+    Row {
+        key: s.key.clone(),
+        app_id: engine.app_id.clone(),
+        attempt_id: engine.attempt_id.clone(),
+        engine_name: engine.name.clone(),
+        statement_id: s.statement_id.clone(),
+        session_id: s.session_id.clone(),
+        user: s.user.clone(),
+        spark_user: engine.spark_user.clone(),
+        state: s.state.clone(),
+        submitted: s.submitted,
+        finished: s.finished,
+        duration_ms: s.finished.map(|f| (f - s.submitted).max(0)),
+        error: s.error.as_ref().map(|e| e.chars().take(2000).collect()),
+        execution_ids: s.execution_ids.clone(),
+        job_count: s.job_ids.len(),
+        tasks: s.tasks,
+        failed_tasks: s.failed_tasks,
+        cpu_time_ms: s.cpu_time_ns / 1_000_000,
+        run_time_ms: s.run_time_ms,
+        input_bytes: s.input_bytes,
+        input_records: s.input_records,
+        output_bytes: s.output_bytes,
+        shuffle_read_bytes: s.shuffle_read_bytes,
+        shuffle_write_bytes: s.shuffle_write_bytes,
+        spill_bytes: s.spill_bytes,
+        tables_read: s.tables_read.iter().cloned().collect(),
+        tables_written: s.tables_written.iter().cloned().collect(),
+        joins: s.joins.clone(),
+        fingerprint: fingerprint(&s.sql),
+        source: s.source.clone(),
+        sql_len: s.sql.len(),
+        cost_usd: s.run_time_ms as f64 * engine.usd_per_core_ms,
+        sql_head: head(&s.sql),
+        block: 0,
+        off: 0,
+        len: 0,
+    }
+}
+
 fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result<()> {
+    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.clone())).collect())
+}
+
+/// Writes a part: metadata for every row, then the SQL in zstd blocks of
+/// about `BLOCK_BYTES`, each with a Bloom filter of its trigrams.
+fn write_rows(path: &Path, items: Vec<(Row, String)>) -> anyhow::Result<()> {
     let mut rows = vec![];
     let mut blocks: Vec<Block> = vec![];
     let mut data: Vec<u8> = vec![];
@@ -845,51 +1010,13 @@ fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result
         cur.clear();
         Ok(())
     };
-    for s in ss {
-        if !cur.is_empty() && cur.len() + s.sql.len() > BLOCK_BYTES {
+    for (row, sql) in items {
+        if !cur.is_empty() && cur.len() + sql.len() > BLOCK_BYTES {
             flush(&mut cur, &mut blocks, &mut data)?;
         }
         let off = cur.len() as u32;
-        cur.extend_from_slice(s.sql.as_bytes());
-        let row = Row {
-            key: s.key.clone(),
-            app_id: engine.app_id.clone(),
-            attempt_id: engine.attempt_id.clone(),
-            engine_name: engine.name.clone(),
-            statement_id: s.statement_id.clone(),
-            session_id: s.session_id.clone(),
-            user: s.user.clone(),
-            spark_user: engine.spark_user.clone(),
-            state: s.state.clone(),
-            submitted: s.submitted,
-            finished: s.finished,
-            duration_ms: s.finished.map(|f| (f - s.submitted).max(0)),
-            error: s.error.as_ref().map(|e| e.chars().take(2000).collect()),
-            execution_ids: s.execution_ids.clone(),
-            job_count: s.job_ids.len(),
-            tasks: s.tasks,
-            failed_tasks: s.failed_tasks,
-            cpu_time_ms: s.cpu_time_ns / 1_000_000,
-            run_time_ms: s.run_time_ms,
-            input_bytes: s.input_bytes,
-            input_records: s.input_records,
-            output_bytes: s.output_bytes,
-            shuffle_read_bytes: s.shuffle_read_bytes,
-            shuffle_write_bytes: s.shuffle_write_bytes,
-            spill_bytes: s.spill_bytes,
-            tables_read: s.tables_read.iter().cloned().collect(),
-            tables_written: s.tables_written.iter().cloned().collect(),
-            joins: s.joins.clone(),
-            fingerprint: fingerprint(&s.sql),
-            source: s.source.clone(),
-            sql_len: s.sql.len(),
-            cost_usd: s.run_time_ms as f64 * engine.usd_per_core_ms,
-            sql_head: head(&s.sql),
-            block: 0,
-            off: 0,
-            len: 0,
-        };
-        rows.push(RowDisk { row, block: blocks.len() as u32, off, len: s.sql.len() as u32 });
+        cur.extend_from_slice(sql.as_bytes());
+        rows.push(RowDisk { row, block: blocks.len() as u32, off, len: sql.len() as u32 });
     }
     flush(&mut cur, &mut blocks, &mut data)?;
     // block offsets are relative to the data section, which follows the header
@@ -949,6 +1076,53 @@ mod tests {
         let s = snippet(u, at, at + 5);
         assert_eq!(s.hit, " AS d");
         assert_eq!(s.before, "SELECT 'café ☕'");
+    }
+
+    #[test]
+    fn running_engine_appends_merges_and_replaces() {
+        let dir = std::env::temp_dir().join(format!("emq-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qs = QueryStore::new(&dir).unwrap();
+        let eng = Engine { app_id: "spark-live".into(), attempt_id: None, name: "Kyuubi".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0 };
+        let t = 1_796_900_000_000i64;
+        let day = Search { from: t, to: t + MAX_RANGE_MS, ..Default::default() };
+        // 20 refreshes, each handing off 5 statements; one statement stays open
+        for b in 0..20 {
+            let closed: Vec<Statement> = (0..5).map(|i| st(&format!("s{b}-{i}"), t + (b * 5 + i) * 1000, "SELECT 1 FROM t", "asha")).collect();
+            qs.append_closed(&eng, &closed).unwrap();
+            let mut open = st("running", t + 999_000, "SELECT 2 FROM big", "asha");
+            open.state = "RUNNING".into();
+            qs.write_open(&eng, &[open]).unwrap();
+        }
+        let base = engine_base("spark-live", None);
+        let d = day_of(t);
+        let files = qs.engine_files(&d, &base).unwrap();
+        // batches were merged, so the day holds a bounded number of files
+        assert!(files.len() <= MAX_CLOSED_PARTS + 1, "{files:?}");
+        assert_eq!(qs.search(&day).unwrap().in_range, 101);
+        assert_eq!(qs.get("spark-live", None, "s7-3").unwrap().unwrap().1, "SELECT 1 FROM t");
+        assert_eq!(qs.get("spark-live", None, "running").unwrap().unwrap().0.state, "RUNNING");
+        // the engine ended and its log was replayed in full: one file again
+        qs.write_engine(&eng, &[st("only", t, "SELECT 3", "asha")]).unwrap();
+        assert_eq!(qs.engine_files(&d, &base).unwrap().len(), 1);
+        assert_eq!(qs.search(&day).unwrap().in_range, 1);
+        // an engine whose id extends this one's is not touched
+        let other = Engine { app_id: "spark-live.2".into(), ..eng.clone() };
+        qs.write_engine(&other, &[st("x", t, "SELECT 4", "asha")]).unwrap();
+        qs.remove_engine("spark-live", None).unwrap();
+        assert_eq!(qs.search(&day).unwrap().in_range, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bloom_is_sized_to_the_block() {
+        let small = bloom_of(b"select 1 from t");
+        assert_eq!(small.len() * 64, 512);
+        let text: String = (0..20_000).map(|i| format!("select c{i} from t{i} where x = {i};")).collect();
+        let (folded, _) = fold(text.as_bytes(), false);
+        let big = bloom_of(&folded);
+        assert!(big.len() * 64 > 512 && big.len() * 64 <= BLOOM_BITS);
+        assert!(bloom_may_contain(&big, b"c1234 from t1234"));
     }
 
     #[test]

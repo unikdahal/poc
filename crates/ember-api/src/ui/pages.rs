@@ -861,15 +861,9 @@ pub fn rdd_page(ctx: &Ctx, q: &Query) -> String {
 pub fn environment_page(ctx: &Ctx) -> String {
     let st = &ctx.app.store;
     let env = st.environment.clone().unwrap_or_default();
-    let re = ctx.provider.conf.redaction_regex();
+    let redactor = ctx.provider.conf.redactor();
     let redact = |kvs: &[(String, String)]| -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = kvs
-            .iter()
-            .map(|(k, val)| match &re {
-                Some(r) if r.is_match(k) || r.is_match(val) => (k.clone(), "*********(redacted)".into()),
-                _ => (k.clone(), val.clone()),
-            })
-            .collect();
+        let mut v: Vec<(String, String)> = redactor.pairs(kvs);
         v.sort_by(|a, b| crate::api::java_str_cmp(&a.0, &b.0));
         v
     };

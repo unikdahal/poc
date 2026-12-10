@@ -151,6 +151,14 @@ fn stage_keys(store: &AppStore) -> Vec<(i32, i32)> {
         .collect()
 }
 
+/// Whether a stage's tasks are skewed: the slowest task (not the 99th
+/// percentile, which in a 200-task stage is the second slowest and misses a
+/// single hot-key partition) ran long and far above the median, in time or
+/// in shuffle data read.
+pub fn skew_signal(p50: i64, max: i64, s50: i64, smax: i64, th: &Thresholds) -> bool {
+    max > th.skew_min_p99_ms && (max as f64 / p50.max(1) as f64 > th.skew_ratio || smax as f64 / s50.max(1) as f64 > th.skew_ratio)
+}
+
 pub fn skew(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
     let mut out = vec![];
     for key in stage_keys(store) {
@@ -164,13 +172,17 @@ pub fn skew(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
         sr.sort_unstable();
         let (p50, p99, max) = (quantile(&d, 0.5), quantile(&d, 0.99), *d.last().unwrap());
         let (s50, s99) = (quantile(&sr, 0.5), quantile(&sr, 0.99));
+        let smax = sr.last().copied().unwrap_or(0);
         let dur_ratio = p99 as f64 / p50.max(1) as f64;
         let shuffle_ratio = s99 as f64 / s50.max(1) as f64;
-        if p99 <= th.skew_min_p99_ms || (dur_ratio <= th.skew_ratio && shuffle_ratio <= th.skew_ratio) {
+        if !skew_signal(p50, max, s50, smax, th) {
             continue;
         }
         let mut stragglers: Vec<&&TaskDataWrapper> = tasks.iter().collect();
         stragglers.sort_by_key(|t| std::cmp::Reverse(t.duration));
+        // did the slowest task read much more shuffle data than the median?
+        // If not, it is a slow executor or node rather than a hot key
+        let data_skew = stragglers.first().is_some_and(|t| shuffle_read(t) as f64 > th.skew_ratio * s50.max(1) as f64);
         let top: Vec<serde_json::Value> = stragglers
             .iter()
             .take(5)
@@ -178,7 +190,9 @@ pub fn skew(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
             .collect();
         let aqe = p.bool_or("spark.sql.adaptive.enabled", true);
         let skew_join = p.bool_or("spark.sql.adaptive.skewJoin.enabled", true);
-        let rec = if !aqe {
+        let rec = if !data_skew {
+            "The slowest task read no more shuffle data than the others, so this is a slow executor or node rather than a hot key: check that executor's GC time and host, or enable spark.speculation so Spark re-runs stragglers elsewhere.".to_string()
+        } else if !aqe {
             "Enable adaptive execution: spark.sql.adaptive.enabled=true and spark.sql.adaptive.skewJoin.enabled=true, so Spark splits oversized shuffle partitions at join time.".to_string()
         } else if !skew_join {
             "Enable spark.sql.adaptive.skewJoin.enabled=true so AQE splits the oversized partitions.".to_string()
@@ -197,18 +211,22 @@ pub fn skew(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
             stage_attempt_id: Some(key.1),
             sql_execution_id: None,
             title: format!(
-                "Skewed tasks in {}: p99 {} vs median {} ({:.1}×)",
+                "{} in {}: slowest task {} vs median {} ({:.1}×)",
+                if data_skew { "Skewed tasks" } else { "Straggler task" },
                 stage_label(store, key),
-                fmt_ms(p99 as f64),
+                fmt_ms(max as f64),
                 fmt_ms(p50 as f64),
-                dur_ratio
+                max as f64 / p50.max(1) as f64
             ),
             evidence: json!({
                 "tasks": tasks.len(),
                 "durationMs": {"p50": p50, "p99": p99, "max": max},
                 "shuffleReadBytes": {"p50": s50, "p99": s99, "max": sr.last().copied().unwrap_or(0)},
                 "durationRatioP99P50": dur_ratio,
+                "durationRatioMaxP50": max as f64 / p50.max(1) as f64,
                 "shuffleRatioP99P50": shuffle_ratio,
+                "shuffleRatioMaxP50": smax as f64 / s50.max(1) as f64,
+                "hotKey": data_skew,
                 "stragglers": top,
                 "config": {"spark.sql.adaptive.enabled": p.display("spark.sql.adaptive.enabled"), "spark.sql.adaptive.skewJoin.enabled": p.display("spark.sql.adaptive.skewJoin.enabled")},
             }),
@@ -320,8 +338,14 @@ pub fn gc(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
     out
 }
 
+/// Executor-loss reasons that mean the memory limit was hit: exit 137
+/// (SIGKILL from the OOM killer or the cluster manager's memory check),
+/// Kubernetes' OOMKilled, YARN's physical/virtual memory messages, JVM
+/// OutOfMemoryError. Exit 143 is SIGTERM (scale-down, preemption, a normal
+/// stop) and "Container killed on request" is YARN preemption: neither is
+/// memory.
 static OOM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)exit code:? ?137|exit status:? ?137|sigkill|outofmemory|oom|container killed|exceeding (physical )?memory limits|killed by external signal|code 143").unwrap()
+    Regex::new(r"(?i)exit (code|status):? ?(is )?137\b|sigkill|outofmemory|out of memory|\boom(killed)?\b|(beyond|exceeding) (the )?(physical |virtual )?memory limits?|killed by external signal").unwrap()
 });
 
 pub fn oom(store: &AppStore, p: &Props) -> Vec<Finding> {
@@ -374,10 +398,14 @@ pub fn small_files(store: &AppStore, views: &[PlanView], th: &Thresholds) -> Vec
             }
             let table = plan::scan_table(n).unwrap_or_else(|| "(unnamed scan)".into());
             let fmt = n.desc.to_ascii_lowercase();
-            let rec = if fmt.contains("iceberg") || n.name.starts_with("BatchScan") {
+            // the scan's description names the source; a V2 BatchScan may be
+            // Iceberg, Delta, Hudi or plain files, so only what it says counts
+            let rec = if fmt.contains("iceberg") {
                 format!("Compact the table: CALL <catalog>.system.rewrite_data_files('{table}').")
             } else if fmt.contains("delta") {
                 format!("Compact the table: OPTIMIZE {table}.")
+            } else if fmt.contains("hudi") {
+                format!("Compact the table with Hudi clustering: CALL run_clustering(table => '{table}').")
             } else {
                 "Compact the files at the source (fewer, larger files), or fix the writer that produced them, e.g. repartition before writing.".to_string()
             };
@@ -444,16 +472,39 @@ pub fn idle(store: &AppStore, p: &Props, th: &Thresholds, profile: &CostProfile)
     }]
 }
 
-pub fn broadcast(views: &[PlanView], p: &Props, th: &Thresholds) -> Vec<Finding> {
-    if props::broadcast_threshold(p).is_some() {
-        return vec![];
+/// Join type of a `SortMergeJoin` from its description
+/// ("SortMergeJoin [k#1], [k#2], LeftOuter").
+fn join_type(desc: &str) -> &'static str {
+    for t in ["LeftOuter", "RightOuter", "FullOuter", "LeftSemi", "LeftAnti", "ExistenceJoin", "Cross"] {
+        if desc.contains(t) {
+            return t;
+        }
     }
+    "Inner"
+}
+
+/// Which side Spark may broadcast for a join type (0 = left, 1 = right):
+/// the preserved side of an outer join and the probe side of a semi/anti
+/// join cannot be the build side.
+pub fn can_broadcast(join: &str, side: usize) -> bool {
+    match join {
+        "Inner" | "Cross" => true,
+        "LeftOuter" | "LeftSemi" | "LeftAnti" | "ExistenceJoin" => side == 1,
+        "RightOuter" => side == 0,
+        _ => false,
+    }
+}
+
+pub fn broadcast(views: &[PlanView], p: &Props, th: &Thresholds) -> Vec<Finding> {
+    let threshold = props::broadcast_threshold(p);
     let mut out = vec![];
     for v in views {
         for n in v.nodes() {
-            if !n.name.starts_with("SortMergeJoin") || n.desc.contains("FullOuter") {
+            if !n.name.starts_with("SortMergeJoin") {
                 continue;
             }
+            let join = join_type(&n.desc);
+            // shuffled bytes of each side (left, right), -1 when not measured
             let sides: Vec<i64> = v
                 .children(n.id)
                 .iter()
@@ -462,12 +513,40 @@ pub fn broadcast(views: &[PlanView], p: &Props, th: &Thresholds) -> Vec<Finding>
                     ex.and_then(|x| v.metric(x, "data size")).unwrap_or(-1)
                 })
                 .collect();
-            let known: Vec<i64> = sides.iter().copied().filter(|s| *s >= 0).collect();
-            let Some(small) = known.iter().min().copied() else { continue };
-            if known.len() < 2 || small >= th.broadcast_side_bytes {
+            if sides.len() != 2 || sides.iter().any(|s| *s < 0) {
                 continue;
             }
+            let Some((side, small)) = (0..2).filter(|i| can_broadcast(join, *i)).map(|i| (i, sides[i])).min_by_key(|x| x.1) else { continue };
+            if small >= th.broadcast_side_bytes {
+                continue;
+            }
+            let which = if side == 0 { "left" } else { "right" };
             let suggest = ((small as f64 * 2.0) / (1 << 20) as f64).ceil().max(10.0) as i64;
+            let (title, rec) = match threshold {
+                None => (
+                    format!("Query {} sort-merge joined a {} side with broadcast joins disabled", v.exec.execution_id, fmt_bytes(small as f64)),
+                    format!(
+                        "spark.sql.autoBroadcastJoinThreshold is -1, so this {join} join shuffled and sorted both sides although its {which} side is only {} (shuffled bytes). Re-enable it (e.g. {suggest}m) or add a /*+ BROADCAST(t) */ hint on that side.",
+                        fmt_bytes(small as f64)
+                    ),
+                ),
+                Some(t) if small as u64 > t => (
+                    format!("Query {} sort-merge joined a {} side, just above the broadcast threshold", v.exec.execution_id, fmt_bytes(small as f64)),
+                    format!(
+                        "The {which} side of this {join} join is {} (shuffled bytes), above spark.sql.autoBroadcastJoinThreshold ({}). Raising the threshold to {suggest}m, or a /*+ BROADCAST(t) */ hint on that side, lets Spark broadcast it instead of shuffling and sorting both sides, if the driver and executors have the memory to hold it.",
+                        fmt_bytes(small as f64),
+                        fmt_bytes(t as f64)
+                    ),
+                ),
+                Some(t) => (
+                    format!("Query {} sort-merge joined a {} side that fits the broadcast threshold", v.exec.execution_id, fmt_bytes(small as f64)),
+                    format!(
+                        "The {which} side of this {join} join is only {} (shuffled bytes), under spark.sql.autoBroadcastJoinThreshold ({}), yet Spark planned a sort-merge join. The planner sizes tables from their statistics before the query runs, so missing or stale statistics are the usual cause: run ANALYZE TABLE … COMPUTE STATISTICS on that table, or add a /*+ BROADCAST(t) */ hint.",
+                        fmt_bytes(small as f64),
+                        fmt_bytes(t as f64)
+                    ),
+                ),
+            };
             out.push(Finding {
                 id: fid(Category::Broadcast, &format!("{}:{}", v.exec.execution_id, n.id)),
                 category: Category::Broadcast,
@@ -475,16 +554,49 @@ pub fn broadcast(views: &[PlanView], p: &Props, th: &Thresholds) -> Vec<Finding>
                 stage_id: None,
                 stage_attempt_id: None,
                 sql_execution_id: Some(v.exec.execution_id),
-                title: format!("Query {} sort-merge joined a {} side with broadcast joins disabled", v.exec.execution_id, fmt_bytes(small as f64)),
-                evidence: json!({"join": n.desc.chars().take(300).collect::<String>(), "sideShuffleBytes": sides, "spark.sql.autoBroadcastJoinThreshold": p.display("spark.sql.autoBroadcastJoinThreshold")}),
-                recommendation: format!(
-                    "spark.sql.autoBroadcastJoinThreshold is -1, so this join shuffled and sorted both sides although one is only {}. Re-enable it (e.g. {}m) or add a /*+ BROADCAST(t) */ hint on the small side.",
-                    fmt_bytes(small as f64),
-                    suggest
-                ),
+                title,
+                evidence: json!({"join": n.desc.chars().take(300).collect::<String>(), "joinType": join, "buildSide": which, "sideShuffleBytes": sides, "spark.sql.autoBroadcastJoinThreshold": p.display("spark.sql.autoBroadcastJoinThreshold")}),
+                recommendation: rec,
                 estimated_savings_pct: None,
             });
         }
     }
     out
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn one_hot_partition_is_skew() {
+        let th = Thresholds::default();
+        // 199 tasks of 5 s and one of 45 min: p99 is 5 s, the maximum is not
+        assert!(skew_signal(5_000, 2_700_000, 64 << 20, 64 << 20, &th));
+        // uniformly slow stage: not skew
+        assert!(!skew_signal(60_000, 70_000, 64 << 20, 70 << 20, &th));
+        // short stage: not worth a finding
+        assert!(!skew_signal(100, 20_000, 1, 100, &th));
+    }
+
+    #[test]
+    fn broadcast_build_sides() {
+        assert!(can_broadcast("Inner", 0) && can_broadcast("Inner", 1));
+        assert!(!can_broadcast("LeftOuter", 0) && can_broadcast("LeftOuter", 1));
+        assert!(can_broadcast("RightOuter", 0) && !can_broadcast("RightOuter", 1));
+        assert!(!can_broadcast("LeftAnti", 0) && can_broadcast("LeftSemi", 1));
+        assert!(!can_broadcast("FullOuter", 0) && !can_broadcast("FullOuter", 1));
+        assert_eq!(join_type("SortMergeJoin [a#1], [b#2], LeftOuter"), "LeftOuter");
+        assert_eq!(join_type("SortMergeJoin [a#1], [b#2], Inner"), "Inner");
+    }
+
+    #[test]
+    fn oom_reasons() {
+        for r in ["Container killed by YARN for exceeding physical memory limits", "exited with exit code 137(SIGKILL, possible container OOM)", "Reason: OOMKilled", "java.lang.OutOfMemoryError: Java heap space"] {
+            assert!(OOM.is_match(r), "{r}");
+        }
+        for r in ["Container killed on request. Exit code is 143", "Executor decommissioned", "Bloom filter room"] {
+            assert!(!OOM.is_match(r), "{r}");
+        }
+    }
 }

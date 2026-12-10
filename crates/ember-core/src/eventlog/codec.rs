@@ -6,6 +6,9 @@
 
 use std::io::{self, BufReader, Read};
 
+/// Upper bound for one snappy-java block, compressed or not.
+const MAX_SNAPPY_BLOCK: usize = 64 << 20;
+
 pub fn open(codec: Option<&str>, inner: Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>> {
     Ok(match codec {
         None => inner,
@@ -106,9 +109,16 @@ impl<R: Read> BlockSource for Lz4Src<R> {
             let method = token & 0xF0;
             let comp_len = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
             let orig_len = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
-            if orig_len == 0 {
+            if orig_len == 0 && comp_len == 0 {
                 // end-of-stream marker; another stream may follow (concatenation)
                 continue;
+            }
+            // lz4-java's LZ4BlockInputStream checks: a corrupt header must not
+            // turn into a huge allocation
+            let block_size = 1usize << (10 + (token & 0x0F) as u32);
+            let max_comp = block_size + block_size / 255 + 16;
+            if orig_len > block_size || comp_len > max_comp || orig_len == 0 || comp_len == 0 || (method == 0x10 && orig_len != comp_len) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "lz4 stream is corrupted"));
             }
             let mut data = vec![0u8; comp_len];
             if !read_full(&mut self.r, &mut data)? {
@@ -161,9 +171,17 @@ impl<R: Read> BlockSource for SnappySrc<R> {
                 continue;
             }
             let n = u32::from_be_bytes(len) as usize;
+            // snappy-java writes blocks of spark.io.compression.snappy.blockSize
+            // (32 KiB by default); anything near this bound is corruption
+            if n > MAX_SNAPPY_BLOCK {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "snappy stream is corrupted"));
+            }
             let mut data = vec![0u8; n];
             if !read_full(&mut self.r, &mut data)? {
                 return Ok(false);
+            }
+            if snap::raw::decompress_len(&data).map_or(true, |l| l > MAX_SNAPPY_BLOCK) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "snappy stream is corrupted"));
             }
             let d = snap::raw::Decoder::new()
                 .decompress_vec(&data)
@@ -258,4 +276,32 @@ fn lzf_decompress(input: &[u8], orig: usize, out: &mut Vec<u8>) -> io::Result<()
         return Err(bad());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod corrupt_tests {
+    use super::*;
+
+    /// A header claiming a 4 GiB block ends the stream, as a truncated log
+    /// does, instead of being allocated (which would abort the process).
+    #[test]
+    fn corrupt_block_lengths_are_errors() {
+        // lz4-java: magic, token (raw, 64 KiB blocks), compressed len, original len, checksum
+        let mut lz4 = b"LZ4Block".to_vec();
+        lz4.push(0x10 | 6);
+        lz4.extend_from_slice(&u32::MAX.to_le_bytes());
+        lz4.extend_from_slice(&u32::MAX.to_le_bytes());
+        lz4.extend_from_slice(&0u32.to_le_bytes());
+        let mut src = Lz4Src { r: BufReader::new(std::io::Cursor::new(lz4.clone())) };
+        assert_eq!(src.next_block(&mut vec![]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut out = vec![];
+        assert_eq!(Lz4BlockReader::new(std::io::Cursor::new(lz4)).read_to_end(&mut out).unwrap(), 0);
+
+        // snappy-java: stream header, then a chunk length of 4 GiB - 1
+        let mut sn = SNAPPY_MAGIC.to_vec();
+        sn.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+        sn.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut out = vec![];
+        assert_eq!(SnappyJavaReader::new(std::io::Cursor::new(sn)).read_to_end(&mut out).unwrap(), 0);
+    }
 }

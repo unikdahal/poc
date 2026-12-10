@@ -80,7 +80,7 @@ fn lineage() {
 
 #[test]
 fn diff_flags_join_strategy_flip() {
-    let d = diff::diff(&load("app-fixture-join-good"), &load("app-fixture-join-smj"), &CostProfile::default());
+    let d = diff::diff(&load("app-fixture-join-good"), &load("app-fixture-join-smj"), &CostProfile::default(), &Default::default());
     assert_eq!(d.plan_diff.len(), 1, "{:#?}", d.plan_diff);
     assert_eq!(d.plan_diff[0].join_strategy_changes, vec!["BroadcastHashJoin -> SortMergeJoin"]);
     assert!(d.config_diff.iter().any(|c| c.key == "spark.sql.autoBroadcastJoinThreshold" && c.target.as_deref() == Some("-1")));

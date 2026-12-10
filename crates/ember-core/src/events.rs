@@ -326,7 +326,8 @@ pub enum Event {
     BlockManagerAdded { time: i64, executor_id: String, host: String, port: i32, max_mem: i64, max_on_heap: Option<i64>, max_off_heap: Option<i64> },
     BlockManagerRemoved,
     JobStart { job_id: i32, time: i64, stage_ids: Vec<i32>, stage_infos: Vec<StageInfo>, properties: Props },
-    JobEnd { job_id: i32, time: i64, succeeded: bool },
+    /// `error`: the failure message of a failed job ("Job Result" → "Exception")
+    JobEnd { job_id: i32, time: i64, succeeded: bool, error: Option<String> },
     StageSubmitted { info: StageInfo, properties: Props },
     StageCompleted { info: StageInfo },
     TaskStart { stage_id: i32, stage_attempt_id: i32, info: TaskInfo },
@@ -373,6 +374,9 @@ pub enum Event {
     SqlAdaptiveSqlMetricUpdates { execution_id: i64, metrics: Vec<SqlPlanMetric> },
     SqlExecutionEnd { execution_id: i64, time: i64, error_message: Option<String> },
     DriverAccumUpdates { execution_id: i64, updates: Vec<(i64, i64)> },
+    /// Events Kyuubi's Spark SQL engine posts to the listener bus
+    /// (`SessionEvent`, `SparkOperationEvent`, ...), kept raw. Spark ignores them.
+    Kyuubi { kind: String, fields: serde_json::Value },
     Other,
 }
 
@@ -756,27 +760,73 @@ fn resource_requests(v: Option<&Value>) -> Vec<(String, ResourceRequest)> {
 /// Parse one event-log line. `Ok(None)` means the line is valid JSON but an
 /// event the history server ignores.
 pub fn parse_event(line: &str) -> Result<Event, sonic_rs::Error> {
-    let v: Value = sonic_rs::from_str(line)?;
-    Ok(event_from_value(&v))
+    match sonic_rs::from_str::<Value>(line) {
+        Ok(v) => Ok(event_from_value(&v)),
+        Err(e) if too_deep(&e) => parse_deep(line).ok_or(e),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn parse_event_bytes(line: &[u8]) -> Result<Event, sonic_rs::Error> {
-    let v: Value = sonic_rs::from_slice(line)?;
-    Ok(event_from_value(&v))
+    match sonic_rs::from_slice::<Value>(line) {
+        Ok(v) => Ok(event_from_value(&v)),
+        Err(e) if too_deep(&e) => std::str::from_utf8(line).ok().and_then(parse_deep).ok_or(e),
+        Err(e) => Err(e),
+    }
 }
 
-/// Round-trips a (rare, small) sonic value into the serde_json model.
+/// sonic-rs reports its nesting limit as a syntax error and does not expose
+/// the error code, so every syntax error gets the second parser; a malformed
+/// line fails both and keeps sonic's error (rare: a running app's torn
+/// last line).
+fn too_deep(e: &sonic_rs::Error) -> bool {
+    e.is_syntax()
+}
+
+/// A line nested deeper than sonic-rs accepts (255 levels): in practice the
+/// `sparkPlanInfo` of a plan with more than about 125 operators (a wide
+/// UNION, a long chain of joins). Spark's Jackson accepts 1000 levels. The
+/// line is parsed with serde_json, the plan taken out, the now shallow rest
+/// parsed as usual and the plan put back.
+fn parse_deep(line: &str) -> Option<Event> {
+    let mut j = serde_unbounded(line)?;
+    let plan = j.as_object_mut()?.get_mut("sparkPlanInfo").map(std::mem::take);
+    let rest: Value = sonic_rs::from_str(&serde_json::to_string(&j).ok()?).ok()?;
+    let mut ev = event_from_value(&rest);
+    if let Some(p) = plan {
+        let info = serde_json::from_value(p).unwrap_or_else(|_| empty_plan());
+        match &mut ev {
+            Event::SqlExecutionStart { plan, .. } | Event::SqlAdaptiveExecutionUpdate { plan, .. } => *plan = info,
+            _ => {}
+        }
+    }
+    Some(ev)
+}
+
+/// serde_json parsing without its 128-level nesting limit. Event parsing runs
+/// on threads with [`crate::util::DEEP_STACK`], so depth is bounded by the
+/// stack, not by a counter.
+fn serde_unbounded(text: &str) -> Option<serde_json::Value> {
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let v = serde_json::Value::deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(v)
+}
+
+/// Converts a sonic value into the serde_json model (plans, metrics: the
+/// parts read through serde derives).
 fn to_serde(v: &Value) -> serde_json::Value {
-    serde_json::from_str(&sonic_rs::to_string(v).unwrap_or_default()).unwrap_or(serde_json::Value::Null)
+    sonic_rs::to_string(v).ok().and_then(|s| serde_unbounded(&s)).unwrap_or(serde_json::Value::Null)
+}
+
+fn empty_plan() -> SparkPlanInfo {
+    SparkPlanInfo { node_name: String::new(), simple_string: String::new(), children: vec![], metrics: vec![] }
 }
 
 fn plan_info(v: Option<&Value>) -> SparkPlanInfo {
-    v.and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or(SparkPlanInfo {
-        node_name: String::new(),
-        simple_string: String::new(),
-        children: vec![],
-        metrics: vec![],
-    })
+    v.and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or_else(empty_plan)
 }
 
 pub fn event_from_value(v: &Value) -> Event {
@@ -878,6 +928,7 @@ pub fn event_from_value(v: &Value) -> Event {
             job_id: get_int(v, "Job ID"),
             time: opt_long(v, "Completion Time").unwrap_or(-1),
             succeeded: v.get("Job Result").map(|r| get_str(r, "Result") == "JobSucceeded").unwrap_or(false),
+            error: v.get("Job Result").and_then(|r| r.get("Exception")).and_then(|e| opt_str(e, "Message")).filter(|m| !m.is_empty()),
         },
         "SparkListenerStageSubmitted" => Event::StageSubmitted {
             info: stage_info(v.get("Stage Info").unwrap_or(null)),
@@ -1012,6 +1063,7 @@ pub fn event_from_value(v: &Value) -> Event {
                 None => vec![],
             },
         },
+        k if name.starts_with("org.apache.kyuubi") => Event::Kyuubi { kind: k.to_string(), fields: to_serde(v) },
         _ => Event::Other,
     }
 }

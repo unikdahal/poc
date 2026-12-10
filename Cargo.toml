@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ember-core", "crates/ember-ingest", "crates/ember-store", "crates/ember-query", "crates/ember-diagnostics", "crates/ember-api", "crates/ember-cli"]
+members = ["crates/ember-core", "crates/ember-ingest", "crates/ember-store", "crates/ember-query", "crates/ember-search", "crates/ember-diagnostics", "crates/ember-api", "crates/ember-cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -15,6 +15,7 @@ ember-store = { path = "crates/ember-store" }
 ember-query = { path = "crates/ember-query" }
 ember-diagnostics = { path = "crates/ember-diagnostics" }
 ember-api = { path = "crates/ember-api" }
+ember-search = { path = "crates/ember-search" }
 anyhow = "1"
 axum = "0.8"
 chrono = "0.4"
@@ -27,7 +28,7 @@ percent-encoding = "2.3"
 regex = "1.13"
 ryu = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 snap = "1.1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

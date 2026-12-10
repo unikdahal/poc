@@ -11,12 +11,16 @@ use ember_diagnostics::{CostProfile, Report, Thresholds};
 use ember_store::catalog::{AppRow, Catalog, FindingRow, pipeline_fingerprint};
 use ember_store::snapshot::{self, Snapshots};
 use ember_store::warehouse::{SqlExtras, Warehouse};
+use ember_search::{Engine, QueryStore};
 
 pub struct Indexer {
     pub catalog: Arc<Catalog>,
     pub snapshots: Snapshots,
     pub warehouse: Warehouse,
+    /// every SQL statement, for the Query History search
+    pub queries: QueryStore,
     pub data_dir: PathBuf,
+    pub query_retention_days: i64,
     pub thresholds: Thresholds,
     default_profile: CostProfile,
     status_conf: StatusConfig,
@@ -42,6 +46,8 @@ impl Indexer {
         Ok(Indexer {
             snapshots: Snapshots::new(data_dir.join("snapshots"))?,
             warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?,
+            queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(conf.get_usize("ember.queries.cacheMb", 256) << 20),
+            query_retention_days: conf.get_usize("ember.queries.retentionDays", 30) as i64,
             catalog,
             data_dir,
             thresholds: Thresholds::default(),
@@ -118,6 +124,18 @@ impl Indexer {
             }
             self.warehouse.write_app(store, app_id, a.info.attempt_id.as_deref(), a.info.start_time, &extras)?;
         }
+        // price of one allocated core-millisecond on this engine; a statement
+        // is charged for its own task time only, so engine idle time is not
+        // spread over whoever happened to run queries
+        let allocated = report.utilization.allocated_core_ms;
+        let engine = Engine {
+            app_id: app_id.to_string(),
+            attempt_id: a.info.attempt_id.clone(),
+            name: app_name.to_string(),
+            spark_user: a.info.spark_user.clone(),
+            usd_per_core_ms: if allocated > 0.0 { report.cost.total_usd / allocated } else { 0.0 },
+        };
+        self.queries.write_engine(&engine, &store.statements)?;
         let att = a.info.attempt_id.clone().unwrap_or_default();
         let tot = |k: &str| report.totals.get(k).copied().unwrap_or(0.0);
         // A failed job does not make the application fail (Spark keeps no
@@ -182,6 +200,16 @@ impl Indexer {
             tracing::info!("indexed {app_id} ({} findings) in {} ms", report.findings.len(), t.elapsed().as_millis());
         }
         Ok(report)
+    }
+}
+
+impl Indexer {
+    /// Drop an attempt whose event log is gone from the catalog. Its SQL
+    /// statements stay searchable until `ember.queries.retentionDays`.
+    pub fn forget(&self, app_id: &str, attempt: Option<&str>) {
+        if let Err(e) = self.catalog.remove_app(app_id, attempt.unwrap_or("")) {
+            tracing::warn!("could not drop {app_id} from the catalog: {e}");
+        }
     }
 }
 

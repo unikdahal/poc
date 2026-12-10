@@ -60,6 +60,8 @@ pub struct HistoryProvider {
     pub index: Option<Arc<Indexer>>,
     queue: Mutex<VecDeque<(Key, Option<Arc<AppStore>>)>>,
     pub indexed_total: AtomicU64,
+    known: Mutex<std::collections::HashSet<Key>>,
+    last_retention: Mutex<i64>,
     pub index_failures: AtomicU64,
     retained_apps: usize,
     replay_threads: usize,
@@ -87,6 +89,8 @@ impl HistoryProvider {
             index,
             queue: Mutex::new(VecDeque::new()),
             indexed_total: AtomicU64::new(0),
+            known: Mutex::new(Default::default()),
+            last_retention: Mutex::new(0),
             index_failures: AtomicU64::new(0),
             fast_in_progress: conf.get_bool("spark.history.fs.inProgressOptimization.enabled", true),
             end_chunk,
@@ -139,15 +143,17 @@ impl HistoryProvider {
             let handles: Vec<_> = chunks
                 .into_iter()
                 .map(|chunk| {
-                    s.spawn(move || {
-                        chunk
-                            .into_iter()
-                            .map(|r| {
-                                let l = eventlog::read_listing(&r, self.end_chunk, self.fast_in_progress);
-                                (r.root_path().to_string(), r.fingerprint(), l)
-                            })
-                            .collect::<Vec<_>>()
-                    })
+                    ember_core::util::deep_thread("ember-listing")
+                        .spawn_scoped(s, move || {
+                            chunk
+                                .into_iter()
+                                .map(|r| {
+                                    let l = eventlog::read_listing(&r, self.end_chunk, self.fast_in_progress);
+                                    (r.root_path().to_string(), r.fingerprint(), l)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .expect("listing thread")
                 })
                 .collect();
             handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
@@ -201,6 +207,26 @@ impl HistoryProvider {
             apps.iter().flat_map(|a| a.attempts.iter().map(move |t| (a.id.clone(), t.info.attempt_id.clone()))).collect();
         self.tails.lock().retain(|k, _| live.contains(k));
         let Some(ix) = self.index.clone() else { return };
+        // attempts whose logs disappeared since the last scan (an empty listing
+        // is treated as a storage hiccup, not as every log being deleted)
+        if !live.is_empty() {
+            let mut known = self.known.lock();
+            for k in known.difference(&live) {
+                ix.forget(&k.0, k.1.as_deref());
+            }
+            *known = live.clone();
+        }
+        // statement retention, at most once an hour
+        {
+            let mut last = self.last_retention.lock();
+            let now = ember_core::util::now_ms();
+            if now - *last > 3_600_000 {
+                *last = now;
+                if let Err(e) = ix.queries.apply_retention(ix.query_retention_days, now) {
+                    tracing::warn!("statement retention failed: {e}");
+                }
+            }
+        }
         let mut q = self.queue.lock();
         for app in &apps {
             for a in &app.attempts {
@@ -264,8 +290,7 @@ impl HistoryProvider {
     pub fn start_background_scan(self: &Arc<Self>) {
         let interval = self.conf.get_duration("spark.history.fs.update.interval", Duration::from_secs(10));
         let me = self.clone();
-        std::thread::Builder::new()
-            .name("ember-scan".into())
+        ember_core::util::deep_thread("ember-scan")
             .spawn(move || loop {
                 std::thread::sleep(interval);
                 me.scan();
@@ -273,8 +298,7 @@ impl HistoryProvider {
             .expect("scan thread");
         if self.index.is_some() {
             let me = self.clone();
-            std::thread::Builder::new()
-                .name("ember-index".into())
+            ember_core::util::deep_thread("ember-index")
                 .spawn(move || loop {
                     me.drain_index_queue();
                     std::thread::sleep(Duration::from_millis(500));

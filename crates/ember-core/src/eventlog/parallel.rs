@@ -111,17 +111,19 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
         for _ in 0..threads {
             let rx: &Mutex<Receiver<(u64, Vec<u8>)>> = &work_rx;
             let tx = done_tx.clone();
-            s.spawn(move || {
-                loop {
-                    let job = rx.lock().unwrap().recv();
-                    let Ok((seq, chunk)) = job else { break };
-                    let (evs, b) = parse_chunk(&chunk);
-                    drop(chunk);
-                    if tx.send((seq, evs, b)).is_err() {
-                        break;
+            crate::util::deep_thread("ember-parse")
+                .spawn_scoped(s, move || {
+                    loop {
+                        let job = rx.lock().unwrap().recv();
+                        let Ok((seq, chunk)) = job else { break };
+                        let (evs, b) = parse_chunk(&chunk);
+                        drop(chunk);
+                        if tx.send((seq, evs, b)).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .expect("parse thread");
         }
         drop(done_tx);
 

@@ -62,6 +62,9 @@ pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query) -> Response<Body>
         ["pipelines", fp, "trends"] => trends(p, &decode(fp), q),
         ["diff"] => run_diff(p, q),
         ["cost-profiles"] => cost_profiles(p),
+        ["queries"] => queries_search(p, q),
+        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan") != Some("false")),
+        ["query-runs", fp] => query_runs(p, &decode(fp), q),
         _ => Err(nf(format!("no such resource: /v2{path}"))),
     };
     r.unwrap_or_else(error)
@@ -344,6 +347,10 @@ static STAGE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"stage (\d+)\.(
 
 /// Plan graph with per-node heat (time, spill, shuffle, rows) for the DAG heatmap.
 fn sql_graph(st: &AppStore, eid: i64) -> R {
+    Ok(json(&sql_graph_value(st, eid)?))
+}
+
+fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
     let exec = st.sql_executions.get(&eid).ok_or_else(|| nf(format!("unknown sql execution {eid}")))?;
     let g = st.sql_graphs.get(&eid).ok_or_else(|| nf("no plan graph for this execution"))?;
     let v = plan::PlanView::new(exec, g);
@@ -410,7 +417,7 @@ fn sql_graph(st: &AppStore, eid: i64) -> R {
         }
     }
     let tables = plan::execution_tables(&v);
-    Ok(json(&json!({
+    Ok(json!({
         "executionId": eid,
         "description": exec.description,
         "submissionTime": exec.submission_time,
@@ -421,7 +428,7 @@ fn sql_graph(st: &AppStore, eid: i64) -> R {
         "tablesRead": tables.read,
         "tablesWritten": tables.written,
         "joins": plan::join_strategies(&v),
-    })))
+    }))
 }
 
 /// Per-task distribution of one stage (duration, shuffle read) for the skew view.
@@ -528,4 +535,102 @@ fn cost_profiles(p: &Arc<HistoryProvider>) -> R {
     let ix = index(p)?;
     let rows = ix.catalog.cost_profiles().map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(json(&json!({"default": ix.profile_for(&serde_json::Map::new()), "profiles": rows})))
+}
+
+// ------------------------------------------------------------- statements
+
+fn q_i64(q: &Query, k: &str) -> Result<Option<i64>, V2Error> {
+    match q_first(q, k).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(v) => v.parse().map(Some).map_err(|_| bad(format!("{k} must be a number (milliseconds)"))),
+    }
+}
+
+fn q_text(q: &Query, k: &str) -> Option<String> {
+    q_first(q, k).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// `GET /v2/queries?from=&to=&q=&user=&state=&app=&minDurationMs=&fp=&sort=&limit=&binMs=`
+///
+/// SQL statements submitted in `[from, to)` (epoch milliseconds, at most
+/// 24 hours apart). Without `from`/`to`, the last 24 hours.
+fn queries_search(p: &Arc<HistoryProvider>, q: &Query) -> R {
+    let ix = index(p)?;
+    let now = ember_core::util::now_ms();
+    let to = q_i64(q, "to")?.unwrap_or(now);
+    let from = q_i64(q, "from")?.unwrap_or(to - ember_search::MAX_RANGE_MS);
+    if to <= from {
+        return Err(bad("'to' must be after 'from'"));
+    }
+    if to - from > ember_search::MAX_RANGE_MS {
+        return Err(bad("A search covers at most 24 hours. Pick one day, or a window inside it."));
+    }
+    let limit = match q_first(q, "limit").filter(|s| !s.is_empty()) {
+        None => None,
+        Some(v) => Some(v.parse::<usize>().map_err(|_| bad("limit must be a whole number"))?),
+    };
+    let search = ember_search::Search {
+        from,
+        to,
+        text: q_text(q, "q"),
+        user: q_text(q, "user"),
+        state: q_text(q, "state"),
+        app: q_text(q, "app"),
+        min_duration_ms: q_i64(q, "minDurationMs")?.filter(|v| *v > 0),
+        fingerprint: q_text(q, "fp"),
+        sort: q_text(q, "sort"),
+        limit,
+        bin_ms: q_i64(q, "binMs")?,
+    };
+    let r = ix.queries.search(&search).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
+    Ok(json(&serde_json::to_value(&r).unwrap_or(Value::Null)))
+}
+
+/// `GET /v2/queries/{app}/{attempt|_}/{key}[?plan=false]`: one statement
+/// with its full SQL and, when the engine's log is still there, the plan of
+/// its longest SQL execution (skipped with `plan=false`: loading a plan can
+/// mean replaying the engine's log).
+fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, with_plan: bool) -> R {
+    let ix = index(p)?;
+    let attempt = (attempt != "_").then_some(attempt);
+    let (row, sql) = ix
+        .queries
+        .get(app, attempt, key)
+        .map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| nf(format!("no statement {key} on engine {app}")))?;
+    let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
+    v["sql"] = Value::String(sql);
+    let (mut plan, mut note) = (Value::Null, Value::Null);
+    match with_plan.then(|| p.get_app(app, attempt)).flatten() {
+        Some(ui) => {
+            let st = &ui.store;
+            // the execution that ran longest carries the statement's real work
+            // (a CTAS or INSERT also has short command executions)
+            let longest = row
+                .execution_ids
+                .iter()
+                .filter_map(|e| st.sql_executions.get(e).map(|x| (*e, x.completion_time.unwrap_or(x.submission_time) - x.submission_time)))
+                .max_by_key(|(_, d)| *d)
+                .map(|(e, _)| e);
+            match longest.map(|e| sql_graph_value(st, e)) {
+                Some(Ok(g)) => plan = g,
+                Some(Err(_)) | None => note = json!("No query plan was recorded for this statement."),
+            }
+        }
+        None if with_plan => note = json!("The engine's event log is no longer in the log directory, so its plan is not available. The statement itself is kept for the query-history retention period."),
+        None => {}
+    }
+    v["plan"] = plan;
+    v["planNote"] = note;
+    Ok(json(&v))
+}
+
+/// `GET /v2/query-runs/{fingerprint}?around=&limit=`: runs of the same query
+/// nearest in time to `around`, oldest first.
+fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query) -> R {
+    let ix = index(p)?;
+    let around = q_i64(q, "around")?.unwrap_or_else(ember_core::util::now_ms);
+    let limit = q_first(q, "limit").and_then(|s| s.parse().ok()).unwrap_or(60usize).clamp(1, 500);
+    let runs = ix.queries.runs(fp, around, limit).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(json(&json!({ "fingerprint": fp, "runs": runs })))
 }

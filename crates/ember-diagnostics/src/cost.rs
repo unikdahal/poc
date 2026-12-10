@@ -163,7 +163,7 @@ pub fn utilization_series(store: &AppStore, bucket_ms: i64) -> Vec<UtilBucket> {
     let cpus = Props::of(store).i64_or("spark.task.cpus", 1).max(1) as f64;
     let mut alloc = vec![0f64; n + 1];
     let mut busy = vec![0f64; n + 1];
-    let mut add = |v: &mut Vec<f64>, a: i64, b: i64, w: f64| {
+    let add = |v: &mut Vec<f64>, a: i64, b: i64, w: f64| {
         if b <= a {
             return;
         }

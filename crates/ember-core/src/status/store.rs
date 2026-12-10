@@ -27,6 +27,9 @@ pub struct AppStore {
     pub processes: BTreeMap<String, ProcessSummary>,
     pub sql_executions: BTreeMap<i64, SqlExecutionUiData>,
     pub sql_graphs: BTreeMap<i64, SparkPlanGraph>,
+    /// Ember: every SQL statement of the run, independent of Spark's retention
+    #[serde(default)]
+    pub statements: Vec<crate::status::queries::Statement>,
 }
 
 impl AppStore {

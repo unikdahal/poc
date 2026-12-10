@@ -382,10 +382,6 @@ impl LiveStage {
         }
     }
 
-    fn key(&self) -> (i32, i32) {
-        (self.info.stage_id, self.info.attempt_id)
-    }
-
     fn exec_summary(&mut self, exec: &str) -> &mut LiveExecStageSummary {
         if !self.executor_summaries.contains_key(exec) {
             self.exec_summary_order.push(exec.to_string());
@@ -504,6 +500,7 @@ fn calculate_number_to_remove(size: i64, retained: i64) -> i64 {
 pub struct AppStatusListener {
     pub store: AppStore,
     pub sql: SqlListener,
+    queries: crate::status::queries::QueryTracker,
     conf: StatusConfig,
     last_update_time: Option<i64>,
     spark_version: String,
@@ -530,6 +527,7 @@ impl AppStatusListener {
         AppStatusListener {
             store: AppStore::default(),
             sql: SqlListener::new(retained_sql),
+            queries: Default::default(),
             conf,
             last_update_time,
             spark_version: crate::config::SPARK_VERSION.to_string(),
@@ -766,6 +764,7 @@ impl AppStatusListener {
     // ----------------------------------------------------------------- events
 
     pub fn on_event(&mut self, ev: &Event) {
+        self.queries.observe(ev);
         match ev {
             Event::LogStart { version } => self.spark_version = version.clone(),
             Event::ApplicationStart { name, id, time, user, attempt_id, driver_logs, driver_attributes } => {
@@ -893,7 +892,7 @@ impl AppStatusListener {
                 let stages: Vec<(i32, i32)> = stage_infos.iter().map(|s| (s.stage_id, s.num_tasks)).collect();
                 self.sql.on_job_start(&mut self.store, *job_id, stage_ids, &stages, exec_id);
             }
-            Event::JobEnd { job_id, time, succeeded } => {
+            Event::JobEnd { job_id, time, succeeded, .. } => {
                 self.on_job_end(*job_id, *time, *succeeded);
                 self.sql.on_job_end(&mut self.store, *job_id, *succeeded);
             }
@@ -980,7 +979,7 @@ impl AppStatusListener {
             Event::DriverAccumUpdates { execution_id, updates } => {
                 self.sql.on_driver_accum_updates(&mut self.store, *execution_id, updates)
             }
-            Event::Other => {}
+            Event::Other | Event::Kyuubi { .. } => {}
         }
     }
 
@@ -1662,6 +1661,7 @@ impl AppStatusListener {
         }
         let mut sql = std::mem::take(&mut self.sql);
         sql.flush(&mut self.store);
+        self.store.statements = self.queries.statements();
         self.store
     }
 }

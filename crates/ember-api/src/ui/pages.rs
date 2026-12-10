@@ -420,7 +420,7 @@ pub fn job_page(ctx: &Ctx, q: &Query) -> String {
         .iter()
         .flat_map(|sid| st.stages.range((*sid, i32::MIN)..=(*sid, i32::MAX)).map(|(_, s)| &s.info))
         .collect();
-    let mut by_status = |s: StageStatus| -> Vec<&StageData> {
+    let by_status = |s: StageStatus| -> Vec<&StageData> {
         let mut v: Vec<&StageData> = stages.iter().copied().filter(|x| x.status == s).collect();
         v.sort_by(|a, b| (b.stage_id, b.attempt_id).cmp(&(a.stage_id, a.attempt_id)));
         v

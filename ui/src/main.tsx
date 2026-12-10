@@ -8,6 +8,8 @@ import { AppPage } from "./pages/App";
 import { PipelinesPage, TablesPage } from "./pages/Lakehouse";
 import { ComparePage } from "./pages/Compare";
 import { DevTimeline } from "./pages/DevTimeline";
+import { QueryHistoryPage } from "./pages/QueryHistory";
+import { QueryProfilePage } from "./pages/QueryProfile";
 import { Empty, Link, Loading } from "./components/ui";
 
 const ConsolePage = lazy(() => import("./pages/Console").then((m) => ({ default: m.ConsolePage })));
@@ -15,7 +17,9 @@ const ConsolePage = lazy(() => import("./pages/Console").then((m) => ({ default:
 function Routes() {
   const { path, search } = useLocation();
   let page;
-  if (path === "/" || path === "/index.html") page = <RunsPage />;
+  if (path === "/" || path === "/index.html") page = <QueryHistoryPage search={search} />;
+  else if (path.startsWith("/queries/")) page = <QueryProfilePage key={path} path={path} />;
+  else if (path.startsWith("/engines")) page = <RunsPage />;
   else if (path.startsWith("/history/")) page = <AppPage key={path.split("/").slice(0, 4).join("/")} path={path} />;
   else if (path.startsWith("/pipelines")) page = <PipelinesPage path={path} />;
   else if (path.startsWith("/tables")) page = <TablesPage path={path} />;

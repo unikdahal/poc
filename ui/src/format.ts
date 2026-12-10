@@ -53,11 +53,12 @@ export function when(t: number | null | undefined): string {
 
 /** Thermal ramp: 0 = cold (deep indigo) … 1 = hottest (pale gold). */
 const RAMP: [number, number, number][] = [
-  [0x24, 0x16, 0x4a],
-  [0x6b, 0x23, 0x70],
-  [0xb6, 0x35, 0x3f],
-  [0xea, 0x74, 0x26],
-  [0xff, 0xd4, 0x86],
+  // cool to hot on a light page: pale sand, amber, orange, rust, oxblood
+  [0xfd, 0xec, 0xcc],
+  [0xf6, 0xc2, 0x7a],
+  [0xe3, 0x76, 0x2d],
+  [0xc4, 0x42, 0x1b],
+  [0x8f, 0x1f, 0x0c],
 ];
 
 export function heatRgb(t: number): [number, number, number] {
@@ -90,3 +91,31 @@ export const categoryName: Record<string, string> = {
   IDLE: "Idle cores",
   BROADCAST: "Missed broadcast",
 };
+
+/**
+ * Spark error messages put the cause after a long prefix ("Job aborted due to
+ * stage failure: Task 0 in stage 667.0 failed … (executor driver): ") and
+ * follow it with a stack trace. `summary` is the root cause, the last
+ * `SomeException: message` before the stack trace (of the deepest
+ * "Caused by:" when there is one), with the class shortened;
+ * `detail` is the whole message when it says more than the summary.
+ */
+export function errorParts(msg: string): { summary: string; detail: string | null } {
+  // the deepest "Caused by:" is the root cause; otherwise the first line
+  const caused = [...msg.matchAll(/(?:^|\n)\s*Caused by:\s*([^\n]*)/g)].pop()?.[1];
+  const head = (caused ?? msg).split(/\r?\n|\s+at\s+[\w$.]+\(/)[0].trim();
+  const causes = [...head.matchAll(/(?:^|[\s(:])((?:[a-zA-Z_$][\w$]*\.)*([A-Z][\w$]*(?:Exception|Error)))(?=:\s|$)/g)];
+  let summary = head;
+  const last = causes.pop();
+  if (last?.index !== undefined) {
+    const start = last.index + last[0].indexOf(last[1]);
+    summary = last[2] + head.slice(start + last[1].length);
+  }
+  summary = summary.trim() || msg.trim();
+  return { summary, detail: msg.trim() === summary ? null : msg.trim() };
+}
+
+/** Table names without Spark's default catalog prefix. */
+export function tableName(t: string): string {
+  return t.replace(/^spark_catalog\./, "");
+}

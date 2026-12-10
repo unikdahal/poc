@@ -109,33 +109,33 @@ export function QueryGraph({ graph, onStage }: { graph: PlanGraph; onStage: (s: 
             {fmtHeat(by, max)}
           </span>
         </div>
-        <div className="overflow-auto border border-steel-2 rounded-md bg-steel-1 max-h-[72vh]">
+        <div className="overflow-auto border border-steel-2 rounded-md bg-[#fafbfc] max-h-[72vh]">
           {!placed ? (
             <div className="p-8 text-mist">Laying out the plan…</div>
           ) : (
             <svg width={placed.w + 20} height={placed.h + 20} className="block" role="img" aria-label="Physical plan">
               <defs>
                 <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                  <path d="M0,0 L8,4 L0,8 z" fill="#4b5a73" />
+                  <path d="M0,0 L8,4 L0,8 z" fill="#8a94a6" />
                 </marker>
               </defs>
               <g transform="translate(10,10)">
                 {placed.clusters.map((c) => (
                   <g key={c.id}>
-                    <rect x={c.x} y={c.y} width={c.w} height={c.h} rx={6} fill="none" stroke="#33405a" strokeDasharray="4 3" />
-                    <text x={c.x + 10} y={c.y + 17} fill="#8592a6" fontSize={12}>
+                    <rect x={c.x} y={c.y} width={c.w} height={c.h} rx={6} fill="none" stroke="#aab3c2" strokeDasharray="4 3" />
+                    <text x={c.x + 10} y={c.y + 17} fill="#5f6878" fontSize={12}>
                       {c.node.name} {c.node.heat.timeMs > 0 ? `(${ms(c.node.heat.timeMs)})` : ""}
                     </text>
                   </g>
                 ))}
                 {placed.edges.map((e, i) => (
-                  <polyline key={i} points={e.pts.map((p) => p.join(",")).join(" ")} fill="none" stroke="#4b5a73" strokeWidth={1.2} markerEnd="url(#arrow)" />
+                  <polyline key={i} points={e.pts.map((p) => p.join(",")).join(" ")} fill="none" stroke="#8a94a6" strokeWidth={1.2} markerEnd="url(#arrow)" />
                 ))}
                 {placed.nodes.map((p) => {
                   const v = p.node.heat[by];
                   const t = v > 0 ? 0.15 + 0.85 * Math.sqrt(v / max) : 0;
-                  const fill = v > 0 ? heat(t) : "#232d3c";
-                  const dark = t > 0.62;
+                  const fill = v > 0 ? heat(t) : "#ffffff";
+                  const light = t > 0.55; // white text on the hot end
                   const selected = sel?.id === p.id;
                   return (
                     <g
@@ -148,11 +148,11 @@ export function QueryGraph({ graph, onStage }: { graph: PlanGraph; onStage: (s: 
                       aria-label={`${p.node.name}: ${fmtHeat(by, v)}`}
                       onKeyDown={(e) => e.key === "Enter" && setSel(p.node)}
                     >
-                      <rect width={p.w} height={p.h} rx={4} fill={fill} stroke={selected ? "#d5dde8" : "transparent"} strokeWidth={1.5} />
-                      <text x={10} y={19} fontSize={12.5} fontWeight={500} fill={dark ? "#10161f" : "#d5dde8"}>
+                      <rect width={p.w} height={p.h} rx={4} fill={fill} stroke={selected ? "#141821" : v > 0 ? "rgba(20,24,33,0.12)" : "#cfd4dc"} strokeWidth={selected ? 2 : 1} />
+                      <text x={10} y={19} fontSize={12.5} fontWeight={500} fill={light ? "#ffffff" : "#141821"}>
                         {p.node.name.length > 26 ? p.node.name.slice(0, 25) + "…" : p.node.name}
                       </text>
-                      <text x={10} y={36} fontSize={12} fill={dark ? "#24164a" : "#8592a6"}>
+                      <text x={10} y={36} fontSize={12} fill={light ? "rgba(255,255,255,0.85)" : "#4a5263"}>
                         {v > 0 ? fmtHeat(by, v) : p.node.table ?? ""}
                       </text>
                     </g>

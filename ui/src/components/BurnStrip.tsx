@@ -30,7 +30,7 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
         const busy = Math.min(b.busy_cores, b.allocated_cores || b.busy_cores);
         const bh = (busy / maxAlloc) * (height - 2);
         const ratio = b.allocated_cores > 0 ? busy / b.allocated_cores : 0;
-        g.fillStyle = "#24164a";
+        g.fillStyle = "#e3e6ec"; // allocated but idle: light grey under the heat of busy cores
         g.fillRect(x, height - ah, Math.ceil(bw), ah);
         const [r, gg, bb] = heatRgb(0.35 + 0.65 * ratio);
         g.fillStyle = `rgb(${r | 0},${gg | 0},${bb | 0})`;

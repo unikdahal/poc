@@ -41,7 +41,7 @@ export function RunsPage() {
     <div className="max-w-[1400px]">
       <header className="flex flex-wrap items-end gap-x-10 gap-y-4 mb-6">
         <div>
-          <h1 className="text-[28px] font-semibold tracking-tight leading-none mb-2">Runs</h1>
+          <h1 className="text-[28px] font-semibold tracking-tight leading-none mb-2">Engines</h1>
           <p className="text-mist num">
             {count(rows.length)} shown, {count(flagged)} with problems, {usd(totalCost)} estimated compute
           </p>

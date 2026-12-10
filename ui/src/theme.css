@@ -3,24 +3,30 @@
 @import "@fontsource/instrument-sans/500.css";
 @import "@fontsource/instrument-sans/600.css";
 @import "@fontsource/instrument-sans/700.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
 
-/* Ember: a steel instrument panel; heat colours are reserved for data. */
+/* Ember, light: paper-white workspace, graphite ink. Colour is reserved for
+   meaning: red = failed, blue = running, amber-to-red = where time went. */
 @theme {
-  --color-steel-0: #10161f;
-  --color-steel-1: #18202c;
-  --color-steel-2: #232d3c;
-  --color-steel-3: #33405a;
-  --color-ink: #d5dde8;
-  --color-mist: #8592a6;
-  --color-cool: #79a8d9;
-  --color-heat-0: #24164a;
-  --color-heat-1: #6b2370;
-  --color-heat-2: #b6353f;
-  --color-heat-3: #ea7426;
-  --color-heat-4: #ffd486;
-  --color-ok: #6fbf8e;
+  --color-steel-0: #ffffff;
+  --color-steel-1: #f6f7f9;
+  --color-steel-2: #e6e8ec;
+  --color-steel-3: #cfd4dc;
+  --color-ink: #141821;
+  --color-mist: #5f6878;
+  --color-cool: #1f5fbf;
+  --color-heat-0: #fde8c8;
+  --color-heat-1: #f9c37a;
+  --color-heat-2: #ef8a3c;
+  --color-heat-3: #d4541f;
+  --color-heat-4: #a8250f;
+  --color-ok: #1a8a55;
+  --color-fail: #c8321e;
+  --color-run: #1f5fbf;
+  --color-mark: #fff1b8;
   --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
 
 html,
@@ -46,7 +52,7 @@ body {
 }
 
 ::selection {
-  background: #6b2370;
+  background: #cfe0fb;
 }
 
 a {
@@ -71,6 +77,7 @@ a {
 .grid-table th {
   text-align: left;
   font-weight: 500;
+  font-size: 12.5px;
   color: var(--color-mist);
   padding: 6px 12px;
   border-bottom: 1px solid var(--color-steel-3);

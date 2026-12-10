@@ -73,8 +73,8 @@ export function AppPage({ path }: { path: string }) {
     <div className="max-w-[1400px]">
       <header className="mb-5">
         <div className="text-mist text-[13px] mb-1">
-          <Link to="/" className="hover:text-ink">
-            Runs
+          <Link to="/engines" className="hover:text-ink">
+            Engines
           </Link>{" "}
           / {s.id}
           {s.attempt.attempt_id ? ` / attempt ${s.attempt.attempt_id}` : ""}
@@ -105,7 +105,7 @@ export function AppPage({ path }: { path: string }) {
           <BurnStrip data={util.data} />
           <div className="flex justify-between text-[12.5px] text-mist mt-1 num">
             <span>start</span>
-            <span>Cores in use (lit) against cores allocated (dark)</span>
+            <span>Cores in use (coloured) against cores allocated (grey)</span>
             <span>{ms(util.data.summary.app_end_ms - util.data.summary.app_start_ms)}</span>
           </div>
         </section>

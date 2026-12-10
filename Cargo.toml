@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/ember-core", "crates/ember-ingest", "crates/ember-api", "crates/ember-cli"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/unikdahal/poc"
+
+[workspace.dependencies]
+ember-core = { path = "crates/ember-core" }
+ember-ingest = { path = "crates/ember-ingest" }
+ember-store = { path = "crates/ember-store" }
+ember-query = { path = "crates/ember-query" }
+ember-diagnostics = { path = "crates/ember-diagnostics" }
+ember-api = { path = "crates/ember-api" }
+anyhow = "1"
+axum = "0.8"
+chrono = "0.4"
+form_urlencoded = "1.2"
+indexmap = "2"
+itoa = "1"
+lz4_flex = "0.14"
+parking_lot = "0.13"
+percent-encoding = "2.3"
+regex = "1.13"
+ryu = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+snap = "1.1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+xxhash-rust = { version = "0.8", features = ["xxh32", "xxh3"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = "0.14"
+
+[profile.release]
+debug = 1

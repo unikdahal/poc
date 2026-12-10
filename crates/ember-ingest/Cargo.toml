@@ -1,0 +1,21 @@
+[package]
+name = "ember-ingest"
+description = "Event-log discovery on local and object storage, parallel replay, live tailing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# pure-Rust HDFS client (not covered by the test suite)
+hdfs = ["opendal/services-hdfs-native"]
+
+[dependencies]
+ember-core.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+opendal = { version = "0.60", default-features = false, features = ["blocking", "services-s3", "services-gcs", "services-azblob", "services-fs", "executors-tokio", "http-transport-reqwest-rustls"] }

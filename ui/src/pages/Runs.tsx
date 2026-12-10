@@ -118,7 +118,8 @@ function RunLine({ r }: { r: RunRow }) {
         <div className="text-mist text-[12.5px] truncate">
           {r.id}
           {r.attemptId ? ` attempt ${r.attemptId}` : ""}
-          {!r.completed && <span className="ml-2 text-heat-4">running</span>}
+          {!r.completed && !r.incomplete && <span className="ml-2 text-heat-4">running</span>}
+          {r.incomplete && <span className="ml-2 text-mist" title="The log ends without SparkListenerApplicationEnd: the driver was stopped before it could write one">ended abruptly</span>}
           {r.completed && r.status === "FAILED" && <span className="ml-2 text-heat-3">failed</span>}
         </div>
       </td>

@@ -150,7 +150,8 @@ impl HistoryProvider {
     /// at most every `cleaner.interval` (1d), delete the logs of attempts not
     /// updated for `cleaner.maxAge` (7d) and of files that are not an
     /// application log and as old; then, while there are more than
-    /// `cleaner.maxNum` logs, the completed attempts of the applications with
+    /// `cleaner.maxNum` logs, the finished attempts (completed, or whose log
+    /// ended without an end event: Spark keeps those) of the applications with
     /// the oldest attempts. This is the only time Ember writes to the log
     /// directory. Indexed data (catalog, statements, warehouse) has its own
     /// retention and stays searchable.
@@ -210,7 +211,7 @@ impl HistoryProvider {
                 if count == 0 {
                     break;
                 }
-                for a in app.attempts.iter().filter(|a| a.info.completed) {
+                for a in app.attempts.iter().filter(|a| a.finished()) {
                     if delete(&mut deleted, &a.log_path) {
                         count = count.saturating_sub(1);
                     }
@@ -356,7 +357,7 @@ impl HistoryProvider {
         for app in &apps {
             for a in &app.attempts {
                 let key = (app.id.clone(), a.info.attempt_id.clone());
-                if a.info.completed && !ix.is_indexed(&app.id, a) && !q.iter().any(|(k, _)| *k == key) {
+                if a.finished() && !ix.is_indexed(&app.id, a) && !q.iter().any(|(k, _)| *k == key) {
                     q.push_back((key, None));
                 }
             }
@@ -366,7 +367,7 @@ impl HistoryProvider {
         // (catalog row, statements) and serve that view to requests
         self.live_seen.lock().retain(|k, _| live.contains(k));
         for app in &apps {
-            for a in app.attempts.iter().filter(|a| !a.info.completed) {
+            for a in app.attempts.iter().filter(|a| !a.finished()) {
                 let key: Key = (app.id.clone(), a.info.attempt_id.clone());
                 if self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
                     continue;
@@ -426,7 +427,7 @@ impl HistoryProvider {
             let Some((key, hint)) = self.queue.lock().pop_front() else { break };
             let Some(app) = self.app_listing(&key.0) else { continue };
             let Some(a) = app.attempts.iter().find(|a| a.info.attempt_id == key.1).cloned() else { continue };
-            if !a.info.completed || ix.is_indexed(&app.id, &a) {
+            if !a.finished() || ix.is_indexed(&app.id, &a) {
                 continue;
             }
             // go through the UI cache and its per-app load lock, so a request
@@ -512,7 +513,7 @@ impl HistoryProvider {
         let (store, source, events) = self.load_store(app_id, &attempt, false)?;
         let store = Arc::new(store);
         tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
-        if attempt.info.completed && source != Source::Snapshot
+        if attempt.finished() && source != Source::Snapshot
             && let Some(ix) = &self.index
                 && !ix.is_indexed(app_id, &attempt) {
                     let mut q = self.queue.lock();
@@ -583,10 +584,10 @@ impl HistoryProvider {
         let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
         if self.tail_enabled {
             let existing = self.tails.lock().get(&key).cloned();
-            if !attempt.info.completed || existing.is_some() {
+            if !attempt.finished() || existing.is_some() {
                 let tail = match existing {
                     Some(t) if t.lock().compatible(&reader) => t,
-                    _ if attempt.info.completed => {
+                    _ if attempt.finished() => {
                         // no usable live state for a finished app: fall through
                         self.tails.lock().remove(&key);
                         return self.load_completed(&reader, attempt);
@@ -601,12 +602,18 @@ impl HistoryProvider {
                 // a new tail reads the whole log so far: that is a cold replay
                 let _slot = (st.events == 0).then(|| self.replays.acquire());
                 if let Err(e) = st.advance(&reader) {
-                    tracing::warn!("tailing {} failed: {e}", attempt.log_path);
+                    tracing::warn!("tailing {} failed (will resume from here): {e}", attempt.log_path);
+                    if attempt.finished() {
+                        // the final view must be complete: replay instead
+                        drop(st);
+                        self.tails.lock().remove(&key);
+                        return self.load_completed(&reader, attempt);
+                    }
                 }
-                let store = st.view(attempt.info.last_updated, hand_off, attempt.info.completed);
+                let store = st.view(attempt.info.last_updated, hand_off, attempt.finished());
                 let events = st.events;
                 drop(st);
-                if attempt.info.completed {
+                if attempt.finished() {
                     self.tails.lock().remove(&key);
                 }
                 return Some((store, Source::Tail, events));
@@ -638,7 +645,7 @@ impl HistoryProvider {
         let entry = cache[pos].1.clone();
         // a running app is reloaded when its log changed, as of the last
         // scan (no storage request per page view)
-        if !entry.attempt.info.completed && entry.attempt.fingerprint != attempt.fingerprint {
+        if !entry.attempt.finished() && entry.attempt.fingerprint != attempt.fingerprint {
             cache.remove(pos);
             return None;
         }

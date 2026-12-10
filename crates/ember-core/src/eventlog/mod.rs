@@ -36,13 +36,16 @@ impl From<&Entry> for LogFile {
     }
 }
 
-/// `EventLogFileWriter.codecName`
+/// `EventLogFileWriter.codecName`, limited to the codecs Spark ships. Spark
+/// takes whatever follows the last dot, so a renamed log such as
+/// `app-2026.12.10-001` names a codec "10-001" and cannot be opened; here
+/// any other extension means an uncompressed log.
 pub fn codec_name(name: &str) -> Option<String> {
     let n = name.strip_suffix(COMPACTED).unwrap_or(name);
     let n = n.strip_suffix(IN_PROGRESS).unwrap_or(n);
-    let mut parts = n.split('.');
-    parts.next();
-    parts.next_back().map(|s| s.to_string())
+    let (_, ext) = n.split_once('.')?;
+    let ext = ext.rsplit('.').next()?;
+    matches!(ext, "lz4" | "lzf" | "snappy" | "zstd").then(|| ext.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +251,24 @@ pub struct AttemptListing {
     pub file_size: u64,
     pub last_index: Option<u64>,
     pub fingerprint: (u64, i64, Option<u64>),
+    /// The log has its final name (no `.inprogress`), so it will not grow,
+    /// whether or not it ends with `SparkListenerApplicationEnd`: a driver
+    /// that was killed leaves a final log without one. Spark lists such an
+    /// attempt as incomplete forever, and so does `/api/v1`; Ember treats it
+    /// as finished internally (no live tail, snapshot, indexed).
+    pub final_log: bool,
+}
+
+impl AttemptListing {
+    /// Its log will not change: completed, or ended without an end event.
+    pub fn finished(&self) -> bool {
+        self.info.completed || self.final_log
+    }
+
+    /// Ended without `SparkListenerApplicationEnd` (a crashed driver).
+    pub fn ended_without_end_event(&self) -> bool {
+        self.final_log && !self.info.completed
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -369,6 +390,7 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
         file_size: reader.file_size_for_last_index(),
         last_index: reader.last_index(),
         fingerprint: reader.fingerprint(),
+        final_log: completed_file,
     };
     Some((id, st.name, listing))
 }
@@ -424,4 +446,19 @@ pub fn replay(reader: &EventLogReader, conf: crate::config::StatusConfig, last_u
     });
     let store = listener.finish();
     (store, ReplayStats { events: n, bytes, millis: start.elapsed().as_millis() })
+}
+
+#[cfg(test)]
+mod codec_name_tests {
+    use super::codec_name;
+
+    #[test]
+    fn known_codecs_only() {
+        assert_eq!(codec_name("app-1.zstd").as_deref(), Some("zstd"));
+        assert_eq!(codec_name("events_3_app-1.lz4.inprogress").as_deref(), Some("lz4"));
+        assert_eq!(codec_name("app-1_1.snappy.compact").as_deref(), Some("snappy"));
+        assert_eq!(codec_name("app-1"), None);
+        assert_eq!(codec_name("app-2026.12.10-001"), None, "dots in the name are not a codec");
+        assert_eq!(codec_name("app-2026.12.10-001.inprogress"), None);
+    }
 }

@@ -322,6 +322,8 @@ pub struct Incremental {
     pub raw: u64,
     /// decoded bytes of an incomplete last line, served first next time
     pub carry: Vec<u8>,
+    /// compressed bytes read from storage, reused between reads
+    pub scratch: Vec<u8>,
     failed: bool,
 }
 
@@ -331,7 +333,7 @@ impl Incremental {
         if !matches!(codec, "zstd" | "lz4" | "snappy" | "lzf") {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unsupported codec {codec}")));
         }
-        Ok(Incremental { codec: codec.to_string(), pending: vec![], zstd, raw: 0, carry: vec![], failed: false })
+        Ok(Incremental { codec: codec.to_string(), pending: vec![], zstd, raw: 0, carry: vec![], scratch: vec![], failed: false })
     }
 
     /// Decodes `input` (the next compressed bytes) into `out`. After a

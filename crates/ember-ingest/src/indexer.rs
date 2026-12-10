@@ -68,7 +68,7 @@ impl Indexer {
     }
 
     pub fn load_snapshot(&self, a: &AttemptListing) -> Option<AppStore> {
-        if !a.info.completed {
+        if !a.finished() {
             return None;
         }
         self.snapshots.load(&self.snapshot_key(a))
@@ -77,7 +77,7 @@ impl Indexer {
     pub fn is_indexed(&self, app_id: &str, a: &AttemptListing) -> bool {
         let att = a.info.attempt_id.clone().unwrap_or_default();
         self.catalog.indexed_fingerprint(app_id, &att).as_deref() == Some(fingerprint_string(a).as_str())
-            && (!a.info.completed || self.snapshots.exists(&self.snapshot_key(a)))
+            && (!a.finished() || self.snapshots.exists(&self.snapshot_key(a)))
     }
 
     /// Price profile for an app: the first catalog profile whose tag matches,
@@ -108,7 +108,8 @@ impl Indexer {
     /// attempts only update the catalog row (live counters).
     pub fn index(&self, app_id: &str, app_name: &str, a: &AttemptListing, store: &AppStore) -> anyhow::Result<Report> {
         let t = std::time::Instant::now();
-        let completed = a.info.completed;
+        // a log that ended without an end event is indexed as finished too
+        let completed = a.finished();
         let report = self.analyze(store);
         if completed {
             self.snapshots.save(&self.snapshot_key(a), store)?;
@@ -140,6 +141,7 @@ impl Indexer {
             name: app_name.to_string(),
             spark_user: a.info.spark_user.clone(),
             usd_per_core_ms: if allocated > 0.0 { report.cost.total_usd / allocated } else { 0.0 },
+            acls: ember_core::acl::AppAcls::of(store, &a.info.spark_user),
         };
         // statements are taken from the store (it may stay cached) and put
         // back if writing fails, so the next attempt has them
@@ -157,7 +159,14 @@ impl Indexer {
         let tot = |k: &str| report.totals.get(k).copied().unwrap_or(0.0);
         // A failed job does not make the application fail (Spark keeps no
         // app-level outcome in the log), so the status is only running/completed.
-        let status = if completed { "COMPLETED" } else { "RUNNING" };
+        let status = if a.info.completed {
+            "COMPLETED"
+        } else if a.ended_without_end_event() {
+            // the driver stopped without SparkListenerApplicationEnd
+            "INCOMPLETE"
+        } else {
+            "RUNNING"
+        };
         let row = AppRow {
             app_id: app_id.to_string(),
             attempt_id: att.clone(),
@@ -167,8 +176,8 @@ impl Indexer {
             spark_user: a.info.spark_user.clone(),
             status: status.into(),
             start_time_ms: a.info.start_time,
-            end_time_ms: completed.then_some(a.info.end_time),
-            duration_ms: completed.then_some(a.info.duration),
+            end_time_ms: a.info.completed.then_some(a.info.end_time),
+            duration_ms: a.info.completed.then_some(a.info.duration),
             last_updated_ms: a.info.last_updated,
             log_path: a.log_path.clone(),
             log_fingerprint: fingerprint_string(a),
@@ -236,7 +245,7 @@ impl Indexer {
     /// recently used ones over `ember.snapshots.maxDiskUsage` (default: Spark's
     /// `spark.history.store.maxDiskUsage`, 10g).
     pub fn gc(&self, listed: &[AttemptListing]) {
-        let keep: std::collections::HashSet<String> = listed.iter().filter(|a| a.info.completed).map(|a| self.snapshot_key(a)).collect();
+        let keep: std::collections::HashSet<String> = listed.iter().filter(|a| a.finished()).map(|a| self.snapshot_key(a)).collect();
         let (n, bytes) = self.snapshots.gc(&keep, self.snapshot_quota);
         if n > 0 {
             tracing::info!("deleted {n} snapshots ({:.1} MiB)", bytes as f64 / 1048576.0);

@@ -54,7 +54,7 @@ fn main() {
                 ..Default::default()
             });
         }
-        qs.write_engine(&Engine { app_id: format!("spark-{e:032x}"), attempt_id: None, name: "org.apache.kyuubi.engine.spark.SparkSQLEngine".into(), spark_user: "livy".into(), usd_per_core_ms: 1e-8 }, &ss).unwrap();
+        qs.write_engine(&Engine { app_id: format!("spark-{e:032x}"), attempt_id: None, name: "org.apache.kyuubi.engine.spark.SparkSQLEngine".into(), spark_user: "livy".into(), usd_per_core_ms: 1e-8, acls: Default::default() }, &ss).unwrap();
     }
     let (_, parts, bytes) = qs.stats().unwrap();
     println!("wrote {n} statements ({:.0} MiB of SQL) to {parts} parts, {:.0} MiB on disk, in {:.1} s", total_sql as f64 / 1048576.0, bytes as f64 / 1048576.0, t.elapsed().as_secs_f64());

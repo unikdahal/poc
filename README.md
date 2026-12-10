@@ -125,6 +125,7 @@ What changes for a non-admin:
 - `/api/v1/applications` stays unfiltered, as in Spark.
 - Everything under one application answers 403, with Spark's message.
 - Ember's own lists and statement search show only visible runs.
+- Each engine's ACLs are stored with its statements, so the statements stay private after the engine's log is deleted. Without stored ACLs, a statement is shown only to admins. Statement files written before this change have none, until the engine is indexed again.
 - The SQL console and the table and pipeline catalogues are for admins, since they span every application.
 
 ## What is verified, and how
@@ -383,6 +384,8 @@ labels, YARN tags).
   metrics for failed tasks. A flattened table cannot reproduce these. The
   warehouse and DataFusion power `/v2/sql` instead.
 - **`/api/v1/version` stays `4.0.1`**, because clients compare versions.
+- **Only Spark's codec extensions mark a compressed log.** These are `.lz4`, `.lzf`, `.snappy` and `.zstd`. Spark takes whatever follows the last dot, so a renamed log such as `app-2026.12.10-001` cannot be opened there. Ember reads it as uncompressed.
+- **A log with its final name but no application end event is finished.** This happens when the driver is killed. `/api/v1` still reports it as incomplete, as Spark does. Internally Ember replays it once, snapshots and indexes it, and keeps no live state. The UI says it ended abruptly. The cleaner's `maxNum` policy may delete it, while Spark keeps it.
 - **Warehouse layout is `<table>/date=/app_id=/attempt=/data.parquet`.** The
   partition directories have to be innermost for hive-style discovery.
 - **Not built yet:**
@@ -396,8 +399,9 @@ labels, YARN tags).
 ## Known limits
 
 - **The warehouse is not compacted.** Each attempt writes its own small
-  Parquet files per table, so listing cost in the SQL console grows with the
-  number of runs kept.
+  Parquet files per table, so the SQL console's file listing grows with the
+  number of runs kept. Table schemas are inferred once, so a new session
+  reads no Parquet footers.
 - **Statements that fail before running need Kyuubi's events.** A
   statement that fails analysis never starts a SQL execution, so Spark logs
   nothing for it. Only Kyuubi's operation events record it. Statements that

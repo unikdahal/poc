@@ -60,13 +60,17 @@ impl Access {
     }
 }
 
-/// What one viewer may see, with per-request memo of attempt decisions.
+/// (app id, attempt id)
+type Attempt = (String, Option<String>);
+
+/// What one viewer may see, with per-request memo of attempt decisions
+/// (`None`: the attempt is not listed).
 pub struct Scope {
     p: Arc<HistoryProvider>,
     policy: Policy,
     pub viewer: Viewer,
     admin: bool,
-    memo: RefCell<HashMap<(String, Option<String>), bool>>,
+    memo: RefCell<HashMap<Attempt, Option<bool>>>,
 }
 
 impl Scope {
@@ -88,33 +92,42 @@ impl Scope {
         self.viewer.user.as_deref().unwrap_or("")
     }
 
-    /// May the viewer see this attempt? `attempt: None` is the app's latest
-    /// attempt. Unknown apps are "visible": the handler answers 404.
-    pub fn can_view(&self, app_id: &str, attempt: Option<&str>) -> bool {
-        if self.admin {
-            return true;
-        }
+    /// The decision for a listed attempt (`attempt: None`: its latest);
+    /// `None` when the app is not listed, so its ACLs are unknown.
+    fn listed_decision(&self, app_id: &str, attempt: Option<&str>) -> Option<bool> {
         let key = (app_id.to_string(), attempt.map(String::from));
         if let Some(v) = self.memo.borrow().get(&key) {
             return *v;
         }
-        let v = match self.p.app_acls(app_id, attempt) {
-            Some(acls) => self.policy.can_view(&self.viewer, &acls),
-            None => true,
-        };
+        let v = self.p.app_acls(app_id, attempt).map(|acls| self.policy.can_view(&self.viewer, &acls));
         self.memo.borrow_mut().insert(key, v);
         v
     }
 
-    /// As `can_view`, using a catalog row's stored ACLs when there are some.
-    pub fn can_view_row(&self, app_id: &str, attempt_id: &str, view_acls: Option<&str>) -> bool {
+    /// For a request the router resolves through the application listing:
+    /// an app that is not listed is let through, and its handler answers
+    /// 404 (as Spark does), having nothing to show.
+    pub fn can_view(&self, app_id: &str, attempt: Option<&str>) -> bool {
+        self.admin || self.listed_decision(app_id, attempt).unwrap_or(true)
+    }
+
+    /// For data that outlives the listing (statements, catalog rows): the
+    /// ACLs stored with the data decide; without them, the attempt's
+    /// current ACLs if it is still listed; otherwise no (fail closed).
+    pub fn can_view_data(&self, app_id: &str, attempt: Option<&str>, stored: Option<&AppAcls>) -> bool {
         if self.admin {
             return true;
         }
-        match view_acls.and_then(AppAcls::from_json) {
-            Some(acls) => self.policy.can_view(&self.viewer, &acls),
-            None => self.can_view(app_id, (!attempt_id.is_empty()).then_some(attempt_id)),
+        match stored {
+            Some(acls) => self.policy.can_view(&self.viewer, acls),
+            None => self.listed_decision(app_id, attempt).unwrap_or(false),
         }
+    }
+
+    /// `can_view_data` for a catalog row (`view_acls` is JSON).
+    pub fn can_view_row(&self, app_id: &str, attempt_id: &str, view_acls: Option<&str>) -> bool {
+        let acls = view_acls.and_then(AppAcls::from_json);
+        self.can_view_data(app_id, (!attempt_id.is_empty()).then_some(attempt_id), acls.as_ref())
     }
 
     /// For lists of every application: an attempt not yet indexed is shown
@@ -127,7 +140,7 @@ impl Scope {
             Some(acls) => self.policy.can_view(&self.viewer, &acls),
             None => {
                 let key = (app_id.to_string(), (!attempt_id.is_empty()).then(|| attempt_id.to_string()));
-                self.memo.borrow().get(&key).copied().unwrap_or_else(|| self.user() == owner)
+                self.memo.borrow().get(&key).copied().flatten().unwrap_or_else(|| self.user() == owner)
             }
         }
     }
@@ -138,7 +151,11 @@ impl Scope {
             return None;
         }
         let path = path.strip_prefix("/classic").filter(|r| r.is_empty() || r.starts_with('/')).unwrap_or(path);
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        // decoded as the handlers decode them, so the id checked here is the
+        // id served (`app%2D1` is `app-1`)
+        let decoded: Vec<String> =
+            path.split('/').filter(|s| !s.is_empty()).map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
+        let segs: Vec<&str> = decoded.iter().map(String::as_str).collect();
         let attempt_of = |id: &str, next: Option<&&str>| -> Option<String> {
             let next = next?;
             self.p.app_listing(id)?.attempts.iter().find_map(|a| a.info.attempt_id.clone().filter(|x| x == next))

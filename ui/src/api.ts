@@ -13,6 +13,8 @@ export interface RunRow {
   lastUpdated: number;
   duration: number;
   completed: boolean;
+  /** the log is final but has no end event (the driver was killed) */
+  incomplete?: boolean;
   sparkVersion: string;
   indexed: boolean;
   status: string;
@@ -99,6 +101,7 @@ export interface Summary {
     completed: boolean;
     app_spark_version: string;
   };
+  incomplete?: boolean;
   source: "replay" | "snapshot" | "tail";
   loadMillis: number;
   window: { start: number; end: number };

@@ -5,14 +5,16 @@
 //! `app_id` and `attempt`. DDL, DML and other statements are rejected; a row
 //! limit and a timeout bound every query. All queries share one fair-spill
 //! memory pool, at most `MAX_CONCURRENT` run at once, and the session (table
-//! registration, schema inference) is reused until the warehouse changes.
+//! registration) is reused until the warehouse changes. Each table's schema
+//! is inferred once: the warehouse writes every file of a table with the
+//! same schema, so a new session reads no Parquet footers.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::json::ArrayWriter;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
@@ -31,6 +33,8 @@ pub struct QueryEngine {
     pool: Arc<FairSpillPool>,
     /// the session for one warehouse generation
     session: tokio::sync::Mutex<Option<(u64, SessionContext)>>,
+    /// file schema of each table, inferred the first time it is seen
+    schemas: std::sync::Mutex<std::collections::HashMap<&'static str, SchemaRef>>,
     slots: tokio::sync::Semaphore,
 }
 
@@ -49,6 +53,7 @@ impl QueryEngine {
             root: root.into(),
             pool: Arc::new(FairSpillPool::new(memory_mb << 20)),
             session: tokio::sync::Mutex::new(None),
+            schemas: Default::default(),
             slots: tokio::sync::Semaphore::new(MAX_CONCURRENT),
         }
     }
@@ -87,7 +92,18 @@ impl QueryEngine {
                     ("app_id".to_string(), DataType::Utf8),
                     ("attempt".to_string(), DataType::Utf8),
                 ]);
-            let cfg = ListingTableConfig::new(url).with_listing_options(opts).infer_schema(&ctx.state()).await?;
+            let cfg = ListingTableConfig::new(url).with_listing_options(opts);
+            let known = self.schemas.lock().unwrap_or_else(|e| e.into_inner()).get(t).cloned();
+            let cfg = match known {
+                Some(schema) => cfg.with_schema(schema),
+                None => {
+                    let cfg = cfg.infer_schema(&ctx.state()).await?;
+                    if let Some(s) = &cfg.file_schema {
+                        self.schemas.lock().unwrap_or_else(|e| e.into_inner()).insert(t, s.clone());
+                    }
+                    cfg
+                }
+            };
             ctx.register_table(t, Arc::new(ListingTable::try_new(cfg)?))?;
         }
         Ok(ctx)
@@ -157,4 +173,31 @@ fn has_table(root: &Path, table: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later session does not read footers: a file that cannot be read
+    /// does not stop it from being built (a query touching it still fails).
+    #[tokio::test]
+    async fn schemas_are_inferred_once() {
+        let root = std::env::temp_dir().join(format!("ember-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let part = root.join("jobs/date=2026-12-10/app_id=a/attempt=_");
+        std::fs::create_dir_all(&part).unwrap();
+        let ctx = SessionContext::new();
+        let file = part.join("data.parquet");
+        ctx.sql("SELECT 1 AS job_id, 'x' AS name").await.unwrap().write_parquet(file.to_str().unwrap(), Default::default(), None).await.unwrap();
+        let q = QueryEngine::new(&root, 64);
+        let r = q.query("SELECT count(*) AS n FROM jobs", 10, Duration::from_secs(10), 1).await.unwrap();
+        assert_eq!(r.rows[0]["n"], 1);
+        let bad = root.join("jobs/date=2026-12-11/app_id=b/attempt=_");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("data.parquet"), b"not parquet").unwrap();
+        let cols = q.schema(2).await.expect("generation 2 builds from the known schema");
+        assert!(cols.iter().any(|(t, c)| t == "jobs" && c.iter().any(|(n, _)| n == "name")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

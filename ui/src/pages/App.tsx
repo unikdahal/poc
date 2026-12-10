@@ -49,7 +49,7 @@ export function AppPage({ path }: { path: string }) {
     if (classic) window.location.replace(withBase(`/classic/history/${appBase(id, attempt)}/${classic}/`));
   }, [classic, id, attempt]);
   const summary = useLoad(() => api.summary(id, attempt), [id, attempt], undefined);
-  const running = summary.data && !summary.data.attempt.completed;
+  const running = summary.data && !summary.data.attempt.completed && !summary.data.incomplete;
   const diag = useLoad(() => api.diagnostics(id, attempt), [id, attempt], running ? 10_000 : undefined);
   const util = useLoad(() => api.utilization(id, attempt), [id, attempt], running ? 10_000 : undefined);
   const [focusStage, setFocusStage] = useState<string | null>(null);
@@ -86,7 +86,8 @@ export function AppPage({ path }: { path: string }) {
           <h1 className="text-[30px] font-semibold tracking-tight leading-tight">{s.name}</h1>
           <span className="text-mist">
             {s.attempt.spark_user}, started {when(s.attempt.start_time)}, Spark {s.attempt.app_spark_version}
-            {!s.attempt.completed && <span className="ml-2 text-heat-4">still running</span>}
+            {!s.attempt.completed && !s.incomplete && <span className="ml-2 text-heat-4">still running</span>}
+            {s.incomplete && <span className="ml-2 text-mist">ended abruptly: the log has no application end event</span>}
           </span>
         </div>
       </header>

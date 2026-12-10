@@ -150,3 +150,44 @@ async fn proxy_base_prefixes_what_the_server_emits() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Statements are authorized on the ACLs stored with them: an encoded id
+/// reaches the same check, and deleting the engine's log keeps them private.
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_stay_private() {
+    let dir = std::env::temp_dir().join(format!("ember-access-sql-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    let src = std::fs::read_to_string(format!("{FIXTURES}/app-fixture-join-smj")).unwrap();
+    std::fs::write(dir.join("logs/app-sqlpriv"), src.replace("app-fixture-join-smj", "app-sqlpriv")).unwrap();
+    let p = provider(&dir, &[], true);
+
+    let (_, body, _) = get(&p, "/v2/queries?from=1796390000000&to=1796476400000", Some("etl"), None).await;
+    let hits: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let key = hits["hits"][0]["key"].as_str().expect("the fixture has a statement").to_string();
+    let detail = |app: &str| format!("/v2/queries/{app}/_/{key}");
+    let search = "/v2/queries?from=1796390000000&to=1796476400000";
+    let matched = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["matched"].as_u64().unwrap();
+
+    assert_eq!(get(&p, &detail("app-sqlpriv"), Some("etl"), None).await.0, StatusCode::OK, "owner");
+    assert_eq!(get(&p, &detail("app-sqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(&p, &detail("app%2Dsqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN, "percent-encoded id");
+    assert_eq!(matched(&get(&p, search, Some("bob"), None).await.1), 0);
+
+    // the cleaner (or anyone) deletes the log: the statements stay searchable
+    // for their retention, and stay private
+    std::fs::remove_file(dir.join("logs/app-sqlpriv")).unwrap();
+    p.scan();
+    assert!(p.app_listing("app-sqlpriv").is_none());
+    assert_eq!(get(&p, &detail("app-sqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(&p, &detail("app%2Dsqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(matched(&get(&p, search, Some("bob"), None).await.1), 0);
+    let fp = hits["hits"][0]["fingerprint"].as_str().unwrap();
+    let (_, runs, _) = get(&p, &format!("/v2/query-runs/{fp}?around=1796400000000"), Some("bob"), None).await;
+    assert!(!runs.contains("app-sqlpriv"), "{runs}");
+    // its owner and the admins still see them
+    assert_eq!(get(&p, &detail("app-sqlpriv"), Some("etl"), None).await.0, StatusCode::OK);
+    assert_eq!(get(&p, &detail("app-sqlpriv"), Some("root"), None).await.0, StatusCode::OK);
+    assert!(matched(&get(&p, search, Some("etl"), None).await.1) > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

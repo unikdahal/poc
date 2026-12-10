@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ember_core::acl::AppAcls;
 use ember_core::status::queries::{Statement, fingerprint};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,11 @@ use serde::{Deserialize, Serialize};
 pub const MAX_RANGE_MS: i64 = 24 * 3_600_000;
 const BLOCK_BYTES: usize = 2 << 20;
 const BLOOM_BITS: usize = 1 << 18;
-const MAGIC: &[u8; 4] = b"EMQ3";
+const MAGIC: &[u8; 4] = b"EMQ4";
+/// The previous format: the same layout without the engine's ACLs. Still
+/// read; its statements are shown to history admins and to viewers of an
+/// engine whose log is still listed, until the engine is indexed again.
+const MAGIC_V3: &[u8; 4] = b"EMQ3";
 /// Characters of SQL kept with each statement's metadata for list views
 /// (two lines of a list row); the full text stays in the compressed blocks.
 const HEAD_CHARS: usize = 200;
@@ -36,6 +41,10 @@ const HEAD_CHARS: usize = 200;
 pub const DEFAULT_CACHE_BYTES: usize = 256 << 20;
 /// Default histogram bucket: 15 minutes.
 pub const DEFAULT_BIN_MS: i64 = 900_000;
+
+/// Whether a viewer may see an engine's statements: `(app_id, attempt_id,
+/// the ACLs stored with them)`.
+pub type Visible<'a> = dyn Fn(&str, Option<&str>, Option<&AppAcls>) -> bool + 'a;
 
 /// What a search returns per statement (everything but the full text).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +86,10 @@ pub struct Row {
     pub cost_usd: f64,
     /// first characters of the SQL, for list views
     pub sql_head: String,
+    /// who the engine's own settings let see it (from the part; not
+    /// serialized with the row)
+    #[serde(skip)]
+    pub acls: Option<Arc<AppAcls>>,
     #[serde(skip)]
     block: u32,
     #[serde(skip)]
@@ -97,8 +110,13 @@ struct Block {
 struct PartMeta {
     rows: Vec<RowDisk>,
     blocks: Vec<Block>,
+    /// the engine's ACLs (a part holds one engine); `None` in EMQ3 parts
+    #[serde(default)]
+    acls: Option<AppAcls>,
     #[serde(skip)]
     data_start: u64,
+    #[serde(skip)]
+    shared_acls: Option<Arc<AppAcls>>,
 }
 
 /// On-disk row: `Row` plus its text location.
@@ -119,6 +137,9 @@ pub struct Engine {
     pub spark_user: String,
     /// engine cost per allocated core-millisecond (0 when unknown)
     pub usd_per_core_ms: f64,
+    /// who may see the engine's statements, kept with them so access
+    /// control still holds after the engine's log is deleted
+    pub acls: AppAcls,
 }
 
 // ------------------------------------------------------------------ text
@@ -481,8 +502,13 @@ impl QueryStore {
     /// Rewrites several parts of one engine and day as one.
     fn merge_parts(&self, parts: &[PathBuf], to: &Path) -> anyhow::Result<()> {
         let mut rows: Vec<(Row, String)> = vec![];
+        let mut acls = None;
         for p in parts {
             let meta = self.meta(p)?;
+            // the newest batch has the engine's current ACLs
+            if meta.acls.is_some() {
+                acls = meta.acls.clone();
+            }
             let mut blocks: HashMap<u32, Vec<u8>> = HashMap::new();
             for r in &meta.rows {
                 if let std::collections::hash_map::Entry::Vacant(v) = blocks.entry(r.block) {
@@ -493,7 +519,7 @@ impl QueryStore {
             }
         }
         rows.sort_by_key(|(r, _)| r.submitted);
-        write_rows(to, rows)?;
+        write_rows(to, rows, acls)?;
         for p in parts {
             if p != to {
                 self.remove_part(p)?;
@@ -536,12 +562,13 @@ impl QueryStore {
         let mut f = std::fs::File::open(p)?;
         let mut hdr = [0u8; 12];
         f.read_exact(&mut hdr)?;
-        anyhow::ensure!(&hdr[0..4] == MAGIC, "not a statement part (or an older format): {}", p.display());
+        anyhow::ensure!(&hdr[0..4] == MAGIC || &hdr[0..4] == MAGIC_V3, "not a statement part (or an older format): {}", p.display());
         let mlen = u64::from_le_bytes(hdr[4..12].try_into()?) as usize;
         let mut mb = vec![0u8; mlen];
         f.read_exact(&mut mb)?;
         let mut meta: PartMeta = rmp_serde::from_slice(&zstd::decode_all(&mb[..])?)?;
         meta.data_start = 12 + mlen as u64;
+        meta.shared_acls = meta.acls.clone().map(Arc::new);
         let meta = Arc::new(meta);
         self.cache.lock().put(p.to_path_buf(), stamp, md.len(), meta.clone());
         Ok(meta)
@@ -584,12 +611,13 @@ impl QueryStore {
 
     /// Search statements submitted in `[from, to)`, at most 24 hours wide.
     pub fn search(&self, q: &Search) -> anyhow::Result<SearchResult> {
-        self.search_visible(q, &|_, _| true)
+        self.search_visible(q, &|_, _, _| true)
     }
 
     /// `search` over the engines `visible(app_id, attempt_id)` lets through
     /// (access control): the others' statements are not counted either.
-    pub fn search_visible(&self, q: &Search, visible: &dyn Fn(&str, Option<&str>) -> bool) -> anyhow::Result<SearchResult> {
+    /// `search` limited to the engines `visible` lets through.
+    pub fn search_visible(&self, q: &Search, visible: &Visible<'_>) -> anyhow::Result<SearchResult> {
         let t0 = Instant::now();
         anyhow::ensure!(q.to > q.from, "the time range is empty");
         anyhow::ensure!(q.to - q.from <= MAX_RANGE_MS, "the time range is limited to 24 hours");
@@ -613,7 +641,7 @@ impl QueryStore {
                 }
             })
             // a part holds one engine's statements
-            .filter(|(_, m)| m.rows.first().is_none_or(|r| visible(&r.row.app_id, r.row.attempt_id.as_deref())))
+            .filter(|(_, m)| m.rows.first().is_none_or(|r| visible(&r.row.app_id, r.row.attempt_id.as_deref(), m.acls.as_ref())))
             .collect();
         let key_of = |r: &Row| -> i64 {
             match sort.as_str() {
@@ -782,7 +810,7 @@ impl QueryStore {
         }
         all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
         all.truncate(limit);
-        let hits = all.into_iter().map(|(_, pi, ri, sn)| Hit { row: hydrate(&metas[pi].1.rows[ri]), snippet: sn }).collect();
+        let hits = all.into_iter().map(|(_, pi, ri, sn)| Hit { row: hydrate(&metas[pi].1, &metas[pi].1.rows[ri]), snippet: sn }).collect();
         let top = |m: HashMap<String, usize>| {
             let mut v: Vec<(String, usize)> = m.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -815,10 +843,11 @@ impl QueryStore {
             files.sort_by_key(|p| p.to_string_lossy().ends_with("+open.emq"));
             for p in files {
                 let meta = self.meta(&p)?;
-                if let Some(r) = meta.rows.iter().find(|r| r.row.key == key) {
+                // file names are sanitized ids, which can collide: match the real id
+                if let Some(r) = meta.rows.iter().find(|r| r.row.key == key && r.row.app_id == app_id && r.row.attempt_id.as_deref() == attempt) {
                     let raw = Self::read_block(&p, &meta, &meta.blocks[r.block as usize])?;
                     let text = String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).to_string();
-                    return Ok(Some((hydrate(r), text)));
+                    return Ok(Some((hydrate(&meta, r), text)));
                 }
             }
         }
@@ -849,7 +878,7 @@ impl QueryStore {
             if let Ok(rd) = std::fs::read_dir(self.root.join(d)) {
                 for e in rd.flatten() {
                     if let Ok(m) = self.meta(&e.path()) {
-                        out.extend(m.rows.iter().filter(|r| r.row.fingerprint == fp).map(hydrate));
+                        out.extend(m.rows.iter().filter(|r| r.row.fingerprint == fp).map(|r| hydrate(&m, r)));
                     }
                 }
             }
@@ -876,8 +905,9 @@ impl QueryStore {
     }
 }
 
-fn hydrate(r: &RowDisk) -> Row {
+fn hydrate(meta: &PartMeta, r: &RowDisk) -> Row {
     let mut x = r.row.clone();
+    x.acls = meta.shared_acls.clone();
     x.block = r.block;
     x.off = r.off;
     x.len = r.len;
@@ -990,6 +1020,7 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
         sql_len: s.sql.len(),
         cost_usd: s.run_time_ms as f64 * engine.usd_per_core_ms,
         sql_head: head(&s.sql),
+        acls: None,
         block: 0,
         off: 0,
         len: 0,
@@ -997,12 +1028,12 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
 }
 
 fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result<()> {
-    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.clone())).collect())
+    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.clone())).collect(), Some(engine.acls.clone()))
 }
 
 /// Writes a part: metadata for every row, then the SQL in zstd blocks of
 /// about `BLOCK_BYTES`, each with a Bloom filter of its trigrams.
-fn write_rows(path: &Path, items: Vec<(Row, String)>) -> anyhow::Result<()> {
+fn write_rows(path: &Path, items: Vec<(Row, String)>, acls: Option<AppAcls>) -> anyhow::Result<()> {
     let mut rows = vec![];
     let mut blocks: Vec<Block> = vec![];
     let mut data: Vec<u8> = vec![];
@@ -1028,7 +1059,7 @@ fn write_rows(path: &Path, items: Vec<(Row, String)>) -> anyhow::Result<()> {
     }
     flush(&mut cur, &mut blocks, &mut data)?;
     // block offsets are relative to the data section, which follows the header
-    let encoded = zstd::encode_all(&rmp_serde::to_vec(&PartMeta { rows, blocks, data_start: 0 })?[..], 3)?;
+    let encoded = zstd::encode_all(&rmp_serde::to_vec(&PartMeta { rows, blocks, acls, data_start: 0, shared_acls: None })?[..], 3)?;
     let tmp = path.with_extension("emq.tmp");
     {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -1087,11 +1118,51 @@ mod tests {
     }
 
     #[test]
+    fn acls_travel_with_statements() {
+        let dir = std::env::temp_dir().join(format!("emq-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qs = QueryStore::new(&dir).unwrap();
+        let t = 1_796_900_000_000i64;
+        let acls = AppAcls { users: vec!["etl".into(), "bob".into()], groups: vec![] };
+        let eng = Engine { app_id: "app:1".into(), attempt_id: None, name: "x".into(), spark_user: "etl".into(), usd_per_core_ms: 0.0, acls: acls.clone() };
+        qs.write_engine(&eng, &[st("k", t, "SELECT secret", "etl")]).unwrap();
+        // closed batches merged later keep them too
+        for i in 0..=MAX_CLOSED_PARTS {
+            qs.append_closed(&eng, &[st(&format!("c{i}"), t + 1 + i as i64, "SELECT 1", "etl")]).unwrap();
+        }
+        let (row, _) = qs.get("app:1", None, "c3").unwrap().unwrap();
+        assert_eq!(row.acls.as_deref(), Some(&acls));
+        // `app_1` sanitizes to the same file name: it must not find app:1's rows
+        assert!(qs.get("app_1", None, "k").unwrap().is_none());
+        let seen = std::cell::RefCell::new(vec![]);
+        qs.search_visible(&Search { from: t, to: t + MAX_RANGE_MS, ..Default::default() }, &|a, _, acl| {
+            seen.borrow_mut().push((a.to_string(), acl.cloned()));
+            false
+        })
+        .unwrap();
+        assert!(seen.borrow().iter().all(|(a, acl)| a == "app:1" && acl.as_ref() == Some(&acls)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_parts_written_before_acls() {
+        // EMQ3 metadata: rows and blocks only
+        #[derive(Serialize)]
+        struct V3 {
+            rows: Vec<RowDisk>,
+            blocks: Vec<Block>,
+        }
+        let bytes = rmp_serde::to_vec(&V3 { rows: vec![], blocks: vec![] }).unwrap();
+        let m: PartMeta = rmp_serde::from_slice(&bytes).unwrap();
+        assert!(m.acls.is_none());
+    }
+
+    #[test]
     fn running_engine_appends_merges_and_replaces() {
         let dir = std::env::temp_dir().join(format!("emq-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let qs = QueryStore::new(&dir).unwrap();
-        let eng = Engine { app_id: "spark-live".into(), attempt_id: None, name: "Kyuubi".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0 };
+        let eng = Engine { app_id: "spark-live".into(), attempt_id: None, name: "Kyuubi".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0, acls: Default::default() };
         let t = 1_796_900_000_000i64;
         let day = Search { from: t, to: t + MAX_RANGE_MS, ..Default::default() };
         // 20 refreshes, each handing off 5 statements; one statement stays open
@@ -1140,7 +1211,7 @@ mod tests {
         let qs = QueryStore::new(&dir).unwrap().with_cache_bytes(1_500_000); // about two of these parts
         let t = 1_796_900_000_000i64;
         for e in 0..6 {
-            let eng = Engine { app_id: format!("spark-{e}"), attempt_id: None, name: "x".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0 };
+            let eng = Engine { app_id: format!("spark-{e}"), attempt_id: None, name: "x".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0, acls: Default::default() };
             let ss: Vec<Statement> = (0..1000).map(|i| st(&format!("s{i}"), t + i * 1000, &format!("SELECT {i} FROM t{e}"), "asha")).collect();
             qs.write_engine(&eng, &ss).unwrap();
         }
@@ -1162,7 +1233,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let qs = QueryStore::new(&dir).unwrap();
         let t = 1_796_900_000_000i64;
-        let e = Engine { app_id: "spark-abc".into(), attempt_id: None, name: "Kyuubi".into(), spark_user: "livy".into(), usd_per_core_ms: 1e-8 };
+        let e = Engine { app_id: "spark-abc".into(), attempt_id: None, name: "Kyuubi".into(), spark_user: "livy".into(), usd_per_core_ms: 1e-8, acls: Default::default() };
         let mut ss = vec![];
         for i in 0..5000 {
             ss.push(st(&format!("s{i}"), t + i * 1000, &format!("SELECT customer_id, SUM(amount)\n FROM sales.orders WHERE id = {i} GROUP BY 1"), if i % 2 == 0 { "asha" } else { "vikram" }));

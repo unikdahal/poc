@@ -243,8 +243,10 @@ fn uuid_free(s: &str) -> String {
                 continue 'outer;
             }
         }
-        out.push(b[i] as char);
-        i += 1;
+        // UUIDs are ASCII, so `i` is always on a character boundary here
+        let ch = s[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -536,6 +538,13 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_keeps_non_ascii_names() {
+        assert_eq!(pipeline_fingerprint("ventes café 2026-12-01"), "ventes café #");
+        assert_eq!(pipeline_fingerprint("日次集計_2026-12-01"), "日次集計_#");
+        assert_eq!(pipeline_fingerprint("load 🚚 9a7b5c3d-0000-4000-8000-000000000002"), "load 🚚 #");
+    }
 
     #[test]
     fn fingerprints_group_runs() {

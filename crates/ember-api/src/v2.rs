@@ -67,7 +67,7 @@ pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) ->
         ["diff"] => run_diff(p, q),
         ["cost-profiles"] => cost_profiles(p),
         ["queries"] => queries_search(p, q, scope),
-        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan") != Some("false")),
+        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan") != Some("false"), scope),
         ["query-runs", fp] => query_runs(p, &decode(fp), q, scope),
         _ => Err(nf(format!("no such resource: /v2{path}"))),
     };
@@ -157,6 +157,8 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
                 "lastUpdated": a.last_updated,
                 "duration": if a.completed { a.duration } else { ember_core::util::now_ms() - a.start_time },
                 "completed": a.completed,
+                // the log is final but has no end event (the driver was killed)
+                "incomplete": row.is_some_and(|r| r.status == "INCOMPLETE"),
                 "sparkVersion": a.app_spark_version,
                 "indexed": row.is_some(),
                 "status": row.map(|r| r.status.clone()).unwrap_or_else(|| if a.completed { "COMPLETED".into() } else { "RUNNING".into() }),
@@ -235,6 +237,7 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
         "id": ui.app_id,
         "name": ui.app_name,
         "attempt": ui.attempt.info,
+        "incomplete": ui.attempt.ended_without_end_event(),
         "source": ui.source,
         "loadMillis": ui.replay_millis,
         "window": {"start": s, "end": e},
@@ -266,7 +269,7 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope) -> R {
     // may belong to someone this viewer cannot see
     let prev = &v["previousRun"];
     if let Some(prev_id) = prev["appId"].as_str()
-        && !scope.can_view(prev_id, prev["attemptId"].as_str().filter(|a| !a.is_empty()))
+        && !scope.can_view_data(prev_id, prev["attemptId"].as_str().filter(|a| !a.is_empty()), None)
     {
         let mut v = v.clone();
         v["previousRun"] = Value::Null;
@@ -625,7 +628,7 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
         limit,
         bin_ms: q_i64(q, "binMs")?,
     };
-    let r = ix.queries.search_visible(&search, &|app, attempt| scope.can_view(app, attempt)).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
+    let r = ix.queries.search_visible(&search, &|app, attempt, acls| scope.can_view_data(app, attempt, acls)).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
     Ok(json(&serde_json::to_value(&r).unwrap_or(Value::Null)))
 }
 
@@ -633,7 +636,7 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
 /// with its full SQL and, when the engine's log is still there, the plan of
 /// its longest SQL execution (skipped with `plan=false`: loading a plan can
 /// mean replaying the engine's log).
-fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, with_plan: bool) -> R {
+fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, with_plan: bool, scope: &Scope) -> R {
     let ix = index(p)?;
     let attempt = (attempt != "_").then_some(attempt);
     let (row, sql) = ix
@@ -641,6 +644,11 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, w
         .get(app, attempt, key)
         .map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| nf(format!("no statement {key} on engine {app}")))?;
+    // decided on the statement found, with the ACLs stored beside it: its
+    // engine's log may be gone, and then nothing else knows who may see it
+    if !scope.can_view_data(&row.app_id, row.attempt_id.as_deref(), row.acls.as_deref()) {
+        return Err(V2Error(StatusCode::FORBIDDEN, format!("user \"{}\" is not authorized", scope.viewer.user.as_deref().unwrap_or(""))));
+    }
     let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
     v["sql"] = Value::String(sql);
     let (mut plan, mut note) = (Value::Null, Value::Null);
@@ -675,6 +683,6 @@ fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query, scope: &Scope) -> R
     let around = q_i64(q, "around")?.unwrap_or_else(ember_core::util::now_ms);
     let limit = q_first(q, "limit").and_then(|s| s.parse().ok()).unwrap_or(60usize).clamp(1, 500);
     let mut runs = ix.queries.runs(fp, around, limit).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    runs.retain(|r| scope.can_view(&r.app_id, r.attempt_id.as_deref()));
+    runs.retain(|r| scope.can_view_data(&r.app_id, r.attempt_id.as_deref(), r.acls.as_deref()));
     Ok(json(&json!({ "fingerprint": fp, "runs": runs })))
 }

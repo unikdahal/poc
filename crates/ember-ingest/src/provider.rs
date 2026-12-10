@@ -1,8 +1,10 @@
 //! Application listing and loaded-UI cache (port of `FsHistoryProvider` and
-//! `ApplicationCache` for local file systems).
+//! `ApplicationCache`), plus Ember's additions: replay snapshots, incremental
+//! tailing of running applications, and background indexing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -11,10 +13,25 @@ use ember_core::config::{Conf, StatusConfig};
 use ember_core::eventlog::{self, AppListing, AttemptListing, EventLogReader};
 use ember_core::status::model::ApplicationInfo;
 use ember_core::status::store::AppStore;
+use ember_core::eventlog::tail::TailState;
 use ember_core::storage::LogStore;
 
+use crate::indexer::Indexer;
+
+type Key = (String, Option<String>);
+
+/// How a store was obtained (shown in logs and `/v2/status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Replay,
+    Snapshot,
+    Tail,
+}
+
 pub struct LoadedApp {
-    pub store: AppStore,
+    pub store: Arc<AppStore>,
+    pub source: Source,
     pub attempt: AttemptListing,
     pub app_id: String,
     pub app_name: String,
@@ -34,10 +51,18 @@ pub struct HistoryProvider {
     status_conf: StatusConfig,
     apps: RwLock<HashMap<String, AppListing>>,
     logs: Mutex<HashMap<String, LogEntry>>,
-    cache: Mutex<Vec<((String, Option<String>), Arc<LoadedApp>)>>,
+    cache: Mutex<Vec<(Key, Arc<LoadedApp>)>>,
     /// per-key load locks so concurrent requests replay a log only once
-    loading: Mutex<HashMap<(String, Option<String>), Arc<Mutex<()>>>>,
+    loading: Mutex<HashMap<Key, Arc<Mutex<()>>>>,
+    /// live listeners of running applications
+    tails: Mutex<HashMap<Key, Arc<Mutex<TailState>>>>,
+    tail_enabled: bool,
+    pub index: Option<Arc<Indexer>>,
+    queue: Mutex<VecDeque<(Key, Option<Arc<AppStore>>)>>,
+    pub indexed_total: AtomicU64,
+    pub index_failures: AtomicU64,
     retained_apps: usize,
+    replay_threads: usize,
     end_chunk: u64,
     fast_in_progress: bool,
     pub last_scan_ms: Mutex<i64>,
@@ -45,6 +70,10 @@ pub struct HistoryProvider {
 
 impl HistoryProvider {
     pub fn new(conf: Conf, store: Arc<dyn LogStore>) -> Arc<Self> {
+        Self::with_index(conf, store, None)
+    }
+
+    pub fn with_index(conf: Conf, store: Arc<dyn LogStore>, index: Option<Arc<Indexer>>) -> Arc<Self> {
         let end_chunk = conf
             .get("spark.history.fs.endEventReparseChunkSize")
             .and_then(parse_bytes)
@@ -52,6 +81,13 @@ impl HistoryProvider {
         Arc::new(HistoryProvider {
             status_conf: conf.status(),
             retained_apps: conf.get_usize("spark.history.retainedApplications", 50),
+            replay_threads: conf.get_usize("ember.replay.threads", num_threads()),
+            tail_enabled: conf.get_bool("ember.tail.enabled", true),
+            tails: Mutex::new(HashMap::new()),
+            index,
+            queue: Mutex::new(VecDeque::new()),
+            indexed_total: AtomicU64::new(0),
+            index_failures: AtomicU64::new(0),
             fast_in_progress: conf.get_bool("spark.history.fs.inProgressOptimization.enabled", true),
             end_chunk,
             conf,
@@ -151,16 +187,98 @@ impl HistoryProvider {
                 }
             }
         }
+        drop(apps);
+        drop(logs);
         *self.last_scan_ms.lock() = ember_core::util::now_ms();
+        self.after_scan();
+    }
+
+    /// Ember: keep running apps' tails current and queue finished apps for
+    /// indexing.
+    fn after_scan(&self) {
+        let apps: Vec<AppListing> = self.apps.read().values().cloned().collect();
+        let live: std::collections::HashSet<Key> =
+            apps.iter().flat_map(|a| a.attempts.iter().map(move |t| (a.id.clone(), t.info.attempt_id.clone()))).collect();
+        self.tails.lock().retain(|k, _| live.contains(k));
+        let Some(ix) = self.index.clone() else { return };
+        let mut q = self.queue.lock();
+        for app in &apps {
+            for a in &app.attempts {
+                let key = (app.id.clone(), a.info.attempt_id.clone());
+                if a.info.completed && !ix.is_indexed(&app.id, a) && !q.iter().any(|(k, _)| *k == key) {
+                    q.push_back((key, None));
+                }
+            }
+        }
+        drop(q);
+        // running apps: refresh their live state and catalog row
+        for app in &apps {
+            for a in app.attempts.iter().filter(|a| !a.info.completed) {
+                if let Some(store) = self.load_store(&app.id, a).map(|x| x.0) {
+                    if let Err(e) = ix.index(&app.id, &app.name, a, &store) {
+                        tracing::warn!("live index of {} failed: {e}", app.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Index queued applications until the queue is empty.
+    pub fn drain_index_queue(&self) {
+        let Some(ix) = self.index.clone() else { return };
+        loop {
+            let Some((key, hint)) = self.queue.lock().pop_front() else { break };
+            let Some(app) = self.app_listing(&key.0) else { continue };
+            let Some(a) = app.attempts.iter().find(|a| a.info.attempt_id == key.1).cloned() else { continue };
+            if !a.info.completed || ix.is_indexed(&app.id, &a) {
+                continue;
+            }
+            let store = match hint {
+                Some(s) => Some(s),
+                None => self.cached(&key, &a).map(|l| l.store.clone()).or_else(|| self.load_store(&app.id, &a).map(|x| Arc::new(x.0))),
+            };
+            let Some(store) = store else { continue };
+            match ix.index(&app.id, &app.name, &a, &store) {
+                Ok(_) => {
+                    self.indexed_total.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    self.index_failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("indexing {} failed: {e}", app.id);
+                    ix.catalog.set_checkpoint(&app.id, &key.1.clone().unwrap_or_default(), &a.log_path, "FAILED", 0, 0, Some(&e.to_string()));
+                }
+            }
+        }
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.lock().len()
+    }
+
+    pub fn tail_count(&self) -> usize {
+        self.tails.lock().len()
     }
 
     pub fn start_background_scan(self: &Arc<Self>) {
         let interval = self.conf.get_duration("spark.history.fs.update.interval", Duration::from_secs(10));
         let me = self.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(interval);
-            me.scan();
-        });
+        std::thread::Builder::new()
+            .name("ember-scan".into())
+            .spawn(move || loop {
+                std::thread::sleep(interval);
+                me.scan();
+            })
+            .expect("scan thread");
+        if self.index.is_some() {
+            let me = self.clone();
+            std::thread::Builder::new()
+                .name("ember-index".into())
+                .spawn(move || loop {
+                    me.drain_index_queue();
+                    std::thread::sleep(Duration::from_millis(500));
+                })
+                .expect("index thread");
+        }
     }
 
     /// `getListing`: sorted by end time descending, then id descending.
@@ -192,22 +310,27 @@ impl HistoryProvider {
         if let Some(hit) = self.cached(&key, &attempt) {
             return Some(hit);
         }
-        let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
-        let (store, stats) = eventlog::replay(&reader, self.status_conf.clone(), attempt.info.last_updated);
-        tracing::info!(
-            "replayed {} ({} events, {:.1} MiB) in {} ms",
-            attempt.log_path,
-            stats.events,
-            stats.bytes as f64 / 1048576.0,
-            stats.millis
-        );
+        let t = std::time::Instant::now();
+        let (store, source, events) = self.load_store(app_id, &attempt)?;
+        let store = Arc::new(store);
+        tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
+        if attempt.info.completed && source != Source::Snapshot {
+            if let Some(ix) = &self.index {
+                if !ix.is_indexed(app_id, &attempt) {
+                    let mut q = self.queue.lock();
+                    q.retain(|(k, _)| *k != key);
+                    q.push_front((key.clone(), Some(store.clone())));
+                }
+            }
+        }
         let loaded = Arc::new(LoadedApp {
             store,
+            source,
             attempt: attempt.clone(),
             app_id: app.id.clone(),
             app_name: app.name.clone(),
-            replay_millis: stats.millis,
-            events: stats.events,
+            replay_millis: t.elapsed().as_millis(),
+            events,
         });
         let mut cache = self.cache.lock();
         cache.retain(|(k, _)| *k != key);
@@ -216,6 +339,60 @@ impl HistoryProvider {
             cache.remove(0);
         }
         Some(loaded)
+    }
+
+    /// Produce the store for an attempt without touching the UI cache:
+    /// a running app's live tail, a finished tail, a snapshot, or a replay.
+    pub fn load_store(&self, app_id: &str, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
+        let key: Key = (app_id.to_string(), attempt.info.attempt_id.clone());
+        let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
+        if self.tail_enabled {
+            let existing = self.tails.lock().get(&key).cloned();
+            if !attempt.info.completed || existing.is_some() {
+                let tail = match existing {
+                    Some(t) if t.lock().compatible(&reader) => t,
+                    _ if attempt.info.completed => {
+                        // no usable live state for a finished app: fall through
+                        self.tails.lock().remove(&key);
+                        return self.load_completed(&reader, attempt);
+                    }
+                    _ => {
+                        let t = Arc::new(Mutex::new(TailState::new(self.status_conf.clone(), attempt.info.last_updated, &reader)));
+                        self.tails.lock().insert(key.clone(), t.clone());
+                        t
+                    }
+                };
+                let mut st = tail.lock();
+                if let Err(e) = st.advance(&reader) {
+                    tracing::warn!("tailing {} failed: {e}", attempt.log_path);
+                }
+                let store = st.view(attempt.info.last_updated);
+                let events = st.events;
+                drop(st);
+                if attempt.info.completed {
+                    self.tails.lock().remove(&key);
+                }
+                return Some((store, Source::Tail, events));
+            }
+        }
+        self.load_completed(&reader, attempt)
+    }
+
+    fn load_completed(&self, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
+        if let Some(ix) = &self.index {
+            if let Some(s) = ix.load_snapshot(attempt) {
+                return Some((s, Source::Snapshot, 0));
+            }
+        }
+        let (store, stats) = eventlog::parallel::replay_parallel(reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads);
+        tracing::info!(
+            "replayed {} ({} events, {:.1} MiB) in {} ms",
+            attempt.log_path,
+            stats.events,
+            stats.bytes as f64 / 1048576.0,
+            stats.millis
+        );
+        Some((store, Source::Replay, stats.events))
     }
 
     fn cached(&self, key: &(String, Option<String>), attempt: &AttemptListing) -> Option<Arc<LoadedApp>> {

@@ -12,6 +12,7 @@ use super::store::AppStore;
 use crate::config::StatusConfig;
 use crate::events::*;
 
+#[derive(Clone)]
 struct LiveJob {
     job_id: i32,
     name: String,
@@ -70,6 +71,7 @@ impl LiveJob {
     }
 }
 
+#[derive(Clone)]
 struct LiveTask {
     info: TaskInfo,
     stage_id: i32,
@@ -275,6 +277,7 @@ impl LiveExecutor {
     }
 }
 
+#[derive(Clone)]
 struct LiveExecStageSummary {
     task_time: i64,
     succeeded_tasks: i32,
@@ -320,6 +323,7 @@ impl LiveExecStageSummary {
     }
 }
 
+#[derive(Clone)]
 struct LiveStage {
     info: StageInfo,
     jobs: Vec<usize>,
@@ -425,6 +429,7 @@ impl LiveStage {
     }
 }
 
+#[derive(Clone)]
 struct LiveRddPartition {
     block_name: String,
     executors: Vec<String>,
@@ -433,6 +438,7 @@ struct LiveRddPartition {
     storage_level: String,
 }
 
+#[derive(Clone)]
 struct LiveRddDistribution {
     executor_id: String,
     memory_used: i64,
@@ -442,6 +448,7 @@ struct LiveRddDistribution {
     last_update: Option<RddDataDistribution>,
 }
 
+#[derive(Clone)]
 struct LiveRdd {
     info: RddInfo,
     memory_used: i64,
@@ -493,6 +500,7 @@ fn calculate_number_to_remove(size: i64, retained: i64) -> i64 {
     }
 }
 
+#[derive(Clone)]
 pub struct AppStatusListener {
     pub store: AppStore,
     pub sql: SqlListener,
@@ -1611,6 +1619,15 @@ impl AppStatusListener {
     }
 
     /// End of replay: `ElementTrackingStore.close()` runs the flush triggers.
+    /// Re-time a listener for a new view of an in-progress log: what a fresh
+    /// replay with `lastUpdated = t` would have used.
+    pub fn set_last_update_time(&mut self, t: i64) {
+        self.last_update_time = Some(t);
+        for task in self.live_tasks.values_mut() {
+            task.last_update_time = Some(t);
+        }
+    }
+
     pub fn finish(mut self) -> AppStore {
         let mut keys: Vec<(i32, i32)> = self.live_stages.keys().copied().collect();
         keys.sort();

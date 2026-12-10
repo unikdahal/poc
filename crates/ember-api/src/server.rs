@@ -1,14 +1,18 @@
-//! HTTP server: routes `/api/v1`, the web UI and static assets.
+//! HTTP server: routes `/api/v1` (Spark-compatible), `/v2`, `/metrics`, the
+//! new web UI and the classic Spark UI (under `/classic`).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Response, StatusCode};
-use axum::Router;
+use axum::http::{HeaderValue, Method, Response, StatusCode, header};
 
 use crate::api::{self, ApiError, ApiResult, Query};
 use crate::provider::HistoryProvider;
+
+static QUERY: OnceLock<Option<ember_query::QueryEngine>> = OnceLock::new();
 
 pub fn parse_query(raw: Option<&str>) -> Query {
     match raw {
@@ -20,10 +24,13 @@ pub fn parse_query(raw: Option<&str>) -> Query {
 async fn dispatch(State(p): State<Arc<HistoryProvider>>, req: Request) -> Response<Body> {
     let path = req.uri().path().to_string();
     let query = parse_query(req.uri().query());
+    if path == "/v2/sql" || path == "/v2/sql/schema" {
+        return sql(&p, req).await;
+    }
     let p2 = p.clone();
-    tokio::task::spawn_blocking(move || route(&p2, &path, &query)).await.unwrap_or_else(|_| {
-        Response::builder().status(500).body(Body::from("internal error")).unwrap()
-    })
+    tokio::task::spawn_blocking(move || route(&p2, &path, &query))
+        .await
+        .unwrap_or_else(|_| Response::builder().status(500).body(Body::from("internal error")).unwrap())
 }
 
 pub fn route(p: &Arc<HistoryProvider>, path: &str, query: &Query) -> Response<Body> {
@@ -35,11 +42,80 @@ pub fn route(p: &Arc<HistoryProvider>, path: &str, query: &Query) -> Response<Bo
             };
         }
     }
+    if let Some(rest) = path.strip_prefix("/v2") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return crate::v2::handle(p, rest, query);
+        }
+    }
+    if path == "/metrics" {
+        return crate::v2::metrics(p);
+    }
+    if let Some(rest) = path.strip_prefix("/classic") {
+        let rest = if rest.is_empty() { "/" } else { rest };
+        return crate::ui::route(p, rest, query);
+    }
+    // /static/* belongs to the classic UI (its pages use absolute /static paths)
+    if path.starts_with("/static/") {
+        return crate::ui::route(p, path, query);
+    }
+    if crate::webui::enabled() {
+        return crate::webui::serve(path);
+    }
     crate::ui::route(p, path, query)
 }
 
+async fn sql(p: &Arc<HistoryProvider>, req: Request) -> Response<Body> {
+    let engine = QUERY.get_or_init(|| {
+        p.index.as_ref().map(|ix| {
+            let mb = p.conf.get_usize("ember.query.maxMemoryMb", 1024);
+            ember_query::QueryEngine::new(ix.warehouse.root().to_path_buf(), mb)
+        })
+    });
+    let Some(engine) = engine else {
+        return crate::v2::error(crate::v2::V2Error(StatusCode::SERVICE_UNAVAILABLE, "indexing is disabled".into()));
+    };
+    if req.uri().path() == "/v2/sql/schema" {
+        return match engine.schema().await {
+            Ok(s) => crate::v2::json(&serde_json::json!(
+                s.into_iter().map(|(t, cols)| serde_json::json!({"table": t, "columns": cols.into_iter().map(|(n, ty)| serde_json::json!({"name": n, "type": ty})).collect::<Vec<_>>()})).collect::<Vec<_>>()
+            )),
+            Err(e) => crate::v2::error(crate::v2::V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        };
+    }
+    if req.method() != Method::POST {
+        return crate::v2::error(crate::v2::V2Error(StatusCode::METHOD_NOT_ALLOWED, "POST {\"sql\": \"...\"}".into()));
+    }
+    let max_rows = p.conf.get_usize("ember.query.maxRows", 10_000);
+    let timeout = p.conf.get_duration("ember.query.timeout", Duration::from_secs(30));
+    let body = match axum::body::to_bytes(req.into_body(), 1 << 20).await {
+        Ok(b) => b,
+        Err(_) => return crate::v2::error(crate::v2::V2Error(StatusCode::PAYLOAD_TOO_LARGE, "request body over 1 MiB".into())),
+    };
+    let v: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return crate::v2::error(crate::v2::V2Error(StatusCode::BAD_REQUEST, format!("expected JSON {{\"sql\": ...}}: {e}"))),
+    };
+    let Some(sql) = v.get("sql").and_then(|s| s.as_str()) else {
+        return crate::v2::error(crate::v2::V2Error(StatusCode::BAD_REQUEST, "missing \"sql\"".into()));
+    };
+    let limit = v.get("limit").and_then(|l| l.as_u64()).map(|l| (l as usize).min(max_rows)).unwrap_or(max_rows.min(1000));
+    match engine.query(sql, limit, timeout).await {
+        Ok(r) => crate::v2::json(&serde_json::json!({
+            "columns": r.columns.iter().map(|(n, t)| serde_json::json!({"name": n, "type": t})).collect::<Vec<_>>(),
+            "rows": r.rows,
+            "rowCount": r.row_count,
+            "truncated": r.truncated,
+            "elapsedMs": r.elapsed_ms,
+        })),
+        Err(e) => crate::v2::error(crate::v2::V2Error(StatusCode::BAD_REQUEST, e.to_string())),
+    }
+}
+
 pub fn app(p: Arc<HistoryProvider>) -> Router {
-    Router::new().fallback(dispatch).with_state(p)
+    Router::new()
+        .fallback(dispatch)
+        .layer(tower_http::compression::CompressionLayer::new())
+        .with_state(p)
 }
 
 /// `/api/v1/applications/{id}[/{attempt}]/logs`: zip of the raw event logs.

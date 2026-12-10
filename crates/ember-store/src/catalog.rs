@@ -1,0 +1,482 @@
+//! The metadata catalog (SQLite). One row per application attempt with run
+//! totals, cost and worst finding; the findings themselves; the tables each
+//! run read and wrote; and cost profiles.
+//!
+//! The DDL uses only BIGINT / TEXT / DOUBLE PRECISION / BOOLEAN-as-INTEGER so
+//! it can be applied to PostgreSQL unchanged when the HA mode is added.
+
+use std::path::Path;
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+const DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS apps_catalog (
+  app_id            TEXT NOT NULL,
+  attempt_id        TEXT NOT NULL DEFAULT '',
+  app_name          TEXT NOT NULL,
+  fingerprint       TEXT NOT NULL,
+  spark_version     TEXT,
+  spark_user        TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  start_time_ms     BIGINT NOT NULL,
+  end_time_ms       BIGINT,
+  duration_ms       BIGINT,
+  last_updated_ms   BIGINT NOT NULL,
+  log_path          TEXT NOT NULL,
+  log_fingerprint   TEXT NOT NULL,
+  view_acls         TEXT,
+  total_tasks       BIGINT DEFAULT 0,
+  failed_tasks      BIGINT DEFAULT 0,
+  total_input_bytes BIGINT DEFAULT 0,
+  total_shuffle_bytes BIGINT DEFAULT 0,
+  total_spill_bytes BIGINT DEFAULT 0,
+  estimated_cost_usd DOUBLE PRECISION DEFAULT 0.0,
+  core_hours        DOUBLE PRECISION DEFAULT 0.0,
+  idle_fraction     DOUBLE PRECISION DEFAULT 0.0,
+  severity_max      TEXT DEFAULT 'NONE',
+  findings_count    BIGINT DEFAULT 0,
+  tags_json         TEXT DEFAULT '{}',
+  indexed_at_ms     BIGINT NOT NULL,
+  PRIMARY KEY (app_id, attempt_id)
+);
+CREATE INDEX IF NOT EXISTS idx_apps_start_time ON apps_catalog (start_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_apps_fingerprint ON apps_catalog (fingerprint, start_time_ms DESC);
+
+CREATE TABLE IF NOT EXISTS ingest_checkpoints (
+  app_id            TEXT NOT NULL,
+  attempt_id        TEXT NOT NULL DEFAULT '',
+  file_path         TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  byte_offset       BIGINT NOT NULL DEFAULT 0,
+  file_size         BIGINT NOT NULL DEFAULT 0,
+  last_etag         TEXT,
+  delta_seq         BIGINT NOT NULL DEFAULT 0,
+  lease_owner       TEXT,
+  lease_expires_at  BIGINT,
+  error_message     TEXT,
+  updated_at_ms     BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, attempt_id, file_path)
+);
+
+CREATE TABLE IF NOT EXISTS diagnostics_findings (
+  id                TEXT NOT NULL,
+  app_id            TEXT NOT NULL,
+  attempt_id        TEXT NOT NULL DEFAULT '',
+  category          TEXT NOT NULL,
+  severity          TEXT NOT NULL,
+  stage_id          BIGINT,
+  sql_execution_id  BIGINT,
+  title             TEXT NOT NULL,
+  evidence_json     TEXT NOT NULL,
+  recommendation    TEXT NOT NULL,
+  estimated_savings_pct DOUBLE PRECISION,
+  PRIMARY KEY (app_id, attempt_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_diag_app ON diagnostics_findings (app_id, attempt_id);
+
+CREATE TABLE IF NOT EXISTS app_tables (
+  app_id            TEXT NOT NULL,
+  attempt_id        TEXT NOT NULL DEFAULT '',
+  table_name        TEXT NOT NULL,
+  mode              TEXT NOT NULL,
+  sql_execution_id  BIGINT NOT NULL,
+  PRIMARY KEY (app_id, attempt_id, table_name, mode, sql_execution_id)
+);
+CREATE INDEX IF NOT EXISTS idx_app_tables_name ON app_tables (table_name);
+
+CREATE TABLE IF NOT EXISTS cost_profiles (
+  profile_name      TEXT PRIMARY KEY,
+  vcpu_hour_usd     DOUBLE PRECISION NOT NULL,
+  memory_gb_hour_usd DOUBLE PRECISION NOT NULL,
+  spot_discount     DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+  match_tag_key     TEXT,
+  match_tag_value   TEXT
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AppRow {
+    pub app_id: String,
+    pub attempt_id: String,
+    pub app_name: String,
+    pub fingerprint: String,
+    pub spark_version: String,
+    pub spark_user: String,
+    pub status: String,
+    pub start_time_ms: i64,
+    pub end_time_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub last_updated_ms: i64,
+    pub log_path: String,
+    pub log_fingerprint: String,
+    pub total_tasks: i64,
+    pub failed_tasks: i64,
+    pub total_input_bytes: i64,
+    pub total_shuffle_bytes: i64,
+    pub total_spill_bytes: i64,
+    pub estimated_cost_usd: f64,
+    pub core_hours: f64,
+    pub idle_fraction: f64,
+    pub severity_max: String,
+    pub findings_count: i64,
+    pub tags_json: String,
+    pub indexed_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FindingRow {
+    pub id: String,
+    pub app_id: String,
+    pub attempt_id: String,
+    pub category: String,
+    pub severity: String,
+    pub stage_id: Option<i64>,
+    pub sql_execution_id: Option<i64>,
+    pub title: String,
+    pub evidence: serde_json::Value,
+    pub recommendation: String,
+    pub estimated_savings_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CostProfileRow {
+    pub profile_name: String,
+    pub vcpu_hour_usd: f64,
+    pub memory_gb_hour_usd: f64,
+    pub spot_discount: f64,
+    pub match_tag_key: Option<String>,
+    pub match_tag_value: Option<String>,
+}
+
+pub struct Catalog {
+    conn: Mutex<Connection>,
+}
+
+/// Normalised application name for grouping runs of the same pipeline:
+/// lower-case, with dates, numbers, hex ids and UUIDs collapsed to `#`.
+pub fn pipeline_fingerprint(name: &str) -> String {
+    let mut out = String::new();
+    let lower = name.to_ascii_lowercase();
+    let mut chars = lower.chars().peekable();
+    let mut last_hash = false;
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            // swallow the whole number-ish token (digits, -, _, :, ., hex letters glued to digits)
+            while let Some(n) = chars.peek() {
+                if n.is_ascii_hexdigit() || matches!(n, '-' | '_' | ':' | '.' | 't' | 'z') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if !last_hash {
+                out.push('#');
+            }
+            last_hash = true;
+        } else {
+            out.push(c);
+            last_hash = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+impl Catalog {
+    pub fn open(path: &Path) -> anyhow::Result<Catalog> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(DDL)?;
+        Ok(Catalog { conn: Mutex::new(conn) })
+    }
+
+    pub fn in_memory() -> anyhow::Result<Catalog> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(DDL)?;
+        Ok(Catalog { conn: Mutex::new(conn) })
+    }
+
+    /// Indexed log fingerprint of an attempt, to skip unchanged logs.
+    pub fn indexed_fingerprint(&self, app_id: &str, attempt_id: &str) -> Option<String> {
+        let c = self.conn.lock();
+        c.query_row(
+            "SELECT log_fingerprint FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2",
+            params![app_id, attempt_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Replace everything known about one attempt in a single transaction.
+    pub fn upsert_app(&self, row: &AppRow, findings: &[FindingRow], tables: &[(String, String, i64)]) -> anyhow::Result<()> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO apps_catalog (app_id, attempt_id, app_name, fingerprint, spark_version, spark_user, status,
+              start_time_ms, end_time_ms, duration_ms, last_updated_ms, log_path, log_fingerprint, view_acls, total_tasks, failed_tasks,
+              total_input_bytes, total_shuffle_bytes, total_spill_bytes, estimated_cost_usd, core_hours, idle_fraction, severity_max,
+              findings_count, tags_json, indexed_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,NULL,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+            params![
+                row.app_id,
+                row.attempt_id,
+                row.app_name,
+                row.fingerprint,
+                row.spark_version,
+                row.spark_user,
+                row.status,
+                row.start_time_ms,
+                row.end_time_ms,
+                row.duration_ms,
+                row.last_updated_ms,
+                row.log_path,
+                row.log_fingerprint,
+                row.total_tasks,
+                row.failed_tasks,
+                row.total_input_bytes,
+                row.total_shuffle_bytes,
+                row.total_spill_bytes,
+                row.estimated_cost_usd,
+                row.core_hours,
+                row.idle_fraction,
+                row.severity_max,
+                row.findings_count,
+                row.tags_json,
+                row.indexed_at_ms
+            ],
+        )?;
+        tx.execute("DELETE FROM diagnostics_findings WHERE app_id=?1 AND attempt_id=?2", params![row.app_id, row.attempt_id])?;
+        tx.execute("DELETE FROM app_tables WHERE app_id=?1 AND attempt_id=?2", params![row.app_id, row.attempt_id])?;
+        for f in findings {
+            tx.execute(
+                "INSERT OR REPLACE INTO diagnostics_findings VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    f.id,
+                    f.app_id,
+                    f.attempt_id,
+                    f.category,
+                    f.severity,
+                    f.stage_id,
+                    f.sql_execution_id,
+                    f.title,
+                    f.evidence.to_string(),
+                    f.recommendation,
+                    f.estimated_savings_pct
+                ],
+            )?;
+        }
+        for (t, mode, exec) in tables {
+            tx.execute("INSERT OR IGNORE INTO app_tables VALUES (?1,?2,?3,?4,?5)", params![row.app_id, row.attempt_id, t, mode, exec])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_app(&self, app_id: &str, attempt_id: &str) -> anyhow::Result<()> {
+        let c = self.conn.lock();
+        for t in ["apps_catalog", "diagnostics_findings", "app_tables", "ingest_checkpoints"] {
+            c.execute(&format!("DELETE FROM {t} WHERE app_id=?1 AND attempt_id=?2"), params![app_id, attempt_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_checkpoint(&self, app_id: &str, attempt_id: &str, file: &str, status: &str, offset: i64, size: i64, err: Option<&str>) {
+        let c = self.conn.lock();
+        let _ = c.execute(
+            "INSERT OR REPLACE INTO ingest_checkpoints (app_id, attempt_id, file_path, status, byte_offset, file_size, error_message, updated_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![app_id, attempt_id, file, status, offset, size, err, ember_core::util::now_ms()],
+        );
+    }
+
+    fn app_from_row(r: &rusqlite::Row) -> rusqlite::Result<AppRow> {
+        Ok(AppRow {
+            app_id: r.get("app_id")?,
+            attempt_id: r.get("attempt_id")?,
+            app_name: r.get("app_name")?,
+            fingerprint: r.get("fingerprint")?,
+            spark_version: r.get::<_, Option<String>>("spark_version")?.unwrap_or_default(),
+            spark_user: r.get("spark_user")?,
+            status: r.get("status")?,
+            start_time_ms: r.get("start_time_ms")?,
+            end_time_ms: r.get("end_time_ms")?,
+            duration_ms: r.get("duration_ms")?,
+            last_updated_ms: r.get("last_updated_ms")?,
+            log_path: r.get("log_path")?,
+            log_fingerprint: r.get("log_fingerprint")?,
+            total_tasks: r.get("total_tasks")?,
+            failed_tasks: r.get("failed_tasks")?,
+            total_input_bytes: r.get("total_input_bytes")?,
+            total_shuffle_bytes: r.get("total_shuffle_bytes")?,
+            total_spill_bytes: r.get("total_spill_bytes")?,
+            estimated_cost_usd: r.get("estimated_cost_usd")?,
+            core_hours: r.get("core_hours")?,
+            idle_fraction: r.get("idle_fraction")?,
+            severity_max: r.get("severity_max")?,
+            findings_count: r.get("findings_count")?,
+            tags_json: r.get("tags_json")?,
+            indexed_at_ms: r.get("indexed_at_ms")?,
+        })
+    }
+
+    /// Apps matching a free-text query over name, id, user, tags and the
+    /// tables they touched; newest first.
+    pub fn search_apps(&self, q: Option<&str>, severity: Option<&str>, limit: i64) -> anyhow::Result<Vec<AppRow>> {
+        let c = self.conn.lock();
+        let like = q.map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        let mut st = c.prepare(
+            "SELECT * FROM apps_catalog a WHERE
+               (?1 IS NULL OR lower(a.app_name) LIKE ?1 OR lower(a.app_id) LIKE ?1 OR lower(a.spark_user) LIKE ?1
+                 OR lower(a.tags_json) LIKE ?1
+                 OR EXISTS (SELECT 1 FROM app_tables t WHERE t.app_id=a.app_id AND t.attempt_id=a.attempt_id AND lower(t.table_name) LIKE ?1))
+               AND (?2 IS NULL OR a.severity_max = ?2)
+             ORDER BY a.start_time_ms DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![like, severity, limit], Self::app_from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn app(&self, app_id: &str, attempt_id: &str) -> Option<AppRow> {
+        let c = self.conn.lock();
+        c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2", params![app_id, attempt_id], Self::app_from_row)
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn latest_attempt(&self, app_id: &str) -> Option<AppRow> {
+        let c = self.conn.lock();
+        c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 ORDER BY start_time_ms DESC LIMIT 1", params![app_id], Self::app_from_row)
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn findings(&self, app_id: &str, attempt_id: &str) -> anyhow::Result<Vec<FindingRow>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT id, app_id, attempt_id, category, severity, stage_id, sql_execution_id, title, evidence_json, recommendation, estimated_savings_pct
+             FROM diagnostics_findings WHERE app_id=?1 AND attempt_id=?2
+             ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'WARN' THEN 1 ELSE 2 END, id",
+        )?;
+        let rows = st.query_map(params![app_id, attempt_id], |r| {
+            let ev: String = r.get(8)?;
+            Ok(FindingRow {
+                id: r.get(0)?,
+                app_id: r.get(1)?,
+                attempt_id: r.get(2)?,
+                category: r.get(3)?,
+                severity: r.get(4)?,
+                stage_id: r.get(5)?,
+                sql_execution_id: r.get(6)?,
+                title: r.get(7)?,
+                evidence: serde_json::from_str(&ev).unwrap_or(serde_json::Value::Null),
+                recommendation: r.get(9)?,
+                estimated_savings_pct: r.get(10)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Runs that read or wrote `table` (exact name, or a suffix match such as
+    /// `db.t` for `catalog.db.t`).
+    pub fn table_runs(&self, table: &str) -> anyhow::Result<Vec<(AppRow, String, i64)>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT a.*, t.mode AS t_mode, t.sql_execution_id AS t_exec FROM app_tables t
+             JOIN apps_catalog a ON a.app_id=t.app_id AND a.attempt_id=t.attempt_id
+             WHERE lower(t.table_name) = lower(?1) OR lower(t.table_name) LIKE '%.' || lower(?1)
+             ORDER BY a.start_time_ms DESC, t.sql_execution_id",
+        )?;
+        let rows = st.query_map(params![table], |r| Ok((Self::app_from_row(r)?, r.get::<_, String>("t_mode")?, r.get::<_, i64>("t_exec")?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn tables(&self) -> anyhow::Result<Vec<(String, i64, i64)>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT table_name, SUM(mode='read'), SUM(mode='write') FROM app_tables GROUP BY table_name ORDER BY table_name",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Runs of one pipeline (same fingerprint) since `since_ms`, oldest first.
+    pub fn pipeline_runs(&self, fingerprint: &str, since_ms: i64) -> anyhow::Result<Vec<AppRow>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare("SELECT * FROM apps_catalog WHERE fingerprint=?1 AND start_time_ms>=?2 ORDER BY start_time_ms")?;
+        let rows = st.query_map(params![fingerprint, since_ms], Self::app_from_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn pipelines(&self) -> anyhow::Result<Vec<(String, i64, f64, i64)>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare(
+            "SELECT fingerprint, COUNT(*), SUM(estimated_cost_usd), MAX(start_time_ms) FROM apps_catalog GROUP BY fingerprint ORDER BY MAX(start_time_ms) DESC",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn cost_profiles(&self) -> anyhow::Result<Vec<CostProfileRow>> {
+        let c = self.conn.lock();
+        let mut st = c.prepare("SELECT * FROM cost_profiles ORDER BY profile_name")?;
+        let rows = st.query_map([], |r| {
+            Ok(CostProfileRow {
+                profile_name: r.get(0)?,
+                vcpu_hour_usd: r.get(1)?,
+                memory_gb_hour_usd: r.get(2)?,
+                spot_discount: r.get(3)?,
+                match_tag_key: r.get(4)?,
+                match_tag_value: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn upsert_cost_profile(&self, p: &CostProfileRow) -> anyhow::Result<()> {
+        let c = self.conn.lock();
+        c.execute(
+            "INSERT OR REPLACE INTO cost_profiles VALUES (?1,?2,?3,?4,?5,?6)",
+            params![p.profile_name, p.vcpu_hour_usd, p.memory_gb_hour_usd, p.spot_discount, p.match_tag_key, p.match_tag_value],
+        )?;
+        Ok(())
+    }
+
+    pub fn counts(&self) -> (i64, i64) {
+        let c = self.conn.lock();
+        let apps = c.query_row("SELECT COUNT(*) FROM apps_catalog", [], |r| r.get(0)).unwrap_or(0);
+        let f = c.query_row("SELECT COUNT(*) FROM diagnostics_findings", [], |r| r.get(0)).unwrap_or(0);
+        (apps, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprints_group_runs() {
+        assert_eq!(pipeline_fingerprint("daily_etl 2026-12-01"), "daily_etl #");
+        assert_eq!(pipeline_fingerprint("Daily_ETL 2026-12-02T10:00"), "daily_etl #");
+        assert_eq!(pipeline_fingerprint("orders-backfill-17"), "orders-backfill-#");
+        assert_ne!(pipeline_fingerprint("orders"), pipeline_fingerprint("payments"));
+    }
+
+    #[test]
+    fn roundtrip() {
+        let c = Catalog::in_memory().unwrap();
+        let row = AppRow { app_id: "a1".into(), app_name: "etl".into(), fingerprint: "etl".into(), spark_user: "u".into(), status: "COMPLETED".into(), log_path: "a1".into(), log_fingerprint: "x".into(), severity_max: "WARN".into(), tags_json: "{}".into(), ..Default::default() };
+        c.upsert_app(&row, &[], &[("db.sales".into(), "read".into(), 0)]).unwrap();
+        assert_eq!(c.indexed_fingerprint("a1", "").as_deref(), Some("x"));
+        assert_eq!(c.search_apps(Some("sales"), None, 10).unwrap().len(), 1);
+        assert_eq!(c.table_runs("sales").unwrap().len(), 1);
+    }
+}

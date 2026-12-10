@@ -3,14 +3,16 @@
 //! quirks).
 
 use serde::Deserialize;
-use serde_json::Value;
+use sonic_rs::{JsonContainerTrait, JsonNumberTrait, JsonValueTrait};
+
+pub type Value = sonic_rs::Value;
 use std::collections::HashMap;
 
 use crate::status::metrics::ExecutorMetrics;
 
 pub type Props = Option<Vec<(String, String)>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct StorageLevel {
     pub use_disk: bool,
     pub use_memory: bool,
@@ -38,7 +40,7 @@ impl StorageLevel {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RddInfo {
     pub id: i32,
     pub name: String,
@@ -51,7 +53,7 @@ pub struct RddInfo {
     pub deterministic_level: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum AccValue {
     Long(i64),
     Str(String),
@@ -77,7 +79,7 @@ impl AccValue {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AccumulableInfo {
     pub id: i64,
     pub name: Option<String>,
@@ -88,7 +90,7 @@ pub struct AccumulableInfo {
     pub metadata: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StageInfo {
     pub stage_id: i32,
     pub attempt_id: i32,
@@ -107,7 +109,7 @@ pub struct StageInfo {
     pub shuffle_merger_count: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskInfo {
     pub task_id: i64,
     pub index: i32,
@@ -156,7 +158,7 @@ impl TaskInfo {
 }
 
 /// Raw task metrics as reported in an event (the v1 API shape).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EventTaskMetrics {
     pub executor_deserialize_time: i64,
     pub executor_deserialize_cpu_time: i64,
@@ -194,7 +196,7 @@ pub struct EventTaskMetrics {
     pub sw_records_written: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TaskEndReason {
     Success,
     Resubmitted,
@@ -265,7 +267,7 @@ impl TaskEndReason {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct SqlPlanMetric {
     pub name: String,
     #[serde(rename = "accumulatorId")]
@@ -274,7 +276,7 @@ pub struct SqlPlanMetric {
     pub metric_type: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct SparkPlanInfo {
     #[serde(rename = "nodeName")]
     pub node_name: String,
@@ -286,7 +288,7 @@ pub struct SparkPlanInfo {
     pub metrics: Vec<SqlPlanMetric>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResourceRequest {
     pub name: String,
     pub amount_long: i64,
@@ -317,7 +319,7 @@ pub enum Event {
         total_cores: i32,
         log_urls: Vec<(String, String)>,
         attributes: Vec<(String, String)>,
-        resources: Vec<(String, Value)>,
+        resources: Vec<(String, serde_json::Value)>,
         resource_profile_id: i32,
     },
     ExecutorRemoved { time: i64, executor_id: String, reason: String },
@@ -377,22 +379,39 @@ pub enum Event {
 // ---------------------------------------------------------------------------
 // JSON helpers mirroring JsonProtocol's extract* semantics
 
-fn opt(v: &Value, k: &str) -> Option<Value> {
-    match v.get(k) {
-        None | Some(Value::Null) => None,
-        Some(x) => Some(x.clone()),
+/// A `match`-able view of a sonic-rs value.
+enum V<'a> {
+    Null,
+    Bool(bool),
+    Num(sonic_rs::Number),
+    Str(&'a str),
+    Arr(&'a sonic_rs::Array),
+    Obj(&'a sonic_rs::Object),
+}
+
+fn view(v: &Value) -> V<'_> {
+    if let Some(s) = v.as_str() {
+        V::Str(s)
+    } else if let Some(n) = v.as_number() {
+        V::Num(n)
+    } else if let Some(o) = v.as_object() {
+        V::Obj(o)
+    } else if let Some(a) = v.as_array() {
+        V::Arr(a)
+    } else if let Some(b) = v.as_bool() {
+        V::Bool(b)
+    } else {
+        V::Null
     }
 }
+
 fn opt_ref<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
-    match v.get(k) {
-        None | Some(Value::Null) => None,
-        Some(x) => Some(x),
-    }
+    v.get(k).filter(|x| !x.is_null())
 }
 fn as_long(v: &Value) -> i64 {
-    match v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
-        Value::String(s) => s.parse().unwrap_or(0),
+    match view(v) {
+        V::Num(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0),
+        V::Str(s) => s.parse().unwrap_or(0),
         _ => 0,
     }
 }
@@ -409,17 +428,17 @@ fn opt_int(v: &Value, k: &str) -> Option<i32> {
     opt_long(v, k).map(|x| x as i32)
 }
 fn as_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => {
+    match view(v) {
+        V::Str(s) => s.to_string(),
+        V::Num(n) => {
             if let Some(i) = n.as_i64() {
                 i.to_string()
             } else {
                 crate::compat::javafmt::java_double_to_string(n.as_f64().unwrap_or(0.0))
             }
         }
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".into(),
+        V::Bool(b) => b.to_string(),
+        V::Null => "null".into(),
         _ => String::new(),
     }
 }
@@ -430,22 +449,25 @@ fn opt_str(v: &Value, k: &str) -> Option<String> {
     opt_ref(v, k).map(as_text)
 }
 fn get_bool(v: &Value, k: &str) -> bool {
-    matches!(v.get(k), Some(Value::Bool(true)))
+    v.get(k).and_then(|b| b.as_bool()) == Some(true)
 }
 fn map_from_json(v: Option<&Value>) -> Vec<(String, String)> {
     match v {
-        Some(Value::Object(m)) => m.iter().map(|(k, v)| (k.clone(), as_text(v))).collect(),
-        _ => vec![],
+        Some(x) => match x.as_object() {
+            Some(m) => m.iter().map(|(k, v)| (k.to_string(), as_text(v))).collect(),
+            None => vec![],
+        },
+        None => vec![],
     }
 }
 fn properties(v: &Value) -> Props {
     opt_ref(v, "Properties").map(|p| map_from_json(Some(p)))
 }
+fn arr(v: Option<&Value>) -> Option<&sonic_rs::Array> {
+    v.and_then(|x| x.as_array())
+}
 fn int_list(v: Option<&Value>) -> Vec<i32> {
-    match v {
-        Some(Value::Array(a)) => a.iter().map(|x| as_long(x) as i32).collect(),
-        _ => vec![],
-    }
+    arr(v).map(|a| a.iter().map(|x| as_long(x) as i32).collect()).unwrap_or_default()
 }
 
 fn storage_level(v: &Value) -> StorageLevel {
@@ -474,9 +496,9 @@ fn rdd_info(v: &Value) -> RddInfo {
 
 fn acc_value(name: &Option<String>, v: &Value) -> AccValue {
     if name.as_deref().is_some_and(|n| n.starts_with("internal.metrics.")) {
-        match v {
-            Value::Number(n) if n.is_i64() || n.is_u64() => AccValue::Long(as_long(v)),
-            other => AccValue::Other(block_list_to_string(other)),
+        match view(v) {
+            V::Num(n) if n.is_i64() || n.is_u64() => AccValue::Long(as_long(v)),
+            _ => AccValue::Other(block_list_to_string(v)),
         }
     } else {
         AccValue::Str(as_text(v))
@@ -485,25 +507,26 @@ fn acc_value(name: &Option<String>, v: &Value) -> AccValue {
 
 /// java.util.List.toString of (BlockId, BlockStatus) tuples, as Spark renders it.
 fn block_list_to_string(v: &Value) -> String {
-    match v {
-        Value::Array(items) => {
+    let null = Value::new();
+    match view(v) {
+        V::Arr(items) => {
             let parts: Vec<String> = items
                 .iter()
                 .map(|b| {
                     let id = get_str(b, "Block ID");
-                    let st = b.get("Status").cloned().unwrap_or(Value::Null);
+                    let st = b.get("Status").unwrap_or(&null);
                     let lvl = st.get("Storage Level").map(storage_level).unwrap_or_default();
                     format!(
                         "({id},BlockStatus(StorageLevel({}),{},{}))",
                         storage_level_tostring(&lvl),
-                        get_long(&st, "Memory Size"),
-                        get_long(&st, "Disk Size")
+                        get_long(st, "Memory Size"),
+                        get_long(st, "Disk Size")
                     )
                 })
                 .collect();
             format!("[{}]", parts.join(", "))
         }
-        other => as_text(other),
+        _ => as_text(v),
     }
 }
 
@@ -540,10 +563,7 @@ pub fn accumulable(v: &Value) -> AccumulableInfo {
 }
 
 fn accumulables(v: Option<&Value>) -> Vec<AccumulableInfo> {
-    match v {
-        Some(Value::Array(a)) => a.iter().map(accumulable).collect(),
-        _ => vec![],
-    }
+    arr(v).map(|a| a.iter().map(accumulable).collect()).unwrap_or_default()
 }
 
 pub fn stage_info(v: &Value) -> StageInfo {
@@ -552,10 +572,7 @@ pub fn stage_info(v: &Value) -> StageInfo {
         attempt_id: opt_int(v, "Stage Attempt ID").unwrap_or(0),
         name: get_str(v, "Stage Name"),
         num_tasks: get_int(v, "Number of Tasks"),
-        rdd_infos: match v.get("RDD Info") {
-            Some(Value::Array(a)) => a.iter().map(rdd_info).collect(),
-            _ => vec![],
-        },
+        rdd_infos: arr(v.get("RDD Info")).map(|a| a.iter().map(rdd_info).collect()).unwrap_or_default(),
         parent_ids: int_list(v.get("Parent IDs")),
         details: opt_str(v, "Details").unwrap_or_default(),
         submission_time: opt_long(v, "Submission Time"),
@@ -655,8 +672,8 @@ fn block_manager(v: Option<&Value>) -> Option<(String, String, i32)> {
 }
 
 fn stack_trace(v: Option<&Value>) -> Vec<String> {
-    match v {
-        Some(Value::Array(a)) => a
+    match arr(v) {
+        Some(a) => a
             .iter()
             .map(|l| {
                 let cls = get_str(l, "Declaring Class");
@@ -673,7 +690,7 @@ fn stack_trace(v: Option<&Value>) -> Vec<String> {
                 format!("{cls}.{m}({loc})")
             })
             .collect(),
-        _ => vec![],
+        None => vec![],
     }
 }
 
@@ -714,16 +731,17 @@ fn task_end_reason(v: &Value) -> TaskEndReason {
 }
 
 fn resource_requests(v: Option<&Value>) -> Vec<(String, ResourceRequest)> {
-    match v {
-        Some(Value::Object(m)) => m
+    let null = Value::new();
+    match v.and_then(|x| x.as_object()) {
+        Some(m) => m
             .iter()
             .map(|(k, r)| {
-                let amount = r.get("Amount").cloned().unwrap_or(Value::Null);
+                let amount = r.get("Amount").unwrap_or(&null);
                 (
-                    k.clone(),
+                    k.to_string(),
                     ResourceRequest {
                         name: get_str(r, "Resource Name"),
-                        amount_long: as_long(&amount),
+                        amount_long: as_long(amount),
                         amount_double: amount.as_f64().unwrap_or(0.0),
                         discovery_script: get_str(r, "Discovery Script"),
                         vendor: get_str(r, "Vendor"),
@@ -731,18 +749,39 @@ fn resource_requests(v: Option<&Value>) -> Vec<(String, ResourceRequest)> {
                 )
             })
             .collect(),
-        _ => vec![],
+        None => vec![],
     }
 }
 
 /// Parse one event-log line. `Ok(None)` means the line is valid JSON but an
 /// event the history server ignores.
-pub fn parse_event(line: &str) -> Result<Event, serde_json::Error> {
-    let v: Value = serde_json::from_str(line)?;
+pub fn parse_event(line: &str) -> Result<Event, sonic_rs::Error> {
+    let v: Value = sonic_rs::from_str(line)?;
     Ok(event_from_value(&v))
 }
 
+pub fn parse_event_bytes(line: &[u8]) -> Result<Event, sonic_rs::Error> {
+    let v: Value = sonic_rs::from_slice(line)?;
+    Ok(event_from_value(&v))
+}
+
+/// Round-trips a (rare, small) sonic value into the serde_json model.
+fn to_serde(v: &Value) -> serde_json::Value {
+    serde_json::from_str(&sonic_rs::to_string(v).unwrap_or_default()).unwrap_or(serde_json::Value::Null)
+}
+
+fn plan_info(v: Option<&Value>) -> SparkPlanInfo {
+    v.and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or(SparkPlanInfo {
+        node_name: String::new(),
+        simple_string: String::new(),
+        children: vec![],
+        metrics: vec![],
+    })
+}
+
 pub fn event_from_value(v: &Value) -> Event {
+    let null = Value::new();
+    let null = &null;
     let name = get_str(v, "Event");
     let short = name.rsplit('.').next().unwrap_or(&name);
     match short {
@@ -770,19 +809,19 @@ pub fn event_from_value(v: &Value) -> Event {
             task: resource_requests(v.get("Task Resource Requests")),
         },
         "SparkListenerExecutorAdded" => {
-            let info = v.get("Executor Info").cloned().unwrap_or(Value::Null);
+            let info = v.get("Executor Info").unwrap_or(null);
             Event::ExecutorAdded {
                 time: get_long(v, "Timestamp"),
                 executor_id: get_str(v, "Executor ID"),
-                host: get_str(&info, "Host"),
-                total_cores: get_int(&info, "Total Cores"),
+                host: get_str(info, "Host"),
+                total_cores: get_int(info, "Total Cores"),
                 log_urls: map_from_json(info.get("Log Urls")),
-                attributes: map_from_json(opt_ref(&info, "Attributes")),
-                resources: match opt_ref(&info, "Resources") {
-                    Some(Value::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    _ => vec![],
+                attributes: map_from_json(opt_ref(info, "Attributes")),
+                resources: match opt_ref(info, "Resources").and_then(|r| r.as_object()) {
+                    Some(m) => m.iter().map(|(k, v)| (k.to_string(), to_serde(v))).collect(),
+                    None => vec![],
                 },
-                resource_profile_id: opt_int(&info, "Resource Profile Id").unwrap_or(0),
+                resource_profile_id: opt_int(info, "Resource Profile Id").unwrap_or(0),
             }
         }
         "SparkListenerExecutorRemoved" => Event::ExecutorRemoved {
@@ -805,9 +844,9 @@ pub fn event_from_value(v: &Value) -> Event {
         "SparkListenerBlockManagerRemoved" => Event::BlockManagerRemoved,
         "SparkListenerJobStart" => {
             let stage_ids = int_list(v.get("Stage IDs"));
-            let stage_infos = match opt_ref(v, "Stage Infos") {
-                Some(Value::Array(a)) => a.iter().map(stage_info).collect(),
-                _ => stage_ids
+            let stage_infos = match arr(opt_ref(v, "Stage Infos")) {
+                Some(a) => a.iter().map(stage_info).collect(),
+                None => stage_ids
                     .iter()
                     .map(|id| StageInfo {
                         stage_id: *id,
@@ -841,16 +880,16 @@ pub fn event_from_value(v: &Value) -> Event {
             succeeded: v.get("Job Result").map(|r| get_str(r, "Result") == "JobSucceeded").unwrap_or(false),
         },
         "SparkListenerStageSubmitted" => Event::StageSubmitted {
-            info: stage_info(v.get("Stage Info").unwrap_or(&Value::Null)),
+            info: stage_info(v.get("Stage Info").unwrap_or(null)),
             properties: properties(v),
         },
-        "SparkListenerStageCompleted" => Event::StageCompleted { info: stage_info(v.get("Stage Info").unwrap_or(&Value::Null)) },
+        "SparkListenerStageCompleted" => Event::StageCompleted { info: stage_info(v.get("Stage Info").unwrap_or(null)) },
         "SparkListenerTaskStart" => Event::TaskStart {
             stage_id: get_int(v, "Stage ID"),
             stage_attempt_id: opt_int(v, "Stage Attempt ID").unwrap_or(0),
-            info: task_info(v.get("Task Info").unwrap_or(&Value::Null)),
+            info: task_info(v.get("Task Info").unwrap_or(null)),
         },
-        "SparkListenerTaskGettingResult" => Event::TaskGettingResult { info: task_info(v.get("Task Info").unwrap_or(&Value::Null)) },
+        "SparkListenerTaskGettingResult" => Event::TaskGettingResult { info: task_info(v.get("Task Info").unwrap_or(null)) },
         "SparkListenerTaskEnd" => {
             if opt_ref(v, "Task Info").is_none() {
                 return Event::Other;
@@ -858,16 +897,16 @@ pub fn event_from_value(v: &Value) -> Event {
             Event::TaskEnd {
                 stage_id: get_int(v, "Stage ID"),
                 stage_attempt_id: opt_int(v, "Stage Attempt ID").unwrap_or(0),
-                reason: task_end_reason(v.get("Task End Reason").unwrap_or(&Value::Null)),
-                info: task_info(v.get("Task Info").unwrap_or(&Value::Null)),
+                reason: task_end_reason(v.get("Task End Reason").unwrap_or(null)),
+                info: task_info(v.get("Task Info").unwrap_or(null)),
                 executor_metrics: executor_metrics(v.get("Task Executor Metrics")),
                 metrics: task_metrics(v.get("Task Metrics")),
             }
         }
         "SparkListenerUnpersistRDD" => Event::UnpersistRdd { rdd_id: get_int(v, "RDD ID") },
         "SparkListenerExecutorMetricsUpdate" => {
-            let accum_updates = match v.get("Metrics Updated") {
-                Some(Value::Array(a)) => a
+            let accum_updates = match arr(v.get("Metrics Updated")) {
+                Some(a) => a
                     .iter()
                     .map(|u| {
                         (
@@ -878,14 +917,14 @@ pub fn event_from_value(v: &Value) -> Event {
                         )
                     })
                     .collect(),
-                _ => vec![],
+                None => vec![],
             };
-            let executor_updates = match opt_ref(v, "Executor Metrics Updated") {
-                Some(Value::Array(a)) => a
+            let executor_updates = match arr(opt_ref(v, "Executor Metrics Updated")) {
+                Some(a) => a
                     .iter()
                     .map(|u| ((get_int(u, "Stage ID"), get_int(u, "Stage Attempt ID")), executor_metrics(u.get("Executor Metrics"))))
                     .collect(),
-                _ => vec![],
+                None => vec![],
             };
             Event::ExecutorMetricsUpdate { exec_id: get_str(v, "Executor ID"), accum_updates, executor_updates }
         }
@@ -896,15 +935,15 @@ pub fn event_from_value(v: &Value) -> Event {
             metrics: executor_metrics(v.get("Executor Metrics")),
         },
         "SparkListenerBlockUpdated" => {
-            let i = v.get("Block Updated Info").cloned().unwrap_or(Value::Null);
+            let i = v.get("Block Updated Info").unwrap_or(null);
             let (e, h, p) = block_manager(i.get("Block Manager ID")).unwrap_or_default();
             Event::BlockUpdated {
                 executor_id: e,
                 host_port: format!("{h}:{p}"),
-                block_id: get_str(&i, "Block ID"),
+                block_id: get_str(i, "Block ID"),
                 storage_level: i.get("Storage Level").map(storage_level).unwrap_or_default(),
-                mem_size: get_long(&i, "Memory Size"),
-                disk_size: get_long(&i, "Disk Size"),
+                mem_size: get_long(i, "Memory Size"),
+                disk_size: get_long(i, "Disk Size"),
             }
         }
         "SparkListenerExecutorBlacklisted" | "SparkListenerExecutorExcluded" => {
@@ -926,12 +965,12 @@ pub fn event_from_value(v: &Value) -> Event {
             stage_attempt_id: get_int(v, "stageAttemptId"),
         },
         "SparkListenerMiscellaneousProcessAdded" => {
-            let info = v.get("info").cloned().unwrap_or(Value::Null);
+            let info = v.get("info").unwrap_or(null);
             Event::MiscProcessAdded {
                 time: get_long(v, "time"),
                 process_id: get_str(v, "processId"),
-                host_port: get_str(&info, "hostPort"),
-                cores: get_int(&info, "cores"),
+                host_port: get_str(info, "hostPort"),
+                cores: get_int(info, "cores"),
                 logs: map_from_json(info.get("logUrlInfo")),
             }
         }
@@ -941,28 +980,18 @@ pub fn event_from_value(v: &Value) -> Event {
             description: get_str(v, "description"),
             details: get_str(v, "details"),
             physical_plan_description: get_str(v, "physicalPlanDescription"),
-            plan: v.get("sparkPlanInfo").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or(SparkPlanInfo {
-                node_name: String::new(),
-                simple_string: String::new(),
-                children: vec![],
-                metrics: vec![],
-            }),
+            plan: plan_info(v.get("sparkPlanInfo")),
             time: get_long(v, "time"),
             modified_configs: map_from_json(opt_ref(v, "modifiedConfigs")),
         },
         "SparkListenerSQLAdaptiveExecutionUpdate" => Event::SqlAdaptiveExecutionUpdate {
             execution_id: get_long(v, "executionId"),
             physical_plan_description: get_str(v, "physicalPlanDescription"),
-            plan: v.get("sparkPlanInfo").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or(SparkPlanInfo {
-                node_name: String::new(),
-                simple_string: String::new(),
-                children: vec![],
-                metrics: vec![],
-            }),
+            plan: plan_info(v.get("sparkPlanInfo")),
         },
         "SparkListenerSQLAdaptiveSQLMetricUpdates" => Event::SqlAdaptiveSqlMetricUpdates {
             execution_id: get_long(v, "executionId"),
-            metrics: v.get("sqlPlanMetrics").and_then(|p| serde_json::from_value(p.clone()).ok()).unwrap_or_default(),
+            metrics: v.get("sqlPlanMetrics").and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or_default(),
         },
         "SparkListenerSQLExecutionEnd" => Event::SqlExecutionEnd {
             execution_id: get_long(v, "executionId"),
@@ -971,16 +1000,16 @@ pub fn event_from_value(v: &Value) -> Event {
         },
         "SparkListenerDriverAccumUpdates" => Event::DriverAccumUpdates {
             execution_id: get_long(v, "executionId"),
-            updates: match v.get("accumUpdates") {
-                Some(Value::Array(a)) => a
+            updates: match arr(v.get("accumUpdates")) {
+                Some(a) => a
                     .iter()
-                    .filter_map(|p| match p {
-                        Value::Array(x) if x.len() == 2 => Some((as_long(&x[0]), as_long(&x[1]))),
-                        Value::Object(_) => p.as_object().and_then(|o| o.iter().next().map(|(k, v)| (k.parse().unwrap_or(0), as_long(v)))),
+                    .filter_map(|p| match view(p) {
+                        V::Arr(x) if x.len() == 2 => Some((as_long(&x[0]), as_long(&x[1]))),
+                        V::Obj(o) => o.iter().next().map(|(k, v)| (k.parse().unwrap_or(0), as_long(v))),
                         _ => None,
                     })
                     .collect(),
-                _ => vec![],
+                None => vec![],
             },
         },
         _ => Event::Other,

@@ -2,6 +2,8 @@
 //! listing / replay parts of `FsHistoryProvider`), over any [`LogStore`].
 
 pub mod codec;
+pub mod parallel;
+pub mod tail;
 
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Arc;

@@ -1,0 +1,490 @@
+//! Deterministic bottleneck rules. Every finding carries the numbers that
+//! triggered it (`evidence`) and a recommendation that is phrased as what to
+//! try, because a log shows symptoms, not causes.
+//!
+//! GC time is reported as a metric only; Ember does not recommend GC tuning.
+
+use std::sync::LazyLock;
+
+use ember_core::status::model::{StageStatus, TaskDataWrapper};
+use ember_core::status::store::AppStore;
+use regex::Regex;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::cost::{self, CostProfile};
+use crate::plan::{self, PlanView};
+use crate::props::{self, Props, fmt_bytes, fmt_ms};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Severity {
+    Info,
+    Warn,
+    Critical,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Info => "INFO",
+            Severity::Warn => "WARN",
+            Severity::Critical => "CRITICAL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Category {
+    Skew,
+    Spill,
+    Gc,
+    Oom,
+    SmallFiles,
+    Idle,
+    Broadcast,
+}
+
+impl Category {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Skew => "SKEW",
+            Category::Spill => "SPILL",
+            Category::Gc => "GC",
+            Category::Oom => "OOM",
+            Category::SmallFiles => "SMALL_FILES",
+            Category::Idle => "IDLE",
+            Category::Broadcast => "BROADCAST",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Finding {
+    pub id: String,
+    pub category: Category,
+    pub severity: Severity,
+    pub stage_id: Option<i32>,
+    pub stage_attempt_id: Option<i32>,
+    pub sql_execution_id: Option<i64>,
+    pub title: String,
+    pub evidence: serde_json::Value,
+    pub recommendation: String,
+    pub estimated_savings_pct: Option<f64>,
+}
+
+/// Thresholds from the Ember spec (section 2.5.1).
+#[derive(Debug, Clone)]
+pub struct Thresholds {
+    pub skew_min_tasks: usize,
+    pub skew_min_p99_ms: i64,
+    pub skew_ratio: f64,
+    pub spill_bytes: i64,
+    pub gc_fraction: f64,
+    pub gc_min_run_ms: i64,
+    pub small_files_min: i64,
+    pub small_file_avg_bytes: i64,
+    pub idle_fraction: f64,
+    pub idle_min_app_ms: i64,
+    pub broadcast_side_bytes: i64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds {
+            skew_min_tasks: 20,
+            skew_min_p99_ms: 30_000,
+            skew_ratio: 5.0,
+            spill_bytes: 100 << 20,
+            gc_fraction: 0.15,
+            gc_min_run_ms: 60_000,
+            small_files_min: 1000,
+            small_file_avg_bytes: 8 << 20,
+            idle_fraction: 0.40,
+            idle_min_app_ms: 120_000,
+            broadcast_side_bytes: 100 << 20,
+        }
+    }
+}
+
+fn fid(cat: Category, scope: &str) -> String {
+    format!("{}-{:08x}", cat.as_str().to_ascii_lowercase(), xxhash_rust::xxh3::xxh3_64(scope.as_bytes()) as u32)
+}
+
+/// Spark's `taskSummary` index rule: `min((q * n).toLong, n - 1)` on sorted values.
+pub fn quantile(sorted: &[i64], q: f64) -> i64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let i = ((q * sorted.len() as f64) as usize).min(sorted.len() - 1);
+    sorted[i]
+}
+
+fn successful<'a>(store: &'a AppStore, key: (i32, i32)) -> Vec<&'a TaskDataWrapper> {
+    store.tasks_of_stage(key).into_iter().filter(|t| t.status == "SUCCESS").collect()
+}
+
+fn shuffle_read(t: &TaskDataWrapper) -> i64 {
+    t.api_metrics().map(|m| m.shuffle_remote_bytes_read + m.shuffle_local_bytes_read).unwrap_or(0)
+}
+
+fn stage_label(store: &AppStore, key: (i32, i32)) -> String {
+    let name = store.stages.get(&key).map(|s| s.info.name.clone()).unwrap_or_default();
+    let short = name.split_whitespace().next().unwrap_or("").to_string();
+    if key.1 > 0 { format!("stage {}.{} ({short})", key.0, key.1) } else { format!("stage {} ({short})", key.0) }
+}
+
+/// Latest attempt of every stage that ran.
+fn stage_keys(store: &AppStore) -> Vec<(i32, i32)> {
+    let mut latest: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
+    for (s, a) in store.stages.keys() {
+        let e = latest.entry(*s).or_insert(*a);
+        if *a > *e {
+            *e = *a;
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(s, a)| (s, a))
+        .filter(|k| store.stages.get(k).is_some_and(|s| s.info.status != StageStatus::Skipped && s.info.status != StageStatus::Pending))
+        .collect()
+}
+
+pub fn skew(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
+    let mut out = vec![];
+    for key in stage_keys(store) {
+        let tasks = successful(store, key);
+        if tasks.len() < th.skew_min_tasks {
+            continue;
+        }
+        let mut d: Vec<i64> = tasks.iter().map(|t| t.duration).collect();
+        d.sort_unstable();
+        let mut sr: Vec<i64> = tasks.iter().map(|t| shuffle_read(t)).collect();
+        sr.sort_unstable();
+        let (p50, p99, max) = (quantile(&d, 0.5), quantile(&d, 0.99), *d.last().unwrap());
+        let (s50, s99) = (quantile(&sr, 0.5), quantile(&sr, 0.99));
+        let dur_ratio = p99 as f64 / p50.max(1) as f64;
+        let shuffle_ratio = s99 as f64 / s50.max(1) as f64;
+        if p99 <= th.skew_min_p99_ms || (dur_ratio <= th.skew_ratio && shuffle_ratio <= th.skew_ratio) {
+            continue;
+        }
+        let mut stragglers: Vec<&&TaskDataWrapper> = tasks.iter().collect();
+        stragglers.sort_by_key(|t| std::cmp::Reverse(t.duration));
+        let top: Vec<serde_json::Value> = stragglers
+            .iter()
+            .take(5)
+            .map(|t| json!({"taskId": t.task_id, "index": t.index, "executorId": t.executor_id, "durationMs": t.duration, "shuffleReadBytes": shuffle_read(t)}))
+            .collect();
+        let aqe = p.bool_or("spark.sql.adaptive.enabled", true);
+        let skew_join = p.bool_or("spark.sql.adaptive.skewJoin.enabled", true);
+        let rec = if !aqe {
+            "Enable adaptive execution: spark.sql.adaptive.enabled=true and spark.sql.adaptive.skewJoin.enabled=true, so Spark splits oversized shuffle partitions at join time.".to_string()
+        } else if !skew_join {
+            "Enable spark.sql.adaptive.skewJoin.enabled=true so AQE splits the oversized partitions.".to_string()
+        } else {
+            "AQE skew-join handling was already on, so the skew is either not in a join or below spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes. Look at the key distribution of this stage's shuffle; salting the hot key(s) is the usual fix.".to_string()
+        };
+        let sev = if max as f64 / p50.max(1) as f64 > 20.0 && max > 300_000 { Severity::Critical } else { Severity::Warn };
+        let stage_ms = store.stages.get(&key).and_then(|s| Some(s.info.completion_time? - s.info.first_task_launched_time?)).unwrap_or(max);
+        // if the slowest tasks ran at p99 instead, the stage could end this much sooner (upper bound)
+        let savings = if stage_ms > 0 { Some(((max - p99.max(p50)) as f64 / stage_ms as f64 * 100.0).clamp(0.0, 100.0)) } else { None };
+        out.push(Finding {
+            id: fid(Category::Skew, &format!("{key:?}")),
+            category: Category::Skew,
+            severity: sev,
+            stage_id: Some(key.0),
+            stage_attempt_id: Some(key.1),
+            sql_execution_id: None,
+            title: format!(
+                "Skewed tasks in {}: p99 {} vs median {} ({:.1}×)",
+                stage_label(store, key),
+                fmt_ms(p99 as f64),
+                fmt_ms(p50 as f64),
+                dur_ratio
+            ),
+            evidence: json!({
+                "tasks": tasks.len(),
+                "durationMs": {"p50": p50, "p99": p99, "max": max},
+                "shuffleReadBytes": {"p50": s50, "p99": s99, "max": sr.last().copied().unwrap_or(0)},
+                "durationRatioP99P50": dur_ratio,
+                "shuffleRatioP99P50": shuffle_ratio,
+                "stragglers": top,
+                "config": {"spark.sql.adaptive.enabled": p.display("spark.sql.adaptive.enabled"), "spark.sql.adaptive.skewJoin.enabled": p.display("spark.sql.adaptive.skewJoin.enabled")},
+            }),
+            recommendation: rec,
+            estimated_savings_pct: savings,
+        });
+    }
+    out
+}
+
+pub fn spill(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
+    let mut out = vec![];
+    for key in stage_keys(store) {
+        let s = &store.stages[&key].info;
+        let m = &s.metrics;
+        if m.disk_bytes_spilled <= th.spill_bytes {
+            continue;
+        }
+        let peak = successful(store, key).iter().filter_map(|t| t.api_metrics()).map(|m| m.peak_execution_memory).max().unwrap_or(0);
+        let shuffle_in = m.shuffle_remote_bytes_read + m.shuffle_local_bytes_read;
+        let parts = p.i64_or("spark.sql.shuffle.partitions", 200);
+        let rec = if shuffle_in > 0 {
+            // heuristic target of ~128 MiB of shuffle input per partition
+            let target = ((shuffle_in as f64 / (128u64 << 20) as f64).ceil() as i64).max(parts * 2);
+            format!(
+                "This stage spills while reading {} of shuffle data in {} tasks. Try more, smaller partitions (spark.sql.shuffle.partitions {} → ~{}, a ~128 MiB-per-partition heuristic; with AQE also check spark.sql.adaptive.advisoryPartitionSizeInBytes), or more memory per task (spark.executor.memory {}).",
+                fmt_bytes(shuffle_in as f64),
+                s.num_tasks,
+                parts,
+                target,
+                p.display("spark.executor.memory")
+            )
+        } else {
+            format!(
+                "Give each task more execution memory: raise spark.executor.memory ({}) or lower spark.executor.cores ({}) so fewer tasks share the heap, or split the input into more partitions.",
+                p.display("spark.executor.memory"),
+                p.display("spark.executor.cores")
+            )
+        };
+        let sev = if m.disk_bytes_spilled > 10 << 30 { Severity::Critical } else { Severity::Warn };
+        out.push(Finding {
+            id: fid(Category::Spill, &format!("{key:?}")),
+            category: Category::Spill,
+            severity: sev,
+            stage_id: Some(key.0),
+            stage_attempt_id: Some(key.1),
+            sql_execution_id: None,
+            title: format!("{} spilled {} to disk", stage_label(store, key), fmt_bytes(m.disk_bytes_spilled as f64)),
+            evidence: json!({
+                "diskBytesSpilled": m.disk_bytes_spilled,
+                "memoryBytesSpilled": m.memory_bytes_spilled,
+                "peakExecutionMemoryMaxTask": peak,
+                "shuffleReadBytes": shuffle_in,
+                "inputBytes": m.input_bytes_read,
+                "tasks": s.num_tasks,
+                "config": {"spark.sql.shuffle.partitions": p.display("spark.sql.shuffle.partitions"), "spark.executor.memory": p.display("spark.executor.memory")},
+            }),
+            recommendation: rec,
+            estimated_savings_pct: None,
+        });
+    }
+    out
+}
+
+pub fn gc(store: &AppStore, p: &Props, th: &Thresholds) -> Vec<Finding> {
+    let mut out = vec![];
+    for key in stage_keys(store) {
+        let m = &store.stages[&key].info.metrics;
+        if m.executor_run_time < th.gc_min_run_ms {
+            continue;
+        }
+        let frac = m.jvm_gc_time as f64 / m.executor_run_time.max(1) as f64;
+        if frac <= th.gc_fraction {
+            continue;
+        }
+        // worst executors by GC share within this stage
+        let mut per: std::collections::BTreeMap<&str, (i64, i64)> = std::collections::BTreeMap::new();
+        for t in successful(store, key) {
+            if let Some(tm) = t.api_metrics() {
+                let e = per.entry(t.executor_id.as_str()).or_default();
+                e.0 += tm.jvm_gc_time;
+                e.1 += tm.executor_run_time;
+            }
+        }
+        let mut worst: Vec<(&str, f64, i64)> = per.iter().filter(|(_, v)| v.1 > 0).map(|(k, v)| (*k, v.0 as f64 / v.1 as f64, v.0)).collect();
+        worst.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        worst.truncate(5);
+        out.push(Finding {
+            id: fid(Category::Gc, &format!("{key:?}")),
+            category: Category::Gc,
+            severity: if frac > 0.30 { Severity::Critical } else { Severity::Warn },
+            stage_id: Some(key.0),
+            stage_attempt_id: Some(key.1),
+            sql_execution_id: None,
+            title: format!("{}: {:.0}% of task time in JVM GC", stage_label(store, key), frac * 100.0),
+            evidence: json!({
+                "gcTimeMs": m.jvm_gc_time,
+                "executorRunTimeMs": m.executor_run_time,
+                "gcFraction": frac,
+                "worstExecutors": worst.iter().map(|(e, f, g)| json!({"executorId": e, "gcFraction": f, "gcTimeMs": g})).collect::<Vec<_>>(),
+            }),
+            recommendation: format!(
+                "High GC time usually means too much live data per task. Reduce memory pressure per task: more partitions for this stage, fewer concurrent tasks per executor (spark.executor.cores {}), or less cached data on the heap.",
+                p.display("spark.executor.cores")
+            ),
+            estimated_savings_pct: Some((frac - th.gc_fraction).max(0.0) * 100.0),
+        });
+    }
+    out
+}
+
+static OOM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)exit code:? ?137|exit status:? ?137|sigkill|outofmemory|oom|container killed|exceeding (physical )?memory limits|killed by external signal|code 143").unwrap()
+});
+
+pub fn oom(store: &AppStore, p: &Props) -> Vec<Finding> {
+    let lost: Vec<_> = store
+        .executors
+        .values()
+        .filter(|e| e.remove_reason.as_deref().is_some_and(|r| OOM.is_match(r)))
+        .collect();
+    if lost.is_empty() {
+        return vec![];
+    }
+    let failed_tasks = store.tasks.values().filter(|t| t.error_message.as_deref().is_some_and(|m| m.contains("ExecutorLostFailure"))).count();
+    vec![Finding {
+        id: fid(Category::Oom, "executors"),
+        category: Category::Oom,
+        severity: Severity::Critical,
+        stage_id: None,
+        stage_attempt_id: None,
+        sql_execution_id: None,
+        title: format!("{} executor(s) killed for exceeding memory", lost.len()),
+        evidence: json!({
+            "executors": lost.iter().take(20).map(|e| json!({"executorId": e.id, "host": e.host_port, "removeTime": e.remove_time, "reason": e.remove_reason})).collect::<Vec<_>>(),
+            "tasksLostWithExecutors": failed_tasks,
+            "config": {
+                "spark.executor.memory": p.display("spark.executor.memory"),
+                "spark.executor.memoryOverhead": p.display("spark.executor.memoryOverhead"),
+                "spark.executor.cores": p.display("spark.executor.cores"),
+            },
+        }),
+        recommendation: format!(
+            "Containers were killed by the cluster manager, which usually means off-heap use (shuffle buffers, Python workers, native libraries) exceeded the overhead allowance. Raise spark.executor.memoryOverhead (now {}) or run fewer tasks per executor (spark.executor.cores {}).",
+            p.display("spark.executor.memoryOverhead"),
+            p.display("spark.executor.cores")
+        ),
+        estimated_savings_pct: None,
+    }]
+}
+
+pub fn small_files(store: &AppStore, views: &[PlanView], th: &Thresholds) -> Vec<Finding> {
+    let mut out = vec![];
+    for v in views {
+        for n in v.nodes() {
+            if !plan::is_scan(&n.name) {
+                continue;
+            }
+            let files = v.metric(n, "number of files read").unwrap_or(0);
+            let bytes = v.metric(n, "size of files read").unwrap_or(0);
+            if files < th.small_files_min || files == 0 || bytes / files >= th.small_file_avg_bytes {
+                continue;
+            }
+            let table = plan::scan_table(n).unwrap_or_else(|| "(unnamed scan)".into());
+            let fmt = n.desc.to_ascii_lowercase();
+            let rec = if fmt.contains("iceberg") || n.name.starts_with("BatchScan") {
+                format!("Compact the table: CALL <catalog>.system.rewrite_data_files('{table}').")
+            } else if fmt.contains("delta") {
+                format!("Compact the table: OPTIMIZE {table}.")
+            } else {
+                "Compact the files at the source (fewer, larger files), or fix the writer that produced them, e.g. repartition before writing.".to_string()
+            };
+            out.push(Finding {
+                id: fid(Category::SmallFiles, &format!("{}:{}", v.exec.execution_id, n.id)),
+                category: Category::SmallFiles,
+                severity: if files >= 10 * th.small_files_min { Severity::Critical } else { Severity::Warn },
+                stage_id: None,
+                stage_attempt_id: None,
+                sql_execution_id: Some(v.exec.execution_id),
+                title: format!("Query {} read {} files averaging {} from {}", v.exec.execution_id, files, fmt_bytes(bytes as f64 / files as f64), table),
+                evidence: json!({"table": table, "filesRead": files, "bytesRead": bytes, "avgFileBytes": bytes / files, "node": n.name, "metadataTimeMs": v.metric(n, "metadata time")}),
+                recommendation: rec,
+                estimated_savings_pct: None,
+            });
+        }
+    }
+    let _ = store;
+    out
+}
+
+pub fn idle(store: &AppStore, p: &Props, th: &Thresholds, profile: &CostProfile) -> Vec<Finding> {
+    let u = cost::utilization(store);
+    if u.app_end_ms - u.app_start_ms < th.idle_min_app_ms || u.allocated_core_ms <= 0.0 || u.idle_fraction <= th.idle_fraction {
+        return vec![];
+    }
+    let est = cost::estimate(store, profile);
+    let wasted_core_h = (u.allocated_core_ms - u.busy_core_ms) / 3_600_000.0;
+    let wasted_usd = est.total_usd * u.idle_fraction;
+    let gap_ms: i64 = u.driver_gaps.iter().map(|(a, b)| b - a).sum();
+    let dyn_alloc = p.bool_or("spark.dynamicAllocation.enabled", false);
+    let rec = if gap_ms as f64 > 0.5 * (u.app_end_ms - u.app_start_ms) as f64 {
+        format!(
+            "Most idle time falls between jobs ({} with no job running): the driver is the bottleneck (collects, Python/driver-side work, or waiting on external systems). {}",
+            fmt_ms(gap_ms as f64),
+            if dyn_alloc { "" } else { "Dynamic allocation (spark.dynamicAllocation.enabled=true) would release executors during those gaps." }
+        )
+    } else if !dyn_alloc {
+        "Executors sat idle while jobs ran. Enable dynamic allocation (spark.dynamicAllocation.enabled=true with shuffle tracking or an external shuffle service) or request fewer executors.".to_string()
+    } else {
+        format!(
+            "Dynamic allocation is on but executors still idled; consider a shorter spark.dynamicAllocation.executorIdleTimeout ({}) or a lower maxExecutors.",
+            p.display("spark.dynamicAllocation.executorIdleTimeout")
+        )
+    };
+    vec![Finding {
+        id: fid(Category::Idle, "app"),
+        category: Category::Idle,
+        severity: if u.idle_fraction > 0.7 && wasted_core_h > 1.0 { Severity::Critical } else { Severity::Warn },
+        stage_id: None,
+        stage_attempt_id: None,
+        sql_execution_id: None,
+        title: format!("{:.0}% of allocated core time was idle ({:.1} core-hours, ≈${:.2})", u.idle_fraction * 100.0, wasted_core_h, wasted_usd),
+        evidence: json!({
+            "allocatedCoreHours": u.allocated_core_ms / 3_600_000.0,
+            "busyCoreHours": u.busy_core_ms / 3_600_000.0,
+            "idleFraction": u.idle_fraction,
+            "wastedUsdEstimate": wasted_usd,
+            "longestGapsWithoutJobs": u.driver_gaps.iter().map(|(a, b)| json!({"from": a, "to": b, "ms": b - a})).collect::<Vec<_>>(),
+            "config": {"spark.dynamicAllocation.enabled": p.display("spark.dynamicAllocation.enabled")},
+        }),
+        recommendation: rec,
+        estimated_savings_pct: Some(u.idle_fraction * 100.0),
+    }]
+}
+
+pub fn broadcast(views: &[PlanView], p: &Props, th: &Thresholds) -> Vec<Finding> {
+    if props::broadcast_threshold(p).is_some() {
+        return vec![];
+    }
+    let mut out = vec![];
+    for v in views {
+        for n in v.nodes() {
+            if !n.name.starts_with("SortMergeJoin") || n.desc.contains("FullOuter") {
+                continue;
+            }
+            let sides: Vec<i64> = v
+                .children(n.id)
+                .iter()
+                .map(|c| {
+                    let ex = v.node(*c).filter(|x| x.name.starts_with("Exchange")).or_else(|| v.find_below(*c, |x| x.name.starts_with("Exchange")));
+                    ex.and_then(|x| v.metric(x, "data size")).unwrap_or(-1)
+                })
+                .collect();
+            let known: Vec<i64> = sides.iter().copied().filter(|s| *s >= 0).collect();
+            let Some(small) = known.iter().min().copied() else { continue };
+            if known.len() < 2 || small >= th.broadcast_side_bytes {
+                continue;
+            }
+            let suggest = ((small as f64 * 2.0) / (1 << 20) as f64).ceil().max(10.0) as i64;
+            out.push(Finding {
+                id: fid(Category::Broadcast, &format!("{}:{}", v.exec.execution_id, n.id)),
+                category: Category::Broadcast,
+                severity: Severity::Warn,
+                stage_id: None,
+                stage_attempt_id: None,
+                sql_execution_id: Some(v.exec.execution_id),
+                title: format!("Query {} sort-merge joined a {} side with broadcast joins disabled", v.exec.execution_id, fmt_bytes(small as f64)),
+                evidence: json!({"join": n.desc.chars().take(300).collect::<String>(), "sideShuffleBytes": sides, "spark.sql.autoBroadcastJoinThreshold": p.display("spark.sql.autoBroadcastJoinThreshold")}),
+                recommendation: format!(
+                    "spark.sql.autoBroadcastJoinThreshold is -1, so this join shuffled and sorted both sides although one is only {}. Re-enable it (e.g. {}m) or add a /*+ BROADCAST(t) */ hint on the small side.",
+                    fmt_bytes(small as f64),
+                    suggest
+                ),
+                estimated_savings_pct: None,
+            });
+        }
+    }
+    out
+}

@@ -1,0 +1,531 @@
+//! `/v2`: Ember's own API (diagnostics, cost, timelines, lakehouse lineage,
+//! run diffs). Unlike `/api/v1` it has no Spark compatibility constraints,
+//! so it returns compact JSON and a packed binary format for task timelines.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock};
+
+use axum::body::Body;
+use axum::http::{HeaderValue, Response, StatusCode, header};
+use ember_core::status::store::AppStore;
+use ember_diagnostics::{cost, diff, plan};
+use ember_ingest::provider::{HistoryProvider, LoadedApp};
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::api::{Query, q_first};
+
+pub struct V2Error(pub StatusCode, pub String);
+type R = Result<Response<Body>, V2Error>;
+
+fn nf(m: impl Into<String>) -> V2Error {
+    V2Error(StatusCode::NOT_FOUND, m.into())
+}
+fn bad(m: impl Into<String>) -> V2Error {
+    V2Error(StatusCode::BAD_REQUEST, m.into())
+}
+
+pub fn json(v: &Value) -> Response<Body> {
+    Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .body(Body::from(serde_json::to_vec(v).unwrap_or_default()))
+        .unwrap()
+}
+
+pub fn error(e: V2Error) -> Response<Body> {
+    Response::builder()
+        .status(e.0)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Body::from(json!({"error": e.1}).to_string()))
+        .unwrap()
+}
+
+const APP_RESOURCES: [&str; 7] = ["summary", "diagnostics", "timeline", "utilization", "sql", "stages", "report"];
+
+pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query) -> Response<Body> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let r = match segs.as_slice() {
+        ["status"] => status(p),
+        ["apps"] => apps(p, q),
+        ["apps", id, rest @ ..] => {
+            let (attempt, rest) = match rest.first() {
+                Some(a) if !APP_RESOURCES.contains(a) => (Some(*a), &rest[1..]),
+                _ => (None, rest),
+            };
+            app(p, id, attempt, rest, q)
+        }
+        ["tables"] => tables(p),
+        ["tables", name, "runs"] => table_runs(p, &decode(name)),
+        ["pipelines"] => pipelines(p),
+        ["pipelines", fp, "trends"] => trends(p, &decode(fp), q),
+        ["diff"] => run_diff(p, q),
+        ["cost-profiles"] => cost_profiles(p),
+        _ => Err(nf(format!("no such resource: /v2{path}"))),
+    };
+    r.unwrap_or_else(error)
+}
+
+fn decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_string()
+}
+
+fn index(p: &HistoryProvider) -> Result<&Arc<ember_ingest::indexer::Indexer>, V2Error> {
+    p.index.as_ref().ok_or_else(|| V2Error(StatusCode::SERVICE_UNAVAILABLE, "indexing is disabled (ember.index.enabled=false)".into()))
+}
+
+fn status(p: &Arc<HistoryProvider>) -> R {
+    let (apps, findings) = p.index.as_ref().map(|i| i.catalog.counts()).unwrap_or((0, 0));
+    Ok(json(&json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "sparkCompat": ember_core::config::SPARK_VERSION,
+        "logDirectory": p.log_dir_display(),
+        "applications": p.app_count(),
+        "indexedApplications": apps,
+        "findings": findings,
+        "indexQueue": p.queue_len(),
+        "indexedThisRun": p.indexed_total.load(std::sync::atomic::Ordering::Relaxed),
+        "indexFailures": p.index_failures.load(std::sync::atomic::Ordering::Relaxed),
+        "liveTails": p.tail_count(),
+        "lastScan": *p.last_scan_ms.lock(),
+        "indexing": p.index.is_some(),
+        "dataDir": p.index.as_ref().map(|i| i.data_dir.display().to_string()),
+    })))
+}
+
+/// Prometheus text exposition for `/metrics`.
+pub fn metrics(p: &Arc<HistoryProvider>) -> Response<Body> {
+    let (apps, findings) = p.index.as_ref().map(|i| i.catalog.counts()).unwrap_or((0, 0));
+    let o = std::sync::atomic::Ordering::Relaxed;
+    let body = format!(
+        "# HELP ember_applications Applications found in the log directory.\n# TYPE ember_applications gauge\nember_applications {}\n\
+# HELP ember_indexed_applications Application attempts in the catalog.\n# TYPE ember_indexed_applications gauge\nember_indexed_applications {apps}\n\
+# HELP ember_findings Diagnostic findings in the catalog.\n# TYPE ember_findings gauge\nember_findings {findings}\n\
+# HELP ember_index_queue Attempts waiting to be indexed.\n# TYPE ember_index_queue gauge\nember_index_queue {}\n\
+# HELP ember_indexed_total Attempts indexed since start.\n# TYPE ember_indexed_total counter\nember_indexed_total {}\n\
+# HELP ember_index_failures_total Indexing failures since start.\n# TYPE ember_index_failures_total counter\nember_index_failures_total {}\n\
+# HELP ember_live_tails Running applications followed incrementally.\n# TYPE ember_live_tails gauge\nember_live_tails {}\n",
+        p.app_count(),
+        p.queue_len(),
+        p.indexed_total.load(o),
+        p.index_failures.load(o),
+        p.tail_count()
+    );
+    Response::builder().status(200).header(header::CONTENT_TYPE, "text/plain; version=0.0.4").body(Body::from(body)).unwrap()
+}
+
+fn apps(p: &Arc<HistoryProvider>, q: &Query) -> R {
+    let query = q_first(q, "q").filter(|s| !s.trim().is_empty());
+    let severity = q_first(q, "severity").filter(|s| !s.is_empty());
+    let limit: i64 = q_first(q, "limit").and_then(|v| v.parse().ok()).unwrap_or(500);
+    let mut rows: HashMap<(String, String), ember_store::catalog::AppRow> = HashMap::new();
+    if let Some(ix) = &p.index {
+        for r in ix.catalog.search_apps(query, severity, 100_000).unwrap_or_default() {
+            rows.insert((r.app_id.clone(), r.attempt_id.clone()), r);
+        }
+    }
+    let ql = query.map(|s| s.to_ascii_lowercase());
+    let mut out = vec![];
+    for app in p.listing() {
+        for a in &app.attempts {
+            let key = (app.id.clone(), a.attempt_id.clone().unwrap_or_default());
+            let row = rows.get(&key);
+            let matches_text = ql.as_ref().is_none_or(|s| {
+                app.name.to_ascii_lowercase().contains(s) || app.id.to_ascii_lowercase().contains(s) || a.spark_user.to_ascii_lowercase().contains(s)
+            });
+            if (query.is_some() || severity.is_some()) && row.is_none() && !(severity.is_none() && matches_text) {
+                continue;
+            }
+            out.push(json!({
+                "id": app.id,
+                "attemptId": a.attempt_id,
+                "name": app.name,
+                "user": a.spark_user,
+                "startTime": a.start_time,
+                "endTime": a.end_time,
+                "lastUpdated": a.last_updated,
+                "duration": if a.completed { a.duration } else { ember_core::util::now_ms() - a.start_time },
+                "completed": a.completed,
+                "sparkVersion": a.app_spark_version,
+                "indexed": row.is_some(),
+                "status": row.map(|r| r.status.clone()).unwrap_or_else(|| if a.completed { "COMPLETED".into() } else { "RUNNING".into() }),
+                "costUsd": row.map(|r| r.estimated_cost_usd),
+                "coreHours": row.map(|r| r.core_hours),
+                "idleFraction": row.map(|r| r.idle_fraction),
+                "severity": row.map(|r| r.severity_max.clone()),
+                "findings": row.map(|r| r.findings_count),
+                "tasks": row.map(|r| r.total_tasks),
+                "failedTasks": row.map(|r| r.failed_tasks),
+                "inputBytes": row.map(|r| r.total_input_bytes),
+                "shuffleBytes": row.map(|r| r.total_shuffle_bytes),
+                "spillBytes": row.map(|r| r.total_spill_bytes),
+                "fingerprint": row.map(|r| r.fingerprint.clone()),
+                "tags": row.and_then(|r| serde_json::from_str::<Value>(&r.tags_json).ok()),
+            }));
+        }
+    }
+    out.truncate(limit.max(0) as usize);
+    Ok(json(&Value::Array(out)))
+}
+
+fn load(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>) -> Result<Arc<LoadedApp>, V2Error> {
+    let info = p.app_info(id).ok_or_else(|| nf(format!("no such app: {id}")))?;
+    let att = match attempt {
+        Some(a) => Some(a.to_string()),
+        None => info.attempts.first().and_then(|a| a.attempt_id.clone()),
+    };
+    p.get_app(id, att.as_deref()).ok_or_else(|| nf(format!("unknown app {id}, attempt {}", att.unwrap_or_default())))
+}
+
+fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str], q: &Query) -> R {
+    let ui = load(p, id, attempt)?;
+    let st: &AppStore = &ui.store;
+    match rest {
+        ["summary"] | [] => summary(p, &ui),
+        ["diagnostics"] => diagnostics(p, &ui),
+        ["report"] => diagnostics(p, &ui),
+        ["timeline", "tasks"] => Ok(timeline(st, q)),
+        ["utilization"] => {
+            let bucket = match q_first(q, "bucket").unwrap_or("auto") {
+                "1s" => 1_000,
+                "5s" => 5_000,
+                "30s" => 30_000,
+                "1m" => 60_000,
+                _ => {
+                    let (s, e) = cost::app_window(st);
+                    ((e - s) / 600).max(1_000)
+                }
+            };
+            Ok(json(&json!({
+                "bucketMs": bucket,
+                "summary": cost::utilization(st),
+                "series": cost::utilization_series(st, bucket),
+            })))
+        }
+        ["sql", eid, "graph"] => sql_graph(st, eid.parse().map_err(|_| bad("execution id must be a number"))?),
+        ["stages", sid, att, "skew"] => {
+            let key = (sid.parse().map_err(|_| bad("stage id"))?, att.parse().map_err(|_| bad("attempt"))?);
+            Ok(json(&stage_distribution(st, key)))
+        }
+        _ => Err(nf("no such app resource")),
+    }
+}
+
+fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
+    let st = &ui.store;
+    let row = p.index.as_ref().and_then(|i| i.catalog.app(&ui.app_id, &ui.attempt.info.attempt_id.clone().unwrap_or_default()));
+    let (s, e) = cost::app_window(st);
+    Ok(json(&json!({
+        "id": ui.app_id,
+        "name": ui.app_name,
+        "attempt": ui.attempt.info,
+        "source": ui.source,
+        "loadMillis": ui.replay_millis,
+        "window": {"start": s, "end": e},
+        "counts": {
+            "jobs": st.jobs.len(),
+            "stages": st.stages.len(),
+            "tasksRetained": st.tasks.len(),
+            "executors": st.executors.len(),
+            "sqlExecutions": st.sql_executions.len(),
+        },
+        "catalog": row,
+        "sparkProperties": st.environment.as_ref().map(|e| e.spark_properties.len()),
+    })))
+}
+
+fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
+    let ix = index(p)?;
+    let report = ix.analyze(&ui.store);
+    // config changes against the previous run of the same pipeline, if indexed
+    let mut previous = Value::Null;
+    let fp = ember_store::catalog::pipeline_fingerprint(&ui.app_name);
+    if let Ok(runs) = ix.catalog.pipeline_runs(&fp, 0) {
+        if let Some(prev) = runs.iter().rev().find(|r| r.start_time_ms < ui.attempt.info.start_time) {
+            let att = (!prev.attempt_id.is_empty()).then_some(prev.attempt_id.as_str());
+            if let Some(base) = p.get_app(&prev.app_id, att) {
+                let d = diff::diff(&base.store, &ui.store, &report.cost.profile);
+                previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas});
+            }
+        }
+    }
+    Ok(json(&json!({
+        "appId": ui.app_id,
+        "attemptId": ui.attempt.info.attempt_id,
+        "findings": report.findings,
+        "cost": report.cost,
+        "utilization": report.utilization,
+        "totals": report.totals,
+        "tables": report.tables.iter().map(|(k, v)| json!({"executionId": k, "read": v.read, "written": v.written})).collect::<Vec<_>>(),
+        "previousRun": previous,
+        "notes": [
+            "Recommendations are starting points derived from the event log; the log shows symptoms, not their cause.",
+            "GC time is reported as a measurement only.",
+        ],
+    })))
+}
+
+/// Packed task timeline for the WebGL renderer.
+///
+/// Layout (little-endian): `"EMB1"`, u32 header length H, H bytes of JSON
+/// header (space-padded to a multiple of 8), then N × f64 task id, N × f32
+/// start (ms after `t0`), N × f32 duration (ms), N × i32 executor lane,
+/// N × i32 stage index, N × i32 status index.
+fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
+    let stage: Option<i32> = q_first(q, "stage").and_then(|s| s.parse().ok());
+    let attempt: Option<i32> = q_first(q, "attempt").and_then(|s| s.parse().ok());
+    let mut tasks: Vec<_> = st
+        .tasks
+        .values()
+        .filter(|t| stage.is_none_or(|s| s == t.stage_id) && attempt.is_none_or(|a| a == t.stage_attempt_id))
+        .collect();
+    tasks.sort_by_key(|t| (t.launch_time, t.task_id));
+    let (start, end) = cost::app_window(st);
+    let t0 = tasks.first().map(|t| t.launch_time.min(start)).unwrap_or(start);
+    let mut execs: Vec<String> = st.executors.keys().cloned().collect();
+    execs.sort_by(|a, b| match (a.parse::<i64>(), b.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    });
+    let lane: HashMap<&str, i32> = execs.iter().enumerate().map(|(i, e)| (e.as_str(), i as i32)).collect();
+    let stages: Vec<(i32, i32)> = st.stages.keys().copied().collect();
+    let stage_idx: HashMap<(i32, i32), i32> = stages.iter().enumerate().map(|(i, k)| (*k, i as i32)).collect();
+    let statuses = ["SUCCESS", "FAILED", "KILLED", "RUNNING"];
+    let n = tasks.len();
+    let mut ids = Vec::with_capacity(n * 8);
+    let mut s0 = Vec::with_capacity(n * 4);
+    let mut du = Vec::with_capacity(n * 4);
+    let mut ln = Vec::with_capacity(n * 4);
+    let mut sg = Vec::with_capacity(n * 4);
+    let mut ss = Vec::with_capacity(n * 4);
+    let now = end.max(start);
+    for t in &tasks {
+        let running = t.status == "RUNNING";
+        let d = if running { now - t.launch_time } else { t.duration };
+        ids.extend_from_slice(&(t.task_id as f64).to_le_bytes());
+        s0.extend_from_slice(&((t.launch_time - t0) as f32).to_le_bytes());
+        du.extend_from_slice(&(d.max(0) as f32).to_le_bytes());
+        ln.extend_from_slice(&lane.get(t.executor_id.as_str()).copied().unwrap_or(-1).to_le_bytes());
+        sg.extend_from_slice(&stage_idx.get(&(t.stage_id, t.stage_attempt_id)).copied().unwrap_or(-1).to_le_bytes());
+        ss.extend_from_slice(&(statuses.iter().position(|s| *s == t.status).unwrap_or(3) as i32).to_le_bytes());
+    }
+    let header = json!({
+        "n": n,
+        "t0": t0,
+        "appStart": start,
+        "appEnd": end,
+        "executors": execs.iter().map(|e| json!({"id": e, "cores": st.executors.get(e).map(|x| x.total_cores), "host": st.executors.get(e).map(|x| x.host_port.clone())})).collect::<Vec<_>>(),
+        "stages": stages.iter().map(|k| json!({"stageId": k.0, "attemptId": k.1, "name": st.stages.get(k).map(|s| s.info.name.clone())})).collect::<Vec<_>>(),
+        "statuses": statuses,
+        "columns": ["taskId:f64", "start:f32", "duration:f32", "lane:i32", "stage:i32", "status:i32"],
+    })
+    .to_string();
+    let mut h = header.into_bytes();
+    while (8 + h.len()) % 8 != 0 {
+        h.push(b' ');
+    }
+    let mut out = Vec::with_capacity(8 + h.len() + n * 28);
+    out.extend_from_slice(b"EMB1");
+    out.extend_from_slice(&(h.len() as u32).to_le_bytes());
+    out.extend_from_slice(&h);
+    for part in [ids, s0, du, ln, sg, ss] {
+        out.extend_from_slice(&part);
+    }
+    Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "application/vnd.ember.timeline")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(out))
+        .unwrap()
+}
+
+static STAGE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"stage (\d+)\.(\d+)").unwrap());
+
+/// Plan graph with per-node heat (time, spill, shuffle, rows) for the DAG heatmap.
+fn sql_graph(st: &AppStore, eid: i64) -> R {
+    let exec = st.sql_executions.get(&eid).ok_or_else(|| nf(format!("unknown sql execution {eid}")))?;
+    let g = st.sql_graphs.get(&eid).ok_or_else(|| nf("no plan graph for this execution"))?;
+    let v = plan::PlanView::new(exec, g);
+    let strings = exec.metric_values.clone().unwrap_or_default();
+    let totals = exec.metric_totals.clone().unwrap_or_default();
+    let node_json = |n: &ember_core::status::sql::PlanNode, cluster: Option<i64>| {
+        let mut time_ms = 0f64;
+        let mut spill = 0i64;
+        let mut shuffle = 0i64;
+        let mut rows = 0i64;
+        let mut stages: Vec<String> = vec![];
+        let metrics: Vec<Value> = n
+            .metrics
+            .iter()
+            .map(|m| {
+                let total = totals.get(&m.accumulator_id).copied();
+                let t = total.unwrap_or(0);
+                match m.metric_type.as_str() {
+                    "timing" => time_ms += t as f64,
+                    "nsTiming" => time_ms += t as f64 / 1e6,
+                    _ => {}
+                }
+                let name = m.name.to_ascii_lowercase();
+                if name.contains("spill") {
+                    spill += t;
+                }
+                if name.contains("shuffle bytes written") || name == "data size" {
+                    shuffle += t;
+                }
+                if name == "number of output rows" {
+                    rows += t;
+                }
+                if let Some(s) = strings.get(&m.accumulator_id) {
+                    for c in STAGE_REF.captures_iter(s) {
+                        let k = format!("{}.{}", &c[1], &c[2]);
+                        if !stages.contains(&k) {
+                            stages.push(k);
+                        }
+                    }
+                }
+                json!({"name": m.name, "type": m.metric_type, "value": strings.get(&m.accumulator_id), "total": total})
+            })
+            .collect();
+        let tables = if plan::is_scan(&n.name) { plan::scan_table(n) } else { plan::write_table(n) };
+        json!({
+            "id": n.id,
+            "name": n.name,
+            "desc": n.desc,
+            "cluster": cluster,
+            "isCluster": n.cluster.is_some(),
+            "metrics": metrics,
+            "heat": {"timeMs": time_ms, "spillBytes": spill, "shuffleBytes": shuffle, "rows": rows},
+            "stages": stages,
+            "table": tables,
+        })
+    };
+    let mut nodes = vec![];
+    for n in &g.nodes {
+        nodes.push(node_json(n, None));
+        if let Some(children) = &n.cluster {
+            for c in children {
+                nodes.push(node_json(c, Some(n.id)));
+            }
+        }
+    }
+    let tables = plan::execution_tables(&v);
+    Ok(json(&json!({
+        "executionId": eid,
+        "description": exec.description,
+        "submissionTime": exec.submission_time,
+        "completionTime": exec.completion_time,
+        "jobs": exec.jobs.entries.iter().map(|(j, _)| j).collect::<Vec<_>>(),
+        "nodes": nodes,
+        "edges": g.edges.iter().map(|(f, t)| json!({"from": f, "to": t})).collect::<Vec<_>>(),
+        "tablesRead": tables.read,
+        "tablesWritten": tables.written,
+        "joins": plan::join_strategies(&v),
+    })))
+}
+
+/// Per-task distribution of one stage (duration, shuffle read) for the skew view.
+fn stage_distribution(st: &AppStore, key: (i32, i32)) -> Value {
+    let tasks: Vec<_> = st.tasks_of_stage(key).into_iter().filter(|t| t.status == "SUCCESS").collect();
+    let rows: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            let m = t.api_metrics();
+            json!({
+                "taskId": t.task_id,
+                "index": t.index,
+                "executorId": t.executor_id,
+                "durationMs": t.duration,
+                "shuffleReadBytes": m.map(|m| m.shuffle_remote_bytes_read + m.shuffle_local_bytes_read),
+                "inputBytes": m.map(|m| m.input_bytes_read),
+                "spillBytes": m.map(|m| m.disk_bytes_spilled),
+                "gcMs": m.map(|m| m.jvm_gc_time),
+            })
+        })
+        .collect();
+    json!({"stageId": key.0, "attemptId": key.1, "tasks": rows})
+}
+
+fn tables(p: &Arc<HistoryProvider>) -> R {
+    let ix = index(p)?;
+    let t = ix.catalog.tables().map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(json(&Value::Array(t.into_iter().map(|(n, r, w)| json!({"table": n, "readRuns": r, "writeRuns": w})).collect())))
+}
+
+fn table_runs(p: &Arc<HistoryProvider>, name: &str) -> R {
+    let ix = index(p)?;
+    let runs = ix.catalog.table_runs(name).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut by_app: BTreeMap<(i64, String, String), (Value, Vec<Value>)> = BTreeMap::new();
+    for (row, mode, exec) in runs {
+        let k = (-row.start_time_ms, row.app_id.clone(), row.attempt_id.clone());
+        let e = by_app.entry(k).or_insert_with(|| {
+            (
+                json!({"appId": row.app_id, "attemptId": row.attempt_id, "name": row.app_name, "startTime": row.start_time_ms,
+                       "durationMs": row.duration_ms, "status": row.status, "costUsd": row.estimated_cost_usd, "severity": row.severity_max}),
+                vec![],
+            )
+        });
+        e.1.push(json!({"mode": mode, "executionId": exec}));
+    }
+    let out: Vec<Value> = by_app
+        .into_values()
+        .map(|(mut a, uses)| {
+            a["uses"] = Value::Array(uses);
+            a
+        })
+        .collect();
+    Ok(json(&json!({"table": name, "runs": out})))
+}
+
+fn pipelines(p: &Arc<HistoryProvider>) -> R {
+    let ix = index(p)?;
+    let rows = ix.catalog.pipelines().map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(json(&Value::Array(
+        rows.into_iter().map(|(fp, n, cost, last)| json!({"fingerprint": fp, "runs": n, "totalCostUsd": cost, "lastRun": last})).collect(),
+    )))
+}
+
+fn trends(p: &Arc<HistoryProvider>, fp: &str, q: &Query) -> R {
+    let ix = index(p)?;
+    let days: i64 = q_first(q, "days").and_then(|d| d.parse().ok()).unwrap_or(30);
+    let since = if days <= 0 { 0 } else { ember_core::util::now_ms() - days * 86_400_000 };
+    let runs = ix.catalog.pipeline_runs(fp, since).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(json(&json!({
+        "fingerprint": fp,
+        "days": days,
+        "runs": runs.iter().map(|r| json!({
+            "appId": r.app_id, "attemptId": r.attempt_id, "name": r.app_name, "startTime": r.start_time_ms,
+            "durationMs": r.duration_ms, "costUsd": r.estimated_cost_usd, "inputBytes": r.total_input_bytes,
+            "shuffleBytes": r.total_shuffle_bytes, "spillBytes": r.total_spill_bytes, "failedTasks": r.failed_tasks,
+            "severity": r.severity_max, "status": r.status,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+fn parse_ref(s: &str) -> (String, Option<String>) {
+    match s.split_once('/') {
+        Some((a, b)) if !b.is_empty() => (a.to_string(), Some(b.to_string())),
+        _ => (s.to_string(), None),
+    }
+}
+
+fn run_diff(p: &Arc<HistoryProvider>, q: &Query) -> R {
+    let (b, t) = (q_first(q, "base").ok_or_else(|| bad("base is required"))?, q_first(q, "target").ok_or_else(|| bad("target is required"))?);
+    let (bid, batt) = parse_ref(b);
+    let (tid, tatt) = parse_ref(t);
+    let base = load(p, &bid, batt.as_deref())?;
+    let target = load(p, &tid, tatt.as_deref())?;
+    let profile = p.index.as_ref().map(|i| i.profile_for(&serde_json::Map::new())).unwrap_or_default();
+    let d = diff::diff(&base.store, &target.store, &profile);
+    Ok(json(&json!({
+        "base": {"appId": base.app_id, "attemptId": base.attempt.info.attempt_id, "name": base.app_name, "startTime": base.attempt.info.start_time},
+        "target": {"appId": target.app_id, "attemptId": target.attempt.info.attempt_id, "name": target.app_name, "startTime": target.attempt.info.start_time},
+        "diff": d,
+    })))
+}
+
+fn cost_profiles(p: &Arc<HistoryProvider>) -> R {
+    let ix = index(p)?;
+    let rows = ix.catalog.cost_profiles().map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(json(&json!({"default": ix.profile_for(&serde_json::Map::new()), "profiles": rows})))
+}

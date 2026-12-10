@@ -1,0 +1,212 @@
+//! Indexing: turns a replayed application into a snapshot, Parquet tables,
+//! diagnostics and a catalog row.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ember_core::config::{Conf, StatusConfig};
+use ember_core::eventlog::AttemptListing;
+use ember_core::status::store::AppStore;
+use ember_diagnostics::{CostProfile, Report, Thresholds};
+use ember_store::catalog::{AppRow, Catalog, FindingRow, pipeline_fingerprint};
+use ember_store::snapshot::{self, Snapshots};
+use ember_store::warehouse::{SqlExtras, Warehouse};
+
+pub struct Indexer {
+    pub catalog: Arc<Catalog>,
+    pub snapshots: Snapshots,
+    pub warehouse: Warehouse,
+    pub data_dir: PathBuf,
+    pub thresholds: Thresholds,
+    default_profile: CostProfile,
+    status_conf: StatusConfig,
+}
+
+pub fn fingerprint_string(a: &AttemptListing) -> String {
+    format!("{:?}", a.fingerprint)
+}
+
+impl Indexer {
+    pub fn new(conf: &Conf) -> anyhow::Result<Indexer> {
+        let data_dir = PathBuf::from(conf.get_or("ember.data.dir", "./ember-data"));
+        std::fs::create_dir_all(&data_dir)?;
+        let catalog = Arc::new(Catalog::open(&data_dir.join("catalog.db"))?);
+        let num = |k: &str, d: f64| conf.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let base = CostProfile::default();
+        let default_profile = CostProfile {
+            name: conf.get_or("ember.cost.profile", "default"),
+            vcpu_hour_usd: num("ember.cost.vcpuHourUsd", base.vcpu_hour_usd),
+            memory_gb_hour_usd: num("ember.cost.memoryGbHourUsd", base.memory_gb_hour_usd),
+            spot_discount: num("ember.cost.spotDiscount", base.spot_discount),
+        };
+        Ok(Indexer {
+            snapshots: Snapshots::new(data_dir.join("snapshots"))?,
+            warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?,
+            catalog,
+            data_dir,
+            thresholds: Thresholds::default(),
+            default_profile,
+            status_conf: conf.status(),
+        })
+    }
+
+    pub fn snapshot_key(&self, a: &AttemptListing) -> String {
+        snapshot::key(&a.log_path, &a.fingerprint, &self.status_conf)
+    }
+
+    pub fn load_snapshot(&self, a: &AttemptListing) -> Option<AppStore> {
+        if !a.info.completed {
+            return None;
+        }
+        self.snapshots.load(&self.snapshot_key(a))
+    }
+
+    pub fn is_indexed(&self, app_id: &str, a: &AttemptListing) -> bool {
+        let att = a.info.attempt_id.clone().unwrap_or_default();
+        self.catalog.indexed_fingerprint(app_id, &att).as_deref() == Some(fingerprint_string(a).as_str())
+            && (!a.info.completed || self.snapshots.exists(&self.snapshot_key(a)))
+    }
+
+    /// Price profile for an app: the first catalog profile whose tag matches,
+    /// else the configured default.
+    pub fn profile_for(&self, tags: &serde_json::Map<String, serde_json::Value>) -> CostProfile {
+        if let Ok(ps) = self.catalog.cost_profiles() {
+            for p in ps {
+                if let (Some(k), Some(v)) = (&p.match_tag_key, &p.match_tag_value) {
+                    if tags.get(k).and_then(|x| x.as_str()) == Some(v.as_str()) {
+                        return CostProfile {
+                            name: p.profile_name,
+                            vcpu_hour_usd: p.vcpu_hour_usd,
+                            memory_gb_hour_usd: p.memory_gb_hour_usd,
+                            spot_discount: p.spot_discount,
+                        };
+                    }
+                }
+            }
+        }
+        self.default_profile.clone()
+    }
+
+    pub fn analyze(&self, store: &AppStore) -> Report {
+        let tags = tags_of(store);
+        ember_diagnostics::analyze(store, &self.profile_for(&tags), &self.thresholds)
+    }
+
+    /// Index a completed or running attempt from its replayed store. Running
+    /// attempts only update the catalog row (live counters).
+    pub fn index(&self, app_id: &str, app_name: &str, a: &AttemptListing, store: &AppStore) -> anyhow::Result<Report> {
+        let t = std::time::Instant::now();
+        let completed = a.info.completed;
+        let report = self.analyze(store);
+        if completed {
+            self.snapshots.save(&self.snapshot_key(a), store)?;
+            let mut extras = SqlExtras::default();
+            for (id, tb) in &report.tables {
+                extras.tables.insert(*id, (tb.read.iter().cloned().collect(), tb.written.iter().cloned().collect()));
+            }
+            for v in ember_diagnostics::plan::views(store) {
+                for n in v.node_infos() {
+                    extras.nodes.push((
+                        n.execution_id,
+                        n.node_id,
+                        n.parent_node_id,
+                        n.node_name,
+                        n.simple_string,
+                        serde_json::to_string(&n.metrics).unwrap_or_default(),
+                    ));
+                }
+            }
+            self.warehouse.write_app(store, app_id, a.info.attempt_id.as_deref(), a.info.start_time, &extras)?;
+        }
+        let att = a.info.attempt_id.clone().unwrap_or_default();
+        let tot = |k: &str| report.totals.get(k).copied().unwrap_or(0.0);
+        let status = if !completed {
+            "RUNNING"
+        } else if store.jobs.values().any(|j| j.info.status == ember_core::status::model::JobStatus::Failed) {
+            "FAILED"
+        } else {
+            "COMPLETED"
+        };
+        let row = AppRow {
+            app_id: app_id.to_string(),
+            attempt_id: att.clone(),
+            app_name: app_name.to_string(),
+            fingerprint: pipeline_fingerprint(app_name),
+            spark_version: a.info.app_spark_version.clone(),
+            spark_user: a.info.spark_user.clone(),
+            status: status.into(),
+            start_time_ms: a.info.start_time,
+            end_time_ms: completed.then_some(a.info.end_time),
+            duration_ms: completed.then_some(a.info.duration),
+            last_updated_ms: a.info.last_updated,
+            log_path: a.log_path.clone(),
+            log_fingerprint: fingerprint_string(a),
+            total_tasks: tot("tasks") as i64,
+            failed_tasks: tot("failed_tasks") as i64,
+            total_input_bytes: tot("input_bytes") as i64,
+            total_shuffle_bytes: tot("shuffle_read_bytes") as i64,
+            total_spill_bytes: tot("spill_bytes") as i64,
+            estimated_cost_usd: report.cost.total_usd,
+            core_hours: report.cost.core_hours,
+            idle_fraction: report.utilization.idle_fraction,
+            severity_max: report.severity_max.map(|s| s.as_str().to_string()).unwrap_or_else(|| "NONE".into()),
+            findings_count: report.findings.len() as i64,
+            tags_json: serde_json::Value::Object(tags_of(store)).to_string(),
+            indexed_at_ms: ember_core::util::now_ms(),
+        };
+        let findings: Vec<FindingRow> = report
+            .findings
+            .iter()
+            .map(|f| FindingRow {
+                id: f.id.clone(),
+                app_id: app_id.to_string(),
+                attempt_id: att.clone(),
+                category: f.category.as_str().into(),
+                severity: f.severity.as_str().into(),
+                stage_id: f.stage_id.map(|x| x as i64),
+                sql_execution_id: f.sql_execution_id,
+                title: f.title.clone(),
+                evidence: f.evidence.clone(),
+                recommendation: f.recommendation.clone(),
+                estimated_savings_pct: f.estimated_savings_pct,
+            })
+            .collect();
+        let mut tables = vec![];
+        for (id, tb) in &report.tables {
+            for r in &tb.read {
+                tables.push((r.clone(), "read".to_string(), *id));
+            }
+            for w in &tb.written {
+                tables.push((w.clone(), "write".to_string(), *id));
+            }
+        }
+        self.catalog.upsert_app(&row, &findings, &tables)?;
+        self.catalog.set_checkpoint(app_id, &att, &a.log_path, if completed { "COMPACTED" } else { "TAILING" }, 0, a.file_size as i64, None);
+        if completed {
+            tracing::info!("indexed {app_id} ({} findings) in {} ms", report.findings.len(), t.elapsed().as_millis());
+        }
+        Ok(report)
+    }
+}
+
+/// Tags used for search and cost-profile matching: `spark.ember.tag.<k>`,
+/// Kubernetes driver labels and YARN tags from the app's configuration.
+pub fn tags_of(store: &AppStore) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    if let Some(env) = &store.environment {
+        for (k, v) in &env.spark_properties {
+            if let Some(t) = k.strip_prefix("spark.ember.tag.") {
+                m.insert(t.to_string(), v.clone().into());
+            } else if let Some(t) = k.strip_prefix("spark.kubernetes.driver.label.") {
+                m.insert(t.to_string(), v.clone().into());
+            } else if k == "spark.yarn.tags" {
+                m.insert("yarn.tags".into(), v.clone().into());
+            } else if k == "spark.job.description" || k == "spark.app.submitTime" {
+                // not tags
+            } else if k.starts_with("spark.airflow.") || k.starts_with("spark.dagster.") {
+                m.insert(k.trim_start_matches("spark.").to_string(), v.clone().into());
+            }
+        }
+    }
+    m
+}

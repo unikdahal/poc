@@ -10,15 +10,30 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$WORK"' EXIT
 tar xJf "$ROOT/testdata/eventlogs.tar.xz" -C "$WORK"   # tar keeps mtimes: lastUpdated depends on them
 tar xJf "$ROOT/testdata/golden.tar.xz" -C "$WORK"
 
+start() { # name logdir port data extra-conf...
+  local name=$1 dir=$2 port=$3 data=$4; shift 4
+  SPARK_HISTORY_OPTS="-Dspark.history.fs.logDirectory=file://$WORK/$dir -Dspark.history.ui.port=$port -Dember.data.dir=$data $*" \
+    "$BIN" >>"$WORK/$name.log" 2>&1 &
+  PID=$!
+  for _ in $(seq 100); do curl -sf "http://127.0.0.1:$port/api/v1/applications" >/dev/null && break; sleep 0.1; done
+}
 run() { # name logdir port extra-conf...
   local name=$1 dir=$2 port=$3; shift 3
-  SPARK_HISTORY_OPTS="-Dspark.history.fs.logDirectory=file://$WORK/$dir -Dspark.history.ui.port=$port $*" \
-    "$BIN" >"$WORK/$name.log" 2>&1 &
-  local pid=$!
-  for _ in $(seq 100); do curl -sf "http://127.0.0.1:$port/api/v1/applications" >/dev/null && break; sleep 0.1; done
-  echo "== $name"
+  local data="$WORK/data-$name"
+  start "$name" "$dir" "$port" "$data" "$@"
+  echo "== $name (replay)"
   python3 "$ROOT/tools/compare.py" "$WORK/$name" "http://127.0.0.1:$port" --show 5 || FAIL=1
-  kill $pid
+  # wait for background indexing to write snapshots, then restart and serve from them
+  for _ in $(seq 300); do
+    [ "$(curl -sf "http://127.0.0.1:$port/v2/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["indexQueue"])' 2>/dev/null)" = "0" ] && break
+    sleep 0.2
+  done
+  kill $PID; wait $PID 2>/dev/null || true
+  start "$name" "$dir" "$port" "$data" "$@"
+  echo "== $name (snapshots)"
+  python3 "$ROOT/tools/compare.py" "$WORK/$name" "http://127.0.0.1:$port" --show 5 || FAIL=1
+  grep -c "from Snapshot" "$WORK/$name.log" | sed 's/^/   apps served from snapshots: /'
+  kill $PID; wait $PID 2>/dev/null || true
 }
 FAIL=0
 run golden  eventlogs  18201

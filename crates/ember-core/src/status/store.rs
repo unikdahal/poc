@@ -7,7 +7,7 @@ use super::model::*;
 use super::sql::{SparkPlanGraph, SqlExecutionUiData};
 use super::opgraph::RddOperationGraph;
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppStore {
     pub app_info: Option<ApplicationInfo>,
     pub app_summary: (i32, i32),

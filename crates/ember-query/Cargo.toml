@@ -1,0 +1,13 @@
+[package]
+name = "ember-query"
+description = "Read-only SQL over the Parquet warehouse with Apache DataFusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+datafusion = { version = "56", default-features = false, features = ["nested_expressions", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "math_expressions", "parquet", "sql", "recursive_protection"] }

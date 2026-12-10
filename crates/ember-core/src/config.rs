@@ -19,10 +19,16 @@ impl Conf {
     pub fn load(args: &[String]) -> anyhow::Result<Conf> {
         let mut props = HashMap::new();
         let mut props_file: Option<PathBuf> = None;
+        let mut ember_toml: Option<PathBuf> = std::env::var("EMBER_CONFIG").ok().map(PathBuf::from);
         let mut cli: Vec<(String, String)> = vec![];
         let mut i = 0;
         while i < args.len() {
             let a = &args[i];
+            if a == "--config" && i + 1 < args.len() {
+                ember_toml = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
             if a == "--properties-file" && i + 1 < args.len() {
                 props_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -59,10 +65,24 @@ impl Conf {
                 }
                 let mut parts = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
                 if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                    if k.starts_with("spark.") {
+                    if k.starts_with("spark.") || k.starts_with("ember.") {
                         props.insert(k.trim().to_string(), v.trim().to_string());
                     }
                 }
+            }
+        }
+        // ember.toml (explicit, else ./ember.toml if present)
+        let toml_path = ember_toml.or_else(|| {
+            let p = PathBuf::from("ember.toml");
+            p.exists().then_some(p)
+        });
+        if let Some(p) = toml_path {
+            let text = std::fs::read_to_string(&p)?;
+            let table: toml::Table = text.parse().map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+            let mut flat = vec![];
+            flatten_toml("", &toml::Value::Table(table), &mut flat);
+            for (k, v) in flat {
+                props.insert(alias(&k), v);
             }
         }
         if let Ok(opts) = std::env::var("SPARK_HISTORY_OPTS") {
@@ -74,8 +94,19 @@ impl Conf {
                 }
             }
         }
+        for (env, key) in [
+            ("EMBER_LOG_DIR", "spark.history.fs.logDirectory"),
+            ("EMBER_PORT", "spark.history.ui.port"),
+            ("EMBER_HOST", "spark.history.ui.host"),
+            ("EMBER_DATA_DIR", "ember.data.dir"),
+            ("EMBER_POLL_INTERVAL", "spark.history.fs.update.interval"),
+        ] {
+            if let Ok(v) = std::env::var(env) {
+                props.insert(key.to_string(), v);
+            }
+        }
         for (k, v) in cli {
-            props.insert(k, v);
+            props.insert(alias(&k), v);
         }
         Ok(Conf { props })
     }
@@ -187,4 +218,41 @@ fn shell_split(s: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Ember's own names for Spark settings (spec 2.1.1); Spark's names stay canonical.
+fn alias(k: &str) -> String {
+    match k {
+        "ingest.log_directory" => "spark.history.fs.logDirectory",
+        "ingest.poll_interval_secs" => "spark.history.fs.update.interval",
+        "server.port" => "spark.history.ui.port",
+        "server.host" => "spark.history.ui.host",
+        "server.proxy_base" => "spark.ui.proxyBase",
+        "store.data_dir" => "ember.data.dir",
+        "auth.acls_enabled" => "spark.history.ui.acls.enable",
+        "auth.admin_users" => "spark.history.ui.admin.acls",
+        other => other,
+    }
+    .to_string()
+}
+
+fn flatten_toml(prefix: &str, v: &toml::Value, out: &mut Vec<(String, String)>) {
+    match v {
+        toml::Value::Table(t) => {
+            for (k, v) in t {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten_toml(&key, v, out);
+            }
+        }
+        toml::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        toml::Value::Array(a) => out.push((
+            prefix.to_string(),
+            a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(","),
+        )),
+        other => {
+            let s = other.to_string();
+            // poll interval in seconds needs a unit for Spark's duration parser
+            if prefix == "ingest.poll_interval_secs" { out.push((prefix.to_string(), format!("{s}s"))) } else { out.push((prefix.to_string(), s)) }
+        }
+    }
 }

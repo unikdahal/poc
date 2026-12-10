@@ -1,20 +1,46 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use ember_api::server;
 use ember_core::config;
+use ember_ingest::indexer::Indexer;
 use ember_ingest::provider::HistoryProvider;
+
+const USAGE: &str = "ember — a Spark History Server in Rust
+
+USAGE:
+  ember [serve] [--properties-file spark-defaults.conf] [--config ember.toml] [--conf key=value]... [-Dkey=value]...
+
+Configuration (later wins): spark-defaults.conf, ember.toml, SPARK_HISTORY_OPTS,
+EMBER_* environment variables (EMBER_LOG_DIR, EMBER_PORT, EMBER_DATA_DIR), command line.
+
+Common settings:
+  spark.history.fs.logDirectory   file:/..., s3a://bucket/prefix, gs://..., abfss://...
+  spark.history.ui.port           18080
+  ember.data.dir                  ./ember-data (catalog, snapshots, Parquet warehouse)
+  ember.index.enabled             true (background indexing, diagnostics, /v2)
+  ember.tail.enabled              true (incremental replay of running apps)
+";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if args.first().map(|s| s.as_str()) == Some("serve") {
+        args.remove(0);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let conf = config::Conf::load(&args)?;
     let port: u16 = conf.get_usize("spark.history.ui.port", 18080) as u16;
     let host = conf.get_or("spark.history.ui.host", "0.0.0.0");
     let store = ember_ingest::open_log_store(&conf)?;
-    let provider = HistoryProvider::new(conf, store);
+    let index = if conf.get_bool("ember.index.enabled", true) { Some(Arc::new(Indexer::new(&conf)?)) } else { None };
+    let provider = HistoryProvider::with_index(conf, store, index);
     let p = provider.clone();
     let t = std::time::Instant::now();
     tokio::task::spawn_blocking(move || p.scan()).await?;

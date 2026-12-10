@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ember-core", "crates/ember-ingest", "crates/ember-api", "crates/ember-cli"]
+members = ["crates/ember-core", "crates/ember-ingest", "crates/ember-store", "crates/ember-query", "crates/ember-diagnostics", "crates/ember-api", "crates/ember-cli"]
 
 [workspace.package]
 version = "0.2.0"
@@ -37,4 +37,4 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 zstd = "0.14"
 
 [profile.release]
-debug = 1
+strip = "debuginfo"

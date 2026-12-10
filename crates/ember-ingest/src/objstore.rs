@@ -149,8 +149,13 @@ impl LogStore for ObjectStore {
             Ok(md) => Ok(self.entry(path, &md)),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
                 // a "directory" on an object store is just a prefix
-                let md = self.op.stat(&format!("{}/", path.trim_end_matches('/'))).map_err(io_err)?;
-                Ok(self.entry(path, &md))
+                let prefix = format!("{}/", path.trim_end_matches('/'));
+                let children = self.op.list(&prefix).map_err(io_err)?;
+                if children.iter().any(|c| c.path() != prefix) {
+                    Ok(Entry { path: path.trim_end_matches('/').to_string(), is_dir: true, len: 0, mtime_ms: 0 })
+                } else {
+                    Err(io::Error::new(io::ErrorKind::NotFound, format!("{path} not found")))
+                }
             }
             Err(e) => Err(io_err(e)),
         }

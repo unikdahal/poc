@@ -32,7 +32,7 @@ pub const EXECUTOR_METRIC_NAMES: [&str; NUM_EXECUTOR_METRICS] = [
     "ConcurrentGCTime",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorMetrics {
     pub values: [i64; NUM_EXECUTOR_METRICS],
 }
@@ -68,7 +68,7 @@ impl ExecutorMetrics {
 }
 
 /// `v1.TaskMetrics` flattened, in `LiveEntityHelpers.createMetrics` parameter order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TaskMetrics {
     pub executor_deserialize_time: i64,
     pub executor_deserialize_cpu_time: i64,

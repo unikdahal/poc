@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::events::StageInfo;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OpNode {
     pub id: i32,
     pub name: String,
@@ -15,7 +15,7 @@ pub struct OpNode {
     pub deterministic_level: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OpCluster {
     pub id: String,
     pub name: String,
@@ -23,7 +23,7 @@ pub struct OpCluster {
     pub clusters: Vec<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RddOperationGraph {
     pub edges: Vec<(i32, i32)>,
     pub outgoing: Vec<(i32, i32)>,

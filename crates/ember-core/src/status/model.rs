@@ -9,7 +9,7 @@ use crate::compat::javafmt::iso_gmt;
 use crate::compat::scala_order::{immutable_order, ScalaHash};
 
 /// Small builder for insertion-ordered JSON objects.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Obj(pub Map<String, Value>);
 
 impl Obj {
@@ -71,7 +71,7 @@ fn immutable_order_refs<K: ScalaHash>(keys: &[&K]) -> Vec<usize> {
 
 /// A Scala immutable `Map` value: entries in insertion order plus the logic to
 /// iterate it the way Scala does.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SMap<K, V> {
     pub entries: Vec<(K, V)>,
 }
@@ -133,7 +133,7 @@ pub fn executor_metrics_json(m: &ExecutorMetrics) -> Value {
     Value::Object(o)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApplicationAttemptInfo {
     pub attempt_id: Option<String>,
     pub start_time: i64,
@@ -163,7 +163,7 @@ impl ApplicationAttemptInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApplicationInfo {
     pub id: String,
     pub name: String,
@@ -180,7 +180,7 @@ impl ApplicationInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AccumulableInfoApi {
     pub id: i64,
     pub name: Option<String>,
@@ -203,7 +203,7 @@ pub fn accums_json(a: &[AccumulableInfoApi]) -> Value {
     Value::Array(a.iter().map(|x| x.to_json()).collect())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum JobStatus {
     Running,
     Succeeded,
@@ -231,7 +231,7 @@ impl JobStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JobData {
     pub job_id: i32,
     pub name: String,
@@ -284,14 +284,14 @@ impl JobData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct JobDataWrapper {
     pub info: JobData,
     pub skipped_stages: Vec<i32>,
     pub sql_execution_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StageStatus {
     Active,
     Complete,
@@ -322,7 +322,7 @@ impl StageStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StageData {
     pub status: StageStatus,
     pub stage_id: i32,
@@ -352,7 +352,7 @@ pub struct StageData {
 }
 
 /// Extra, request-dependent parts of a stage response.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct StageExtras {
     pub tasks: Option<Value>,
     pub executor_summary: Option<Value>,
@@ -433,7 +433,7 @@ impl StageData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StageDataWrapper {
     pub info: StageData,
     pub job_ids: Vec<i32>,
@@ -448,7 +448,7 @@ impl StageDataWrapper {
 
 /// `TaskDataWrapper`: the stored form of a task, with failed-task metrics
 /// encoded as negative values (see `make_negative`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskDataWrapper {
     pub task_id: i64,
     pub index: i32,
@@ -597,7 +597,7 @@ pub fn task_metrics_json(m: &TaskMetrics) -> Value {
 }
 
 /// `v1.TaskData` as returned by the API (after `constructTaskDataList`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskData {
     pub task_id: i64,
     pub index: i32,
@@ -644,7 +644,7 @@ impl TaskData {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemoryMetrics {
     pub used_on_heap_storage_memory: i64,
     pub used_off_heap_storage_memory: i64,
@@ -652,7 +652,7 @@ pub struct MemoryMetrics {
     pub total_off_heap_storage_memory: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorSummary {
     pub id: String,
     pub host_port: String,
@@ -751,7 +751,7 @@ fn scala_set_json(v: &[i32], sorted: bool) -> Value {
     Value::Array(v.into_iter().map(Value::from).collect())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorStageSummary {
     pub task_time: i64,
     pub failed_tasks: i32,
@@ -795,7 +795,7 @@ impl ExecutorStageSummary {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SpeculationStageSummary {
     pub num_tasks: i32,
     pub num_active_tasks: i32,
@@ -816,7 +816,7 @@ impl SpeculationStageSummary {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RddDataDistribution {
     pub address: String,
     pub memory_used: i64,
@@ -828,7 +828,7 @@ pub struct RddDataDistribution {
     pub off_heap_memory_remaining: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RddPartitionInfo {
     pub block_name: String,
     pub storage_level: String,
@@ -837,7 +837,7 @@ pub struct RddPartitionInfo {
     pub executors: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RddStorageInfo {
     pub id: i32,
     pub name: String,
@@ -903,7 +903,7 @@ impl RddStorageInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResourceProfileInfo {
     pub id: i32,
     pub executor_resources: Vec<(String, crate::events::ResourceRequest)>,
@@ -940,7 +940,7 @@ impl ResourceProfileInfo {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EnvironmentInfo {
     pub java_version: Option<String>,
     pub java_home: Option<String>,
@@ -952,7 +952,7 @@ pub struct EnvironmentInfo {
     pub classpath_entries: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessSummary {
     pub id: String,
     pub host_port: String,

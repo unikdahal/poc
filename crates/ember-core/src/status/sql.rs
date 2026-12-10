@@ -9,7 +9,7 @@ use super::store::AppStore;
 use crate::compat::javafmt::{bytes_to_string, group_thousands, ms_duration_to_string, number_format_decimal};
 use crate::events::{AccumulableInfo, SparkPlanInfo, SqlPlanMetric};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanNode {
     pub id: i64,
     pub name: String,
@@ -19,7 +19,7 @@ pub struct PlanNode {
     pub cluster: Option<Vec<PlanNode>>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SparkPlanGraph {
     pub nodes: Vec<PlanNode>,
     pub edges: Vec<(i64, i64)>,
@@ -242,7 +242,7 @@ impl Builder {
 
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SqlExecutionUiData {
     pub execution_id: i64,
     pub root_execution_id: i64,
@@ -257,6 +257,10 @@ pub struct SqlExecutionUiData {
     pub jobs: SMap<i32, JobStatus>,
     pub stages: Vec<i32>,
     pub metric_values: Option<HashMap<i64, String>>,
+    /// Ember: numeric total per accumulator (sum of non-negative task and
+    /// driver values), for diagnostics and the warehouse. Not part of the API.
+    #[serde(default)]
+    pub metric_totals: Option<HashMap<i64, i64>>,
 }
 
 impl SqlExecutionUiData {
@@ -280,8 +284,9 @@ impl SqlExecutionUiData {
     }
 }
 
-type SharedTypes = std::rc::Rc<std::cell::RefCell<HashMap<i64, String>>>;
+type SharedTypes = std::sync::Arc<std::sync::Mutex<HashMap<i64, String>>>;
 
+#[derive(Clone)]
 struct LiveExecution {
     execution_id: i64,
     root_execution_id: i64,
@@ -299,6 +304,7 @@ struct LiveExecution {
     stage_order: Vec<i32>,
     driver_accum_updates: Vec<(i64, i64)>,
     metrics_values: Option<HashMap<i64, String>>,
+    metric_totals: Option<HashMap<i64, i64>>,
     end_events: usize,
 }
 
@@ -321,6 +327,7 @@ impl LiveExecution {
             stage_order: vec![],
             driver_accum_updates: vec![],
             metrics_values: None,
+            metric_totals: None,
             end_events: 0,
         }
     }
@@ -328,7 +335,7 @@ impl LiveExecution {
     fn add_metrics(&mut self, m: &[SqlPlanMetric]) {
         for x in m {
             self.metrics.push(x.clone());
-            self.metric_types.borrow_mut().insert(x.accumulator_id, x.metric_type.clone());
+            self.metric_types.lock().unwrap().insert(x.accumulator_id, x.metric_type.clone());
         }
     }
 
@@ -347,10 +354,12 @@ impl LiveExecution {
             jobs: self.jobs.clone(),
             stages: self.stage_order.clone(),
             metric_values: self.metrics_values.clone(),
+            metric_totals: self.metric_totals.clone(),
         }
     }
 }
 
+#[derive(Clone)]
 struct LiveStageMetrics {
     stage_id: i32,
     attempt_id: i32,
@@ -366,7 +375,7 @@ struct LiveStageMetrics {
     max_idx: HashMap<i64, usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct HashSet32(std::collections::HashSet<i32>);
 
 impl LiveStageMetrics {
@@ -400,7 +409,7 @@ impl LiveStageMetrics {
         }
         for acc in accums {
             let Some(update) = &acc.update else { continue };
-            let Some(mtype) = self.accum_types.borrow().get(&acc.id).cloned() else { continue };
+            let Some(mtype) = self.accum_types.lock().unwrap().get(&acc.id).cloned() else { continue };
             let value = update.as_long().unwrap_or(0);
             let slot = match self.task_metrics_idx.get(&acc.id) {
                 Some(i) => *i,
@@ -481,7 +490,7 @@ pub fn metric_string_value(metric_type: &str, values: &[i64], max_metrics: &[i64
     )
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SqlListener {
     live: HashMap<i64, LiveExecution>,
     stage_metrics: HashMap<i32, LiveStageMetrics>,
@@ -562,13 +571,14 @@ impl SqlListener {
                 e.stages = d.stages.iter().copied().collect();
                 e.stage_order = d.stages.clone();
                 e.metrics_values = d.metric_values.clone();
+                e.metric_totals = d.metric_totals.clone();
                 e.end_events = d.jobs.len() + 1;
                 self.live.insert(exec_id, e);
             }
         }
         let exec = self.get_or_create(exec_id);
         let types = exec.metric_types.clone();
-        let has_types = !types.borrow().is_empty();
+        let has_types = !types.lock().unwrap().is_empty();
         exec.jobs.insert(job_id, JobStatus::Running);
         for s in stage_ids {
             if exec.stages.insert(*s) {
@@ -688,8 +698,10 @@ impl SqlListener {
         self.update(store, id, false);
         // doAsync runs synchronously during replay (async tracking disabled)
         if self.live.contains_key(&id) {
-            let values = self.aggregate_metrics(id);
-            self.live.get_mut(&id).unwrap().metrics_values = Some(values);
+            let (values, totals) = self.aggregate_metrics(id);
+            let e = self.live.get_mut(&id).unwrap();
+            e.metrics_values = Some(values);
+            e.metric_totals = Some(totals);
             self.remove_stale_metrics(id);
             self.live.get_mut(&id).unwrap().end_events += 1;
             self.update(store, id, true);
@@ -709,10 +721,10 @@ impl SqlListener {
         }
     }
 
-    fn aggregate_metrics(&self, id: i64) -> HashMap<i64, String> {
+    fn aggregate_metrics(&self, id: i64) -> (HashMap<i64, String>, HashMap<i64, i64>) {
         let e = &self.live[&id];
         if let Some(v) = &e.metrics_values {
-            return v.clone();
+            return (v.clone(), e.metric_totals.clone().unwrap_or_default());
         }
         let accum_ids: std::collections::HashSet<i64> = e.metrics.iter().map(|m| m.accumulator_id).collect();
         // last metric definition per accumulator wins (Map construction)
@@ -763,21 +775,25 @@ impl SqlListener {
             }
         }
         let mut out = HashMap::new();
+        let mut totals = HashMap::new();
         for (aid, values) in all {
+            totals.insert(aid, values.iter().filter(|v| **v >= 0).fold(0i64, |a, b| a.wrapping_add(*b)));
             let t = agg_type.get(&aid).cloned().unwrap_or_else(|| "sum".into());
             let max = maxes.get(&aid).map(|m| m.to_vec()).unwrap_or_default();
             let s = if t.starts_with("v2Custom_") { "N/A".to_string() } else { metric_string_value(&t, &values, &max) };
             out.insert(aid, s);
         }
-        out
+        (out, totals)
     }
 
     /// Called when the store is closed after replay (`kvstore.onFlush`).
     pub fn flush(&mut self, store: &mut AppStore) {
         let ids: Vec<i64> = self.live.keys().copied().collect();
         for id in ids {
-            let values = self.aggregate_metrics(id);
-            self.live.get_mut(&id).unwrap().metrics_values = Some(values);
+            let (values, totals) = self.aggregate_metrics(id);
+            let e = self.live.get_mut(&id).unwrap();
+            e.metrics_values = Some(values);
+            e.metric_totals = Some(totals);
             self.write(store, id);
         }
     }

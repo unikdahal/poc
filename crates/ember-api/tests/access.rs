@@ -191,3 +191,53 @@ async fn statements_stay_private() {
     assert!(matched(&get(&p, search, Some("etl"), None).await.1) > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The comparison with the previous run follows that run's ACLs, which are
+/// kept with the cached report: its owner still sees it after its log is
+/// deleted, and someone who may see only the newer run never does.
+#[tokio::test(flavor = "multi_thread")]
+async fn previous_run_follows_its_own_acls() {
+    let dir = std::env::temp_dir().join(format!("ember-access-prev-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    let good = std::fs::read_to_string(format!("{FIXTURES}/app-fixture-join-good")).unwrap();
+    let smj = std::fs::read_to_string(format!("{FIXTURES}/app-fixture-join-smj")).unwrap();
+    std::fs::write(dir.join("logs/app-good"), good.replace("app-fixture-join-good", "app-good")).unwrap();
+    let shared = smj.replace("app-fixture-join-smj", "app-smj").replace("\"Spark Properties\":{", "\"Spark Properties\":{\"spark.ui.view.acls\":\"bob\",");
+    std::fs::write(dir.join("logs/app-smj"), shared).unwrap();
+    let p = provider(&dir, &[], true);
+    let prev = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["previousRun"].clone();
+
+    let (s, body, _) = get(&p, "/v2/apps/app-smj/diagnostics", Some("etl"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(prev(&body)["appId"], "app-good");
+    assert!(!body.contains("_acls"), "the stored ACLs are not served");
+    let (s, body, _) = get(&p, "/v2/apps/app-smj/diagnostics", Some("bob"), None).await;
+    assert_eq!((s, prev(&body)), (StatusCode::OK, serde_json::Value::Null));
+
+    std::fs::remove_file(dir.join("logs/app-good")).unwrap();
+    p.scan();
+    assert_eq!(prev(&get(&p, "/v2/apps/app-smj/diagnostics", Some("etl"), None).await.1)["appId"], "app-good", "owner keeps the comparison");
+    assert_eq!(prev(&get(&p, "/v2/apps/app-smj/diagnostics", Some("bob"), None).await.1), serde_json::Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A driver killed days ago: its duration stops at the last update, and it
+/// is shown as incomplete before the indexer has seen it.
+#[tokio::test(flavor = "multi_thread")]
+async fn crashed_app_in_runs_list() {
+    let dir = std::env::temp_dir().join(format!("ember-access-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("logs")).unwrap();
+    let src = std::fs::read_to_string(format!("{FIXTURES}/app-fixture-skew")).unwrap().replace("app-fixture-skew", "app-dead");
+    let cut: String = src.lines().filter(|l| !l.contains("SparkListenerApplicationEnd")).map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join("logs/app-dead"), cut).unwrap();
+    let p = provider(&dir, &[("spark.history.ui.acls.enable", "false")], false);
+    let (_, body, _) = get(&p, "/v2/apps", None, None).await;
+    let runs: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let r = &runs[0];
+    assert_eq!((r["completed"].as_bool(), r["incomplete"].as_bool(), r["status"].as_str()), (Some(false), Some(true), Some("INCOMPLETE")));
+    let a = &p.app_listing("app-dead").unwrap().attempts[0].info;
+    assert_eq!(r["duration"].as_i64(), Some(a.last_updated - a.start_time), "not now - start");
+    let _ = std::fs::remove_dir_all(&dir);
+}

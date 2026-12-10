@@ -486,6 +486,14 @@ impl HistoryProvider {
         v.into_iter().map(|a| a.to_info()).collect()
     }
 
+    /// `listing()` with each attempt's log details (`final_log`, path).
+    pub fn listings(&self) -> Vec<AppListing> {
+        let apps = self.apps.read();
+        let mut v: Vec<AppListing> = apps.values().cloned().collect();
+        v.sort_by(|a, b| b.end_time().cmp(&a.end_time()).then_with(|| b.id.cmp(&a.id)));
+        v
+    }
+
     pub fn app_listing(&self, id: &str) -> Option<AppListing> {
         self.apps.read().get(id).cloned()
     }

@@ -363,15 +363,21 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
     });
     let look_for_end = should_halt && (completed_file || !fast_in_progress);
     if look_for_end && st.id.is_some() && !st.completed {
+        let mut whole_last = false;
         if let Some(last) = files.last() {
-            scan_tail(reader, last, end_chunk, |line| st.apply(line, now, mtime));
+            whole_last = scan_tail(reader, last, end_chunk, |line| st.apply(line, now, mtime));
         }
         if !st.completed {
-            // end event not in the tail chunk: re-parse the whole log
-            let _ = reader.for_each_line(&files, |line| {
-                st.apply(line, now, mtime);
-                true
-            });
+            // end event not in the tail chunk: re-parse the log, as Spark does,
+            // except a last file the tail scan already read whole (a
+            // compressed one is decoded from its start anyway)
+            let rest = if whole_last { &files[..files.len() - 1] } else { &files[..] };
+            if !rest.is_empty() {
+                let _ = reader.for_each_line(rest, |line| {
+                    st.apply(line, now, mtime);
+                    true
+                });
+            }
         }
     }
     let id = st.id?;
@@ -397,26 +403,37 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
 
 /// Read only the lines in the last `chunk` bytes. Uncompressed files are
 /// read from an offset; compressed ones are streamed (cheap in Rust).
-fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl FnMut(&str)) {
+/// Applies the last `chunk` bytes of `f` (a compressed file: all of it).
+/// Returns whether the whole file was applied.
+fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl FnMut(&str)) -> bool {
     if codec_name(f.name()).is_none() {
         let target = f.len.saturating_sub(chunk);
         if let Ok(file) = reader.store.open_at(&f.path, target) {
             let mut r = BufReader::new(file);
             let mut first = target > 0;
             let mut line = String::new();
-            while r.read_line(&mut line).unwrap_or(0) > 0 {
+            loop {
+                match r.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    // a read error: what follows is unknown
+                    Err(_) => return false,
+                }
                 if !first {
                     apply(line.trim_end());
                 }
                 first = false;
                 line.clear();
             }
+            return target == 0;
         }
+        false
     } else {
-        let _ = reader.for_each_line(std::slice::from_ref(f), |line| {
+        reader.for_each_line(std::slice::from_ref(f), |line| {
             apply(line);
             true
-        });
+        })
+        .is_ok()
     }
 }
 
@@ -460,5 +477,77 @@ mod codec_name_tests {
         assert_eq!(codec_name("app-1"), None);
         assert_eq!(codec_name("app-2026.12.10-001"), None, "dots in the name are not a codec");
         assert_eq!(codec_name("app-2026.12.10-001.inprogress"), None);
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::storage::{Entry, FsStore};
+
+    /// Counts the bytes read through it.
+    struct Counting {
+        inner: FsStore,
+        bytes: Arc<AtomicU64>,
+        opens: Arc<AtomicU64>,
+    }
+
+    struct Count {
+        r: Box<dyn Read + Send>,
+        bytes: Arc<AtomicU64>,
+    }
+
+    impl Read for Count {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.r.read(buf)?;
+            self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl LogStore for Counting {
+        fn list(&self, dir: &str) -> std::io::Result<Vec<Entry>> {
+            self.inner.list(dir)
+        }
+        fn stat(&self, path: &str) -> std::io::Result<Entry> {
+            self.inner.stat(path)
+        }
+        fn open_at(&self, path: &str, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Count { r: self.inner.open_at(path, offset)?, bytes: self.bytes.clone() }))
+        }
+        fn display(&self) -> String {
+            String::new()
+        }
+    }
+
+    /// A compressed log without an end event (a killed driver) is decoded
+    /// once by the tail scan, not a second time by the fallback pass.
+    #[test]
+    fn crashed_compressed_log_is_read_once() {
+        let dir = std::env::temp_dir().join(format!("ember-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/fixtures/app-fixture-skew")).unwrap();
+        let cut: String = src.lines().filter(|l| !l.contains("SparkListenerApplicationEnd")).map(|l| format!("{l}\n")).collect();
+        let z = zstd::stream::encode_all(cut.as_bytes(), 3).unwrap();
+        std::fs::write(dir.join("app-crashed.zstd"), &z).unwrap();
+        let (bytes, opens) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let store = Arc::new(Counting { inner: FsStore::new(&dir, ""), bytes: bytes.clone(), opens: opens.clone() });
+        let reader = EventLogReader::open(store, "app-crashed.zstd").unwrap();
+        bytes.store(0, Ordering::Relaxed);
+        opens.store(0, Ordering::Relaxed);
+        let (id, _, a) = read_listing(&reader, 1 << 20, true).unwrap();
+        assert_eq!(id, "app-fixture-skew");
+        assert!(!a.info.completed && a.final_log);
+        // the head pass (up to the environment) and one full decode by the
+        // tail scan; the fallback pass no longer decodes it again
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        assert!(bytes.load(Ordering::Relaxed) <= 2 * z.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

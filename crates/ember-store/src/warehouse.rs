@@ -56,6 +56,26 @@ fn list_utf8() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
 }
 
+/// Every table's rows for one attempt, in `TABLES` order.
+fn tables(store: &AppStore, extras: &SqlExtras, redact: &ember_core::redact::Redactor) -> anyhow::Result<[(&'static str, RecordBatch); 7]> {
+    Ok([
+        ("jobs", jobs(store)?),
+        ("stages", stages(store)?),
+        ("tasks", tasks(store)?),
+        ("executors", executors(store)?),
+        ("sql_executions", sql_executions(store, extras)?),
+        ("sql_plan_nodes", sql_plan_nodes(extras)?),
+        ("environment", environment(store, redact)?),
+    ])
+}
+
+/// The schema every file of each table is written with: no column depends
+/// on the data, so an empty attempt gives them. Readers can register the
+/// tables without opening a file.
+pub fn table_schemas() -> anyhow::Result<Vec<(&'static str, arrow::datatypes::SchemaRef)>> {
+    Ok(tables(&AppStore::default(), &SqlExtras::default(), &Default::default())?.into_iter().map(|(n, b)| (n, b.schema())).collect())
+}
+
 /// Partition directory of one attempt within a table.
 pub fn app_dir(root: &Path, table: &str, start_ms: i64, app_id: &str, attempt: Option<&str>) -> PathBuf {
     let date = chrono::DateTime::from_timestamp_millis(start_ms).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "1970-01-01".into());
@@ -98,16 +118,7 @@ impl Warehouse {
     /// Write all tables for one attempt, replacing a previous version. Each
     /// file is written under a temporary name and renamed into place.
     pub fn write_app(&self, store: &AppStore, app_id: &str, attempt: Option<&str>, start_ms: i64, extras: &SqlExtras) -> anyhow::Result<PathBuf> {
-        let batches = [
-            ("jobs", jobs(store)?),
-            ("stages", stages(store)?),
-            ("tasks", tasks(store)?),
-            ("executors", executors(store)?),
-            ("sql_executions", sql_executions(store, extras)?),
-            ("sql_plan_nodes", sql_plan_nodes(extras)?),
-            ("environment", environment(store, &self.redact)?),
-        ];
-        for (name, batch) in batches {
+        for (name, batch) in tables(store, extras, &self.redact)? {
             let d = app_dir(&self.root, name, start_ms, app_id, attempt);
             std::fs::create_dir_all(&d)?;
             let tmp = d.join(".data.parquet.tmp");

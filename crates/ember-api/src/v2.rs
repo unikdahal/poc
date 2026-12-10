@@ -134,8 +134,12 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     }
     let ql = query.map(|s| s.to_ascii_lowercase());
     let mut out = vec![];
-    for app in p.listing() {
-        for a in &app.attempts {
+    for app in p.listings() {
+        for t in &app.attempts {
+            let a = &t.info;
+            // the log is final but has no end event (the driver was killed):
+            // known from the listing, before the indexer has seen it
+            let incomplete = t.ended_without_end_event();
             let key = (app.id.clone(), a.attempt_id.clone().unwrap_or_default());
             let row = rows.get(&key);
             if !scope.can_view_listed(&app.id, &key.1, row.and_then(|r| r.view_acls.as_deref()), &a.spark_user) {
@@ -155,13 +159,28 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
                 "startTime": a.start_time,
                 "endTime": a.end_time,
                 "lastUpdated": a.last_updated,
-                "duration": if a.completed { a.duration } else { ember_core::util::now_ms() - a.start_time },
+                // a running app's duration grows with the clock; one that
+                // ended abruptly stopped at its last update
+                "duration": if a.completed {
+                    a.duration
+                } else if incomplete {
+                    (a.last_updated - a.start_time).max(0)
+                } else {
+                    ember_core::util::now_ms() - a.start_time
+                },
                 "completed": a.completed,
-                // the log is final but has no end event (the driver was killed)
-                "incomplete": row.is_some_and(|r| r.status == "INCOMPLETE"),
+                "incomplete": incomplete,
                 "sparkVersion": a.app_spark_version,
                 "indexed": row.is_some(),
-                "status": row.map(|r| r.status.clone()).unwrap_or_else(|| if a.completed { "COMPLETED".into() } else { "RUNNING".into() }),
+                "status": row.map(|r| r.status.clone()).unwrap_or_else(|| {
+                    if a.completed {
+                        "COMPLETED".into()
+                    } else if incomplete {
+                        "INCOMPLETE".into()
+                    } else {
+                        "RUNNING".into()
+                    }
+                }),
                 "costUsd": row.map(|r| r.estimated_cost_usd),
                 "coreHours": row.map(|r| r.core_hours),
                 "idleFraction": row.map(|r| r.idle_fraction),
@@ -266,16 +285,18 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope) -> R {
         }
     };
     // the report is cached for everyone; the previous run it compares with
-    // may belong to someone this viewer cannot see
-    let prev = &v["previousRun"];
-    if let Some(prev_id) = prev["appId"].as_str()
-        && !scope.can_view_data(prev_id, prev["attemptId"].as_str().filter(|a| !a.is_empty()), None)
-    {
-        let mut v = v.clone();
-        v["previousRun"] = Value::Null;
-        return Ok(json(&v));
+    // may belong to someone this viewer cannot see. Its ACLs were stored
+    // with the report, so the decision holds after that run's log is gone.
+    let mut v = v.clone();
+    if let Some(prev) = v.get_mut("previousRun").and_then(Value::as_object_mut) {
+        let acls = prev.remove("_acls").and_then(|a| a.as_str().and_then(ember_core::acl::AppAcls::from_json));
+        let id = prev.get("appId").and_then(Value::as_str).unwrap_or_default().to_string();
+        let attempt = prev.get("attemptId").and_then(Value::as_str).filter(|a| !a.is_empty()).map(String::from);
+        if !scope.can_view_data(&id, attempt.as_deref(), acls.as_ref()) {
+            v["previousRun"] = Value::Null;
+        }
     }
-    Ok(json(v))
+    Ok(json(&v))
 }
 
 fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
@@ -290,7 +311,10 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
             // evict others
             if let Some(base) = p.store_for(&prev.app_id, att) {
                 let d = diff::diff(&base, &ui.store, &report.cost.profile, &p.conf.redactor());
-                previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas});
+                // `_acls`: who may see that run, from its catalog row, kept
+                // with the cached report and removed before it is served
+                previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas,
+                                  "_acls": prev.view_acls});
             }
         }
     json!({

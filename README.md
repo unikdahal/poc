@@ -385,7 +385,7 @@ labels, YARN tags).
   warehouse and DataFusion power `/v2/sql` instead.
 - **`/api/v1/version` stays `4.0.1`**, because clients compare versions.
 - **Only Spark's codec extensions mark a compressed log.** These are `.lz4`, `.lzf`, `.snappy` and `.zstd`. Spark takes whatever follows the last dot, so a renamed log such as `app-2026.12.10-001` cannot be opened there. Ember reads it as uncompressed.
-- **A log with its final name but no application end event is finished.** This happens when the driver is killed. `/api/v1` still reports it as incomplete, as Spark does. Internally Ember replays it once, snapshots and indexes it, and keeps no live state. The UI says it ended abruptly. The cleaner's `maxNum` policy may delete it, while Spark keeps it.
+- **A log with its final name but no application end event is finished.** This happens when the driver is killed. `/api/v1` still reports it as incomplete, as Spark does. Internally Ember replays it once, snapshots and indexes it, and keeps no live state. The UI says it ended abruptly, and its duration ends at its last update. The cleaner's `maxNum` policy may delete it, while Spark keeps it.
 - **Warehouse layout is `<table>/date=/app_id=/attempt=/data.parquet`.** The
   partition directories have to be innermost for hive-style discovery.
 - **Not built yet:**
@@ -400,8 +400,8 @@ labels, YARN tags).
 
 - **The warehouse is not compacted.** Each attempt writes its own small
   Parquet files per table, so the SQL console's file listing grows with the
-  number of runs kept. Table schemas are inferred once, so a new session
-  reads no Parquet footers.
+  number of runs kept. Tables are registered with the schemas the warehouse
+  writes, so building a session opens no Parquet file.
 - **Statements that fail before running need Kyuubi's events.** A
   statement that fails analysis never starts a SQL execution, so Spark logs
   nothing for it. Only Kyuubi's operation events record it. Statements that

@@ -162,10 +162,9 @@ pub fn java_format_fixed(v: f64, prec: usize) -> String {
 /// `(float) a / b` as Java computes it, widened back to double the way
 /// `Formatter` does for a `Float` argument (via Float.toString digits).
 pub fn java_float_div(a: i64, b: i64) -> f64 {
-    let f = a as f32 / b as f32;
-    // Formatter converts Float with Double.valueOf(Float.toString(f))
-    let mut buf = ryu::Buffer::new();
-    buf.format(f).parse::<f64>().unwrap_or(f as f64)
+    // java.util.Formatter widens a Float argument to double ((double) f),
+    // so 14950/1000f = 14.949999809.. formats as "14.9", not "15.0".
+    (a as f32 / b as f32) as f64
 }
 
 const SI_SIZES: [i64; 7] = [1 << 60, 1 << 50, 1 << 40, 1 << 30, 1 << 20, 1 << 10, 1];
@@ -286,6 +285,14 @@ pub fn java_string_hash(s: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn float_widening_matches_java() {
+        // values checked against JDK 21 String.format("%.1f", (float)m/1000f)
+        for (m, want) in [(14950, "14.9 s"), (1050, "1.0 s"), (2350, "2.3 s"), (1250, "1.3 s"), (61500, "1.0 m"), (99950, "1.7 m")] {
+            assert_eq!(super::ms_duration_to_string(m), want, "{m}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -48,6 +48,7 @@ impl SparkPlanGraph {
         out
     }
 
+    /// `SparkPlanGraph.makeDotFile`
     pub fn make_dot_file(&self, metrics: &HashMap<i64, String>) -> String {
         let mut dot = String::from("digraph G {\n");
         for n in &self.nodes {
@@ -55,68 +56,55 @@ impl SparkPlanGraph {
             dot.push('\n');
         }
         for (f, t) in &self.edges {
-            dot.push_str(&format!("  {f}->{t};\n"));
+            dot.push_str(&format!("  {f}->{t};\n\n"));
         }
         dot.push('}');
         dot
     }
 }
 
-fn metric_label_values(n: &PlanNode, metrics: &HashMap<i64, String>) -> Vec<String> {
-    n.metrics
-        .iter()
-        .filter_map(|m| {
-            metrics.get(&m.accumulator_id).map(|v| {
-                if v.contains(':') {
-                    format!("{} {}", m.name, v)
-                } else {
-                    format!("{}: {}", m.name, v)
-                }
-            })
-        })
-        .collect()
-}
-
 fn dot_node(n: &PlanNode, metrics: &HashMap<i64, String>) -> String {
     use crate::status::opgraph::escape_java;
     match &n.cluster {
         None => {
-            let values = metric_label_values(n, metrics);
-            let mut label = format!("<b>{}</b>", n.name);
-            if !values.is_empty() {
-                label.push_str("<br><br>");
-                label.push_str(&values.join("<br>"));
-            }
-            let label = escape_java(&label);
-            format!(
-                "  node{} [id=\"node{}\" labelType=\"html\" label=\"{}\" tooltip=\"{}\"];",
-                n.id,
-                n.id,
-                label.replace('\n', "<br>"),
-                escape_java(&n.desc)
-            )
+            let values: Vec<String> = n
+                .metrics
+                .iter()
+                .filter_map(|m| {
+                    metrics.get(&m.accumulator_id).map(|v| {
+                        if v.contains(':') {
+                            format!("{} {}", m.name, v)
+                        } else {
+                            format!("{}: {}", m.name, v)
+                        }
+                    })
+                })
+                .collect();
+            let label = if !values.is_empty() {
+                let b = format!("<b>{}</b><br><br>{}", n.name, values.join("<br>"));
+                escape_java(&b.replace('\n', "<br>"))
+            } else {
+                format!("<br><b>{}</b><br><br>", escape_java(&n.name))
+            };
+            format!("  {} [id=\"node{}\" labelType=\"html\" label=\"{}\" tooltip=\"{}\"];", n.id, n.id, label, escape_java(&n.desc))
         }
         Some(children) => {
-            let values = metric_label_values(n, metrics);
-            let duration = values.first().cloned().unwrap_or_default();
-            let mut label = n.name.clone();
-            if !values.is_empty() {
-                // only the first (duration) metric is shown on the cluster label
-                label = format!("{}\n\n{}", n.name, duration);
-            }
-            let mut s = String::new();
-            s.push_str(&format!("  subgraph cluster{} {{\n", n.id));
-            s.push_str(&format!("    isCluster=\"true\";\n"));
-            s.push_str(&format!("    id=\"cluster{}\";\n", n.id));
-            s.push_str(&format!("    label=\"{}\";\n", escape_java(&label)));
-            s.push_str(&format!("    tooltip=\"{}\";\n", escape_java(&n.desc)));
-            for c in children {
-                s.push_str("  ");
-                s.push_str(&dot_node(c, metrics));
-                s.push('\n');
-            }
-            s.push_str("  }");
-            s
+            let duration: Vec<&SqlPlanMetric> = n.metrics.iter().filter(|m| m.name.starts_with("duration")).collect();
+            let label = match duration.first() {
+                Some(d) => match metrics.get(&d.accumulator_id) {
+                    Some(v) => format!("{}\n \n{}: {}", n.name, d.name, v),
+                    None => n.name.clone(),
+                },
+                None => n.name.clone(),
+            };
+            let inner: Vec<String> = children.iter().map(|c| dot_node(c, metrics)).collect();
+            format!(
+                "\n  subgraph cluster{id} {{\n    isCluster=\"true\";\n    id=\"cluster{id}\";\n    label=\"{}\";\n    tooltip=\"{}\";\n    {}\n  }}\n     ",
+                escape_java(&label),
+                escape_java(&n.desc),
+                inner.join("    \n"),
+                id = n.id
+            )
         }
     }
 }

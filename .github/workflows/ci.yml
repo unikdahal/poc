@@ -31,6 +31,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Package a non-publishing amd64 preview with embedded assets
+        run: |
+          cargo build --locked -p ember-cli --config profile.dev.package.ember-api.debug-assertions=false
+          mkdir -p /tmp/preview/data
+          strip -o /tmp/preview/ember target/debug/ember
+          cp -r ui/dist /tmp/preview/dist
+          cd /tmp/preview
+          cat > Dockerfile <<EOF
+          FROM ubuntu:24.04
+          COPY ember /usr/local/bin/ember
+          COPY dist /home/runner/work/poc/poc/ui/dist
+          COPY --chown=65532:65532 data /data
+          USER 65532:65532
+          WORKDIR /data
+          ENV EMBER_DATA_DIR=/data MALLOC_ARENA_MAX=2 RUST_LOG=info
+          ENTRYPOINT ["/usr/local/bin/ember"]
+          CMD ["serve"]
+          EOF
+          docker build -t ember:review .
+          docker run -d --name review -p 18080:18080 ember:review
+          sleep 2
+          docker logs review
+          curl -fsS localhost:18080/ | grep __EMBER_BASE__
+          docker save ember:review | gzip -1 > /tmp/ember-review.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ember-review-amd64
+          path: /tmp/ember-review.tar.gz
+          compression-level: 0
+          retention-days: 3
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings
 

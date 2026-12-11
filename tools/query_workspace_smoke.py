@@ -79,5 +79,6 @@ with sync_playwright() as playwright:
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path="mobile.png", full_page=True)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.locator(".sql-preview").first.evaluate("e => e.clientWidth > 130")
     assert not errors, errors
     browser.close()

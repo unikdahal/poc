@@ -422,10 +422,20 @@ impl Catalog {
 
     pub fn app(&self, app_id: &str, attempt_id: &str) -> Option<AppRow> {
         let c = self.read();
-        c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2", params![app_id, attempt_id], Self::app_from_row)
+        let mut st = c.prepare_cached("SELECT * FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2").ok()?;
+        st.query_row(params![app_id, attempt_id], Self::app_from_row)
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// Calendar access checks only need the ACL column. Avoid decoding
+    /// findings, tags, log fingerprints and metrics for every attempt.
+    pub fn view_acls(&self) -> anyhow::Result<std::collections::HashMap<(String, String), String>> {
+        let c = self.read();
+        let mut st = c.prepare("SELECT app_id, attempt_id, view_acls FROM apps_catalog WHERE view_acls IS NOT NULL")?;
+        let rows = st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn latest_attempt(&self, app_id: &str) -> Option<AppRow> {

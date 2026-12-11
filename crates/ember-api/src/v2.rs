@@ -136,17 +136,25 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let from: Option<i64> = q_first(q, "from").and_then(|v| v.parse().ok());
     let to: Option<i64> = q_first(q, "to").and_then(|v| v.parse().ok());
     let now = ember_core::util::now_ms();
-    let mut rows: HashMap<(String, String), ember_store::catalog::AppRow> = HashMap::new();
-    if let Some(ix) = &p.index {
+    let limit = limit.max(0) as usize;
+    let filtered = query.is_some() || severity.is_some();
+    let mut rows = HashMap::new();
+    if filtered && let Some(ix) = &p.index {
         for r in ix.catalog.search_apps(query, severity, 100_000).unwrap_or_default() {
             rows.insert((r.app_id.clone(), r.attempt_id.clone()), r);
         }
     }
     let ql = query.map(|s| s.to_ascii_lowercase());
     let mut out = vec![];
-    'apps: for app in p.listings() {
+    // Never truncate before applying filters or viewer permissions.
+    let listings = if !filtered && from.is_none() && to.is_none() && scope.is_admin() {
+        p.recent_listings(limit)
+    } else {
+        p.listings()
+    };
+    'apps: for app in listings {
         for t in &app.attempts {
-            if out.len() >= limit.max(0) as usize {
+            if out.len() >= limit {
                 break 'apps;
             }
             let a = &t.info;
@@ -157,15 +165,20 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
             if to.is_some_and(|to| a.start_time >= to) || from.is_some_and(|from| ended < from) {
                 continue;
             }
-            let key = (app.id.clone(), a.attempt_id.clone().unwrap_or_default());
-            let row = rows.get(&key);
-            if !scope.can_view_listed(&app.id, &key.1, row.and_then(|r| r.view_acls.as_deref()), &a.spark_user) {
+            let attempt = a.attempt_id.as_deref().unwrap_or_default();
+            let entry = if filtered {
+                rows.remove(&(app.id.clone(), attempt.to_owned()))
+            } else {
+                p.index.as_ref().and_then(|ix| ix.catalog.app(&app.id, attempt))
+            };
+            let row = entry.as_ref();
+            if !scope.can_view_listed(&app.id, attempt, row.and_then(|r| r.view_acls.as_deref()), &a.spark_user) {
                 continue;
             }
             let matches_text = ql.as_ref().is_none_or(|s| {
                 app.name.to_ascii_lowercase().contains(s) || app.id.to_ascii_lowercase().contains(s) || a.spark_user.to_ascii_lowercase().contains(s)
             });
-            if (query.is_some() || severity.is_some()) && row.is_none() && !(severity.is_none() && matches_text) {
+            if filtered && row.is_none() && !(severity.is_none() && matches_text) {
                 continue;
             }
             out.push(json!({
@@ -183,7 +196,7 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
                 } else if incomplete {
                     (a.last_updated - a.start_time).max(0)
                 } else {
-                    ember_core::util::now_ms() - a.start_time
+                    now - a.start_time
                 },
                 "completed": a.completed,
                 "incomplete": incomplete,
@@ -221,25 +234,30 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
 /// `getTimezoneOffset`) in epoch ms, with counts.
 fn app_days(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let offset_ms: i64 = q_first(q, "tzOffsetMin").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 60_000;
-    let acls: HashMap<(String, String), Option<String>> = p
-        .index
-        .as_ref()
-        .map(|ix| ix.catalog.search_apps(None, None, 100_000).unwrap_or_default().into_iter().map(|r| ((r.app_id, r.attempt_id), r.view_acls)).collect())
-        .unwrap_or_default();
-    let mut days: std::collections::BTreeMap<i64, u64> = Default::default();
-    for app in p.listings() {
+    let acls = if scope.is_admin() {
+        None
+    } else {
+        Some(p.index.as_ref().and_then(|ix| ix.catalog.view_acls().ok()).unwrap_or_default())
+    };
+    let mut days: BTreeMap<i64, u64> = Default::default();
+    p.visit_listings(|app| {
         for t in &app.attempts {
             let a = &t.info;
-            let att = a.attempt_id.clone().unwrap_or_default();
-            let row_acls = acls.get(&(app.id.clone(), att.clone())).and_then(|v| v.as_deref());
-            if a.start_time <= 0 || !scope.can_view_listed(&app.id, &att, row_acls, &a.spark_user) {
+            if a.start_time <= 0 {
                 continue;
+            }
+            if let Some(acls) = &acls {
+                let att = a.attempt_id.clone().unwrap_or_default();
+                let acl = acls.get(&(app.id.clone(), att.clone())).map(String::as_str);
+                if !scope.can_view_listed(&app.id, &att, acl, &a.spark_user) {
+                    continue;
+                }
             }
             let local = a.start_time - offset_ms;
             let day = local - local.rem_euclid(86_400_000) + offset_ms;
             *days.entry(day).or_default() += 1;
         }
-    }
+    });
     Ok(json(&Value::Array(days.into_iter().map(|(day, runs)| json!({"day": day, "runs": runs})).collect())))
 }
 
@@ -952,6 +970,29 @@ mod tests {
             assert_eq!(header["stages"][i32_at(n * 24 + i * 4) as usize]["stageId"], task.stage_id);
             assert_eq!(header["statuses"][i32_at(n * 28 + i * 4) as usize], task.status);
         }
+    }
+
+    #[test]
+    fn statement_coverage_uses_one_execution_and_excludes_transitions() {
+        let mut store = replay_fixture("app-fixture-join-smj");
+        let exec = store.sql_executions.get_mut(&0).unwrap();
+        exec.physical_plan_description = Some("Project\n+- COMET: Unsupported expression example_udf".into());
+        let mut other = exec.clone();
+        other.execution_id = 1;
+        store.sql_executions.insert(1, other);
+        let graph = store.sql_graphs.get_mut(&0).unwrap();
+        graph.nodes.truncate(3);
+        for (node, name) in graph.nodes.iter_mut().zip(["CometScan", "ColumnarToRow", "Project"]) {
+            node.name = name.into();
+        }
+        let report = comet::analyze_execution(&store, 0);
+        assert_eq!(report.summary.total_executions, 1);
+        assert_eq!(report.summary.native_op_pct, 50.0);
+        assert_eq!(report.summary.transition_ops, 1);
+        assert_eq!(report.jvm_operators[0].operator, "Project");
+        assert_eq!(report.reasons[0].occurrences, 1);
+        assert!(report.summary.native_time_pct.is_none());
+        assert!(report.configs.is_empty());
     }
 
     #[tokio::test]

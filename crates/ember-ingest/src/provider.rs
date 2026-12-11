@@ -884,10 +884,28 @@ impl HistoryProvider {
 
     /// `listing()` with each attempt's log details (`final_log`, path).
     pub fn listings(&self) -> Vec<AppListing> {
+        self.recent_listings(usize::MAX)
+    }
+
+    /// Select before cloning log metadata. No listing lock is held while
+    /// the API looks up the selected rows in the catalog.
+    pub fn recent_listings(&self, limit: usize) -> Vec<AppListing> {
         let apps = self.apps.read();
-        let mut v: Vec<AppListing> = apps.values().cloned().collect();
-        v.sort_by(|a, b| b.end_time().cmp(&a.end_time()).then_with(|| b.id.cmp(&a.id)));
-        v
+        let mut v: Vec<_> = apps.values().filter(|a| !a.attempts.is_empty()).collect();
+        let order = |a: &&AppListing, b: &&AppListing| b.end_time().cmp(&a.end_time()).then_with(|| b.id.cmp(&a.id));
+        if v.len() > limit {
+            v.select_nth_unstable_by(limit, order);
+            v.truncate(limit);
+        }
+        v.sort_unstable_by(order);
+        v.into_iter().cloned().collect()
+    }
+
+    /// Calendar counts need neither sorted applications nor owned listings.
+    pub fn visit_listings(&self, mut visit: impl FnMut(&AppListing)) {
+        for app in self.apps.read().values() {
+            visit(app);
+        }
     }
 
     pub fn app_listing(&self, id: &str) -> Option<AppListing> {

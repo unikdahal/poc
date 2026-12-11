@@ -174,6 +174,13 @@ async fn statements_stay_private() {
     assert_eq!(get(&p, &detail("app%2Dsqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN, "percent-encoded id");
     assert_eq!(matched(&get(&p, search, Some("bob"), None).await.1), 0);
 
+    let summary = format!("{}?plan=summary", detail("app-sqlpriv"));
+    assert_eq!(get(&p, &summary, Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    let (_, result, _) = get(&p, &summary, Some("etl"), None).await;
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert!(result["plan"].is_null());
+    assert_eq!(result["comet"]["summary"]["totalExecutions"], 1);
+    assert!(result["comet"].get("configs").is_none());
     // the cleaner (or anyone) deletes the log: the statements stay searchable
     // for their retention, and stay private
     std::fs::remove_file(dir.join("logs/app-sqlpriv")).unwrap();
@@ -208,6 +215,8 @@ async fn previous_run_follows_its_own_acls() {
     let p = provider(&dir, &[], true);
     let prev = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["previousRun"].clone();
 
+    let (_, lean, _) = get(&p, "/v2/apps/app-smj/diagnostics?previous=false", Some("etl"), None).await;
+    assert!(prev(&lean).is_null());
     let (s, body, _) = get(&p, "/v2/apps/app-smj/diagnostics", Some("etl"), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(prev(&body)["appId"], "app-good");

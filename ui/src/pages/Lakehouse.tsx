@@ -1,3 +1,4 @@
+import { SearchInput } from "../components/SearchInput";
 import { useMemo, useState } from "react";
 import { api, appBase } from "../api";
 import { bytes, count, heat, ms, usd, when } from "../format";
@@ -24,9 +25,9 @@ export function PipelinesPage({ path }: { path: string }) {
             Runs grouped by normalized application name so recurring jobs and long-running engine restarts line up as trends.
           </p>
         </div>
-        <input
+        <SearchInput
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onCommit={setFilter}
           placeholder="Filter pipelines…"
           className="w-64 h-9 bg-steel-0 border border-steel-3 rounded-lg px-3 text-[13px] placeholder:text-mist/70"
         />
@@ -234,11 +235,11 @@ export function TablesPage({ path }: { path: string }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <input
+          <SearchInput
             aria-label="Filter tables"
             value={filter}
-            onChange={(e) => {
-              setFilter(e.target.value);
+            onCommit={(text) => {
+              setFilter(text);
               setLimit(150);
             }}
             placeholder="Filter catalog.db.table…"

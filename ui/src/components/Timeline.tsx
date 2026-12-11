@@ -1,3 +1,4 @@
+import { SearchInput } from "./SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { TimelineData } from "../api";
 import { heatRgb, ms } from "../format";
@@ -516,11 +517,11 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
         </span>
 
         {/* Stage highlighter */}
-        <input
+        <SearchInput
           type="text"
           inputMode="numeric"
           value={stageInput}
-          onChange={(e) => setStageInput(e.target.value)}
+          onCommit={setStageInput}
           placeholder="Highlight stage #"
           aria-label="Highlight stage ID"
           className="w-32 px-2 py-1 rounded-md border border-steel-2 bg-steel-0 text-[12px] code focus:outline-none focus:border-cool"

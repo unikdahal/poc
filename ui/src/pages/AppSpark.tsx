@@ -1,3 +1,4 @@
+import { SearchInput } from "../components/SearchInput";
 // Engine overview, jobs timeline, and environment inspector.
 import { useMemo, useState, type ReactNode } from "react";
 import { api, appBase } from "../api";
@@ -461,11 +462,11 @@ export function JobsTable({ id, attempt, onStage, timeline }: { id: string; atte
             </button>
           ))}
         </div>
-        <input
+        <SearchInput
           type="text"
           value={search}
-          onChange={(e) => {
-            setSearch(e.target.value);
+          onCommit={(text) => {
+            setSearch(text);
             setLimit(100);
           }}
           placeholder="Filter by job ID, description, group…"
@@ -647,10 +648,10 @@ export function EnvironmentTab({ id, attempt }: { id: string; attempt: string | 
           {sparkSubmitSnippet && (
             <CopyButton text={sparkSubmitSnippet} label={`Copy ${shown.length} --conf`} copiedLabel="Copied flags" />
           )}
-          <input
+          <SearchInput
             value={q}
-            onChange={(ev) => {
-              setQ(ev.target.value);
+            onCommit={(text) => {
+              setQ(text);
               setLimit(150);
             }}
             placeholder="Filter by key or value…"

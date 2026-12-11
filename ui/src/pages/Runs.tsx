@@ -1,3 +1,4 @@
+import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, appBase, type RunRow } from "../api";
 import { bytes, count, heat, ms, usd, when } from "../format";
@@ -74,12 +75,8 @@ export function RunsPage() {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "startTime", desc: true });
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const [search, setSearch] = useState(q);
-  useEffect(() => {
-    const timer = setTimeout(() => setSearch(q), 220);
-    return () => clearTimeout(timer);
-  }, [q]);
-  const runs = useLoad(() => api.runs(search, severity, range.from, range.to), [search, severity, range.from, range.to], 10_000);
+  const [editing, setEditing] = useState(false);
+  const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to], editing ? undefined : 10_000);
   const days = useLoad(api.runDays, [], 60_000);
   const marks = useMemo(() => new Set((days.data ?? []).map((d) => d.day)), [days.data]);
   useEffect(() => writeUrl(q, range), [q, range]);
@@ -169,11 +166,11 @@ export function RunsPage() {
           <label className="sr-only" htmlFor="q">
             Search engines
           </label>
-          <input
+          <SearchInput
             ref={searchRef}
             id="q"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            remote onCommit={setQ} onPendingChange={setEditing}
             placeholder="Search engine, user, tag, table… (/)"
             className="w-64 sm:w-72 h-[34px] bg-steel-0 border border-steel-3 rounded-md px-3 text-[13px] placeholder:text-mist/70 focus:border-cool"
           />

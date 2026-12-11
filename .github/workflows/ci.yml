@@ -34,6 +34,24 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings
 
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cd ui && npm ci --no-audit --no-fund && npm run build
+      - run: pip install playwright && playwright install chromium
+      - run: python tools/query_workspace_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workspace
+          path: |
+            workspace.png
+            mobile.png
+
   chart:
     runs-on: ubuntu-latest
     steps:

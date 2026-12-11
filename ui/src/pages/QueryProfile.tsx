@@ -3,7 +3,8 @@ import { appBase } from "../api";
 import { bytes, count, ms, tableName, usd } from "../format";
 import { getRuns, getStatement, type QueryDetail, type QueryRow } from "../queries";
 import { navigate } from "../router";
-import { Link } from "../components/ui";
+import { CopyButton, Link } from "../components/ui";
+import { SqlHighlight } from "../components/SqlHighlight";
 import { ErrorBox, StateDot } from "./QueryHistory";
 
 const QueryGraph = lazy(() => import("../components/QueryGraph").then((m) => ({ default: m.QueryGraph })));
@@ -13,10 +14,42 @@ function parseRoute(path: string) {
   return { appId: app, attemptId: att === "_" ? null : att, key };
 }
 
-function startOfDay(t: number) {
-  const d = new Date(t);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+function buildMarkdownSummary(q: QueryDetail, ranked: { n: { name: string; heat: { timeMs: number; spillBytes: number; rows: number } }; share: number }[]): string {
+  const lines = [
+    `### Spark SQL Statement \`${q.statementId ?? q.key}\` (${q.state})`,
+    `- **Engine**: \`${q.appId}\` · **User**: ${q.user ?? q.sparkUser} · **Submitted**: ${new Date(q.submitted).toISOString()}`,
+    `- **Duration**: ${q.durationMs != null ? ms(q.durationMs) : "running"} · **Read**: ${bytes(q.inputBytes)} (${count(q.inputRecords)} rows) · **Shuffle**: ${bytes(q.shuffleReadBytes)} · **Spill**: ${q.spillBytes ? bytes(q.spillBytes) : "none"} · **Tasks**: ${count(q.tasks)}${q.failedTasks ? ` (${q.failedTasks} failed)` : ""}`,
+  ];
+  if (q.tablesRead.length || q.tablesWritten.length) {
+    lines.push(
+      `- **Tables**: ${[...q.tablesRead.map((t) => `read \`${tableName(t)}\``), ...q.tablesWritten.map((t) => `write \`${tableName(t)}\``)].join(", ")}`,
+    );
+  }
+  if (ranked.length > 0) {
+    lines.push(
+      `- **Top hotspots**: ${ranked
+        .slice(0, 3)
+        .map(({ n, share }) => `${n.name} (${Math.round(share * 100)}%, ${ms(n.heat.timeMs)}${n.heat.spillBytes ? `, spill ${bytes(n.heat.spillBytes)}` : ""})`)
+        .join(" → ")}`,
+    );
+  }
+  if (q.error) {
+    lines.push(`- **Error**: \`${q.error.split("\n")[0].slice(0, 240)}\``);
+  }
+  lines.push("", "```sql", q.sql.length > 1500 ? `${q.sql.slice(0, 1500)}\n-- …truncated` : q.sql, "```");
+  return lines.join("\n");
+}
+
+function downloadJson(filename: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export function QueryProfilePage({ path }: { path: string }) {
@@ -24,8 +57,11 @@ export function QueryProfilePage({ path }: { path: string }) {
   const [q, setQ] = useState<QueryDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [similar, setSimilar] = useState<QueryRow[]>([]);
+  const [focusNode, setFocusNode] = useState<{ id: number; seq: number } | null>(null);
   useEffect(() => {
     let live = true;
+    setQ(null);
+    setErr(null);
     getStatement(ref, true)
       .then((d) => {
         if (!live) return;
@@ -48,6 +84,8 @@ export function QueryProfilePage({ path }: { path: string }) {
       .slice(0, 6);
   }, [q]);
 
+  const markdownSummary = useMemo(() => (q ? buildMarkdownSummary(q, ranked) : ""), [q, ranked]);
+
   if (err)
     return (
       <div className="px-8 py-10 max-w-xl">
@@ -60,19 +98,20 @@ export function QueryProfilePage({ path }: { path: string }) {
     );
   if (!q) return <div className="px-8 py-10 text-mist">Loading the statement…</div>;
   const sample = q.sample === true;
-  const stats: [string, string, string?][] = [
-    ["Duration", q.durationMs != null ? ms(q.durationMs) : "running"],
-    ["Data read", bytes(q.inputBytes), `${count(q.inputRecords)} rows`],
-    ["Shuffled", bytes(q.shuffleReadBytes)],
-    ["Spilled to disk", q.spillBytes ? bytes(q.spillBytes) : "none"],
-    ["Tasks", count(q.tasks), q.failedTasks ? `${q.failedTasks} failed` : undefined],
-    ["CPU time", ms(q.cpuTimeMs)],
-    ["Compute cost", q.costUsd > 0 ? usd(q.costUsd) : "–"],
+  const stats: { k: string; v: string; sub?: string; tone?: string }[] = [
+    { k: "Duration", v: q.durationMs != null ? ms(q.durationMs) : "running", tone: q.state === "FAILED" ? "text-fail" : undefined },
+    { k: "Data read", v: bytes(q.inputBytes), sub: `${count(q.inputRecords)} rows` },
+    { k: "Shuffled", v: bytes(q.shuffleReadBytes) },
+    { k: "Spilled to disk", v: q.spillBytes ? bytes(q.spillBytes) : "none", tone: q.spillBytes > 100 * 1024 * 1024 ? "text-warn" : undefined },
+    { k: "Tasks", v: count(q.tasks), sub: q.failedTasks ? `${q.failedTasks} failed` : undefined, tone: q.failedTasks ? "text-fail" : undefined },
+    { k: "CPU time", v: ms(q.cpuTimeMs) },
+    { k: "Compute cost", v: q.costUsd > 0 ? usd(q.costUsd) : "–" },
   ];
   const simDur = similar.map((s) => s.durationMs ?? 0).sort((a, b) => a - b);
-  // cap at 3x the median so a few very slow runs don't flatten the rest; those are drawn clipped
   const medSim = simDur[Math.floor(simDur.length / 2)] ?? 1;
   const maxSim = Math.max(1, Math.min(simDur[simDur.length - 1] ?? 1, 3 * medSim), q.durationMs ?? 0);
+  const shareUrl = typeof window !== "undefined" ? window.location.href : path;
+
   return (
     <div className="px-8 py-6 max-w-[1440px]">
       <div className="text-[13px] text-mist mb-3 flex items-center gap-2">
@@ -100,42 +139,60 @@ export function QueryProfilePage({ path }: { path: string }) {
             </Link>
           </div>
         </div>
-        <div className="flex gap-2">
-          <button className="px-3 py-1.5 rounded-md border border-steel-3 text-[13px]" onClick={() => navigate(`/?day=${startOfDay(q.submitted)}&fp=${q.fingerprint}`)}>
-            All runs of this query
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="px-2.5 py-1.5 rounded-lg border border-steel-2 bg-steel-0 hover:border-cool text-[12px] font-medium"
+            onClick={() => navigate(`/?from=${q.submitted - 12 * 3_600_000}&to=${q.submitted + 12 * 3_600_000}&fp=${encodeURIComponent(q.fingerprint)}`)}
+          >
+            24h runs
           </button>
-          <button className="px-3 py-1.5 rounded-md bg-ink text-steel-0 text-[13px] font-medium" onClick={() => navigator.clipboard?.writeText(q.sql)}>
-            Copy SQL
-          </button>
+          <CopyButton text={q.sql} label="Copy SQL" copiedLabel="Copied SQL" className="px-2.5 py-1.5 text-[12px]" />
+          <CopyButton text={markdownSummary} label="Copy Markdown" copiedLabel="Copied summary" className="px-2.5 py-1.5 text-[12px]" />
+          <CopyButton text={shareUrl} label="Copy link" copiedLabel="Link copied" className="px-2.5 py-1.5 text-[12px]" />
+          {q.plan && (
+            <button
+              type="button"
+              onClick={() => downloadJson(`plan-${q.appId}-${q.statementId ?? q.key}.json`, q.plan)}
+              className="px-2.5 py-1.5 rounded-lg border border-steel-2 bg-steel-0 hover:border-cool text-[12px] font-medium"
+              title="Download execution plan graph as JSON"
+            >
+              Plan JSON ↓
+            </button>
+          )}
         </div>
       </header>
 
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6 mb-6">
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6 mb-6">
         <section aria-label="SQL">
-          <pre className="code text-[12.5px] leading-[1.6] bg-steel-1 border border-steel-2 rounded-md p-4 whitespace-pre-wrap break-words h-full max-h-[260px] overflow-auto">{q.sql}</pre>
+          <pre className="text-[12.5px] leading-[1.6] bg-steel-0 border border-steel-2 rounded-xl p-4 whitespace-pre-wrap break-words h-full max-h-[260px] overflow-auto shadow-xs"><SqlHighlight sql={q.sql} /></pre>
         </section>
-        <section aria-label="Totals" className="grid grid-cols-4 gap-px bg-steel-2 border border-steel-2 rounded-md overflow-hidden self-start">
-          {stats.map(([k, v, sub]) => (
+        <section aria-label="Totals" className="card grid grid-cols-2 sm:grid-cols-4 gap-px bg-steel-2 overflow-hidden self-start">
+          {stats.map(({ k, v, sub, tone }) => (
             <div key={k} className="bg-steel-0 px-4 py-3">
-              <div className="text-[12px] text-mist">{k}</div>
-              <div className="num text-[19px] font-medium leading-tight mt-0.5">{v}</div>
-              {sub && <div className="text-[12px] text-mist num">{sub}</div>}
+              <div className="text-[11.5px] uppercase tracking-wider text-mist font-medium">{k}</div>
+              <div className={`num text-[18px] font-semibold leading-tight mt-0.5 ${tone ?? ""}`}>{v}</div>
+              {sub && <div className="text-[11.5px] text-mist num mt-0.5">{sub}</div>}
             </div>
           ))}
           <div className="bg-steel-0 px-4 py-3">
-            <div className="text-[12px] text-mist">Tables</div>
+            <div className="text-[11.5px] uppercase tracking-wider text-mist font-medium">Tables</div>
             <ul className="text-[12px] code leading-[1.45] mt-1">
               {q.tablesRead.map((t) => (
-                <li key={t} className="truncate" title={t}>
-                  {tableName(t)}
+                <li key={`r-${t}`} className="truncate" title={`${t} (read)`}>
+                  <Link to={`/tables/${encodeURIComponent(t)}`} className="hover:text-cool hover:underline">
+                    {tableName(t)}
+                  </Link>
                 </li>
               ))}
               {q.tablesWritten.map((t) => (
-                <li key={t} className="truncate text-[var(--color-heat-4)]" title={`${t} (written)`}>
-                  {tableName(t)}
+                <li key={`w-${t}`} className="truncate text-[var(--color-heat-4)]" title={`${t} (written)`}>
+                  <Link to={`/tables/${encodeURIComponent(t)}`} className="hover:underline">
+                    {tableName(t)}
+                  </Link>
                 </li>
               ))}
-              {q.tablesRead.length + q.tablesWritten.length === 0 && <li>–</li>}
+              {q.tablesRead.length + q.tablesWritten.length === 0 && <li className="text-mist">–</li>}
             </ul>
           </div>
         </section>
@@ -143,44 +200,63 @@ export function QueryProfilePage({ path }: { path: string }) {
 
       {q.error && <ErrorBox message={q.error} title="Why it failed" className="mb-6" />}
 
-      <div className="grid grid-cols-[300px_minmax(0,1fr)] gap-6 mb-8">
-        <section aria-label="Where the time went">
-          <h2 className="text-[15px] font-semibold mb-1">Where the time went</h2>
-          <p className="text-[12.5px] text-mist mb-3">Share of operator time across all tasks</p>
-          {ranked.length === 0 && <p className="text-[13px] text-mist">The plan's operators recorded no time for this run.</p>}
-          <ol className="space-y-2.5">
-            {ranked.map(({ n, share }) => (
-              <li key={n.id}>
-                <div className="flex justify-between text-[13px] gap-2">
-                  <span className="truncate">{n.name}</span>
-                  <span className="num font-medium">{Math.round(share * 100)}%</span>
-                </div>
-                <div className="h-1.5 rounded-full bg-steel-2 mt-1">
-                  <div className="h-1.5 rounded-full" style={{ width: `${share * 100}%`, background: share > 0.25 ? "#c4421b" : share > 0.1 ? "#e3762d" : "#f2b35c" }} />
-                </div>
-                <div className="text-[12px] text-mist mt-0.5 num">
-                  {ms(n.heat.timeMs)}
-                  {n.heat.spillBytes > 0 && `, spilled ${bytes(n.heat.spillBytes)}`}
-                  {n.heat.rows > 0 && `, ${count(n.heat.rows)} rows`}
-                </div>
-              </li>
-            ))}
-          </ol>
-          {ranked[0]?.n.name === "SortMergeJoin" && (
-            <div className="mt-5 text-[13px] border-l-2 border-[#e3762d] pl-3">
-              <div className="font-medium">Most time is in a sort-merge join</div>
-              <p className="text-mist mt-0.5">
-                If one side is small enough to fit under <span className="code text-[12px]">spark.sql.autoBroadcastJoinThreshold</span>, a broadcast join skips the shuffle and the
-                sort. Check the rows each side's scan produced in the plan.
-              </p>
+      <div className="space-y-6 mb-8">
+        {ranked.length > 0 && (
+          <section aria-label="Where the time went">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2.5">
+              <div>
+                <h2 className="text-[15px] font-semibold inline">Where the time went</h2>
+                <span className="text-[12.5px] text-mist ml-2">Click an operator to jump to it in the plan</span>
+              </div>
             </div>
-          )}
-        </section>
+            <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {ranked.map(({ n, share }) => (
+                <li key={n.id}>
+                  <button
+                    type="button"
+                    onClick={() => setFocusNode((prev) => ({ id: n.id, seq: (prev?.seq ?? 0) + 1 }))}
+                    className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
+                      focusNode?.id === n.id
+                        ? "border-cool bg-[var(--color-tint-cool)]/40"
+                        : "border-steel-2 bg-steel-0 hover:border-steel-3"
+                    }`}
+                  >
+                    <div className="flex justify-between text-[13px] gap-2">
+                      <span className="font-medium truncate">{n.name}</span>
+                      <span className="num font-semibold">{Math.round(share * 100)}%</span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-steel-2 mt-1.5">
+                      <div className="h-1.5 rounded-full" style={{ width: `${share * 100}%`, background: share > 0.25 ? "#c4421b" : share > 0.1 ? "#e3762d" : "#f2b35c" }} />
+                    </div>
+                    <div className="text-[12px] text-mist mt-1 num truncate">
+                      {ms(n.heat.timeMs)}
+                      {n.heat.spillBytes > 0 && ` · spilled ${bytes(n.heat.spillBytes)}`}
+                      {n.heat.rows > 0 && ` · ${count(n.heat.rows)} rows`}
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ol>
+            {ranked[0]?.n.name === "SortMergeJoin" && (
+              <div className="mt-3 text-[13px] border-l-2 border-[#e3762d] pl-3">
+                <div className="font-medium">Most time is in a sort-merge join</div>
+                <p className="text-mist mt-0.5">
+                  If one side is small enough to fit under <span className="code text-[12px]">spark.sql.autoBroadcastJoinThreshold</span>, a broadcast join skips the shuffle and the
+                  sort. Check the rows each side's scan produced in the plan.
+                </p>
+              </div>
+            )}
+          </section>
+        )}
         <section aria-label="Query plan">
-          <h2 className="text-[15px] font-semibold mb-3">Plan</h2>
+          <h2 className="text-[15px] font-semibold mb-3">Execution plan</h2>
           {q.plan ? (
             <Suspense fallback={<div className="text-mist">Loading the plan…</div>}>
-              <QueryGraph graph={q.plan} onStage={(s) => navigate(`/history/${appBase(q.appId, q.attemptId)}/stages/?stage=${s}`)} />
+              <QueryGraph
+                graph={q.plan}
+                focusNode={focusNode}
+                onStage={(s) => navigate(`/history/${appBase(q.appId, q.attemptId)}/stages/?stage=${s}`)}
+              />
             </Suspense>
           ) : (
             <p className="text-mist max-w-prose">{q.planNote ?? "No plan was recorded for this statement."}</p>
@@ -189,22 +265,37 @@ export function QueryProfilePage({ path }: { path: string }) {
       </div>
 
       {similar.length > 1 && (
-        <section aria-label="Earlier runs of this query">
+        <section aria-label="Earlier runs of this query" className="card p-4">
           <h2 className="text-[15px] font-semibold mb-1">Earlier runs of this query</h2>
-          <p className="text-[12.5px] text-mist mb-3">Statements with the same text apart from literals, oldest on the left. This run is blue.</p>
+          <p className="text-[12.5px] text-mist mb-3">Same normalized SQL, oldest on the left. This run is blue — click any bar to open that run.</p>
           <svg viewBox={`0 0 ${similar.length * 16} 90`} overflow="visible" className="w-full h-[90px]" preserveAspectRatio="none" role="img" aria-label="Durations of earlier runs">
             {similar.map((s, i) => {
               const h = Math.max(2, Math.min(1, (s.durationMs ?? 0) / maxSim) * 84);
               const me = s.key === q.key;
               return (
-                <rect key={s.key} x={i * 16 + 3} y={88 - h} width={10} height={h} rx={1.5} fill={me ? "var(--color-cool)" : s.state === "FAILED" ? "var(--color-fail)" : "var(--color-faint)"}>
-                  <title>{`${new Date(s.submitted).toLocaleTimeString()}: ${ms(s.durationMs)}${(s.durationMs ?? 0) > maxSim ? " (clipped)" : ""}`}</title>
+                <rect
+                  key={s.key}
+                  x={i * 16 + 3}
+                  y={88 - h}
+                  width={10}
+                  height={h}
+                  rx={1.5}
+                  className={me ? "" : "cursor-pointer hover:opacity-80 transition-opacity"}
+                  fill={me ? "var(--color-cool)" : s.state === "FAILED" ? "var(--color-fail)" : "var(--color-faint)"}
+                  onClick={() => {
+                    if (!me) {
+                      navigate(`/queries/${encodeURIComponent(s.appId)}/${encodeURIComponent(s.attemptId ?? "_")}/${encodeURIComponent(s.key)}`);
+                    }
+                  }}
+                >
+                  <title>{`${new Date(s.submitted).toLocaleString()}: ${ms(s.durationMs)}${(s.durationMs ?? 0) > maxSim ? " (clipped)" : ""}${me ? " (current)" : " — click to open"}`}</title>
                 </rect>
               );
             })}
           </svg>
-          <div className="text-[12px] text-mist mt-1 num">
-            This run took {ms(q.durationMs)}; the median of {similar.length} runs is {ms([...similar].map((s) => s.durationMs ?? 0).sort((a, b) => a - b)[Math.floor(similar.length / 2)])}.
+          <div className="text-[12px] text-mist mt-1.5 num">
+            This run took <span className="text-ink font-medium">{ms(q.durationMs)}</span> · median of {similar.length} runs is{" "}
+            <span className="text-ink font-medium">{ms(medSim)}</span>.
           </div>
         </section>
       )}

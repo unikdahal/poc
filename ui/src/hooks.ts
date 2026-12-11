@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { clearApiCache } from "./api";
 
 export interface Loadable<T> {
   data: T | null;
@@ -7,7 +8,11 @@ export interface Loadable<T> {
   reload: () => void;
 }
 
-/** Fetch on mount and whenever `deps` change; optional polling. */
+/**
+ * Fetch on mount and whenever `deps` change; optional polling.
+ * Automatically pauses polling when the browser tab is hidden so idle tabs
+ * never hammer the Ember server, and refreshes immediately when the tab returns.
+ */
 export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: number): Loadable<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -15,6 +20,7 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: numbe
   const [tick, setTick] = useState(0);
   const fnRef = useRef(fn);
   fnRef.current = fn;
+
   useEffect(() => {
     let live = true;
     setLoading(true);
@@ -33,10 +39,37 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: numbe
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick]);
+
   useEffect(() => {
     if (!pollMs) return;
-    const t = setInterval(() => setTick((x) => x + 1), pollMs);
-    return () => clearInterval(t);
+    const t = setInterval(() => {
+      if (typeof document === "undefined" || !document.hidden) {
+        setTick((x) => x + 1);
+      }
+    }, pollMs);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        setTick((x) => x + 1);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVis);
+    }
+    return () => {
+      clearInterval(t);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVis);
+      }
+    };
   }, [pollMs]);
-  return { data, error, loading, reload: () => setTick((x) => x + 1) };
+
+  return {
+    data,
+    error,
+    loading,
+    reload: () => {
+      clearApiCache();
+      setTick((x) => x + 1);
+    },
+  };
 }

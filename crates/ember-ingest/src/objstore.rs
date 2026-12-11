@@ -408,7 +408,7 @@ impl LogStore for ObjectStore {
 }
 
 const FIRST_RANGE: u64 = 256 << 10;
-const MAX_RANGE: u64 = 8 << 20;
+const MAX_RANGE: u64 = 2 << 20;
 
 /// Reads an object in bounded ranged GETs that double from 256 KiB to
 /// 8 MiB: a caller that stops early (the listing reads a log's head until the

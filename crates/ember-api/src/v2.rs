@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use ember_core::status::store::AppStore;
-use ember_diagnostics::{cost, diff, plan};
+use ember_diagnostics::{comet, cost, diff, plan};
 use ember_ingest::provider::{HistoryProvider, LoadedApp};
 
 use crate::access::Scope;
@@ -44,7 +44,7 @@ pub fn error(e: V2Error) -> Response<Body> {
         .unwrap()
 }
 
-const APP_RESOURCES: [&str; 8] = ["summary", "diagnostics", "timeline", "utilization", "sql", "stages", "report", "streaming"];
+const APP_RESOURCES: [&str; 9] = ["summary", "diagnostics", "timeline", "utilization", "sql", "stages", "report", "streaming", "comet"];
 
 /// `scope` has already let the request through (`Scope::gate`); here it
 /// trims lists to the attempts the viewer may see.
@@ -253,7 +253,8 @@ fn load(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>) -> Result<Arc
 fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str], q: &Query, scope: &Scope) -> R {
     let ui = load(p, id, attempt)?;
     let st: &AppStore = &ui.store;
-    match rest {
+    let completed = ui.attempt.info.completed;
+    let mut resp = match rest {
         ["summary"] | [] => summary(p, &ui),
         ["diagnostics"] | ["report"] => diagnostics(p, &ui, scope),
         // Structured Streaming runs, newest first, with their retained progress
@@ -262,6 +263,7 @@ fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str],
             runs.sort_by_key(|q| std::cmp::Reverse(q.start_ms));
             Ok(json(&json!({"queries": runs})))
         }
+        ["comet"] => Ok(json(&serde_json::to_value(comet::analyze(st)).unwrap_or(Value::Null))),
         ["timeline", "tasks"] => Ok(timeline(st, q)),
         ["utilization"] => {
             let bucket = match q_first(q, "bucket").unwrap_or("auto") {
@@ -280,13 +282,19 @@ fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str],
                 "series": cost::utilization_series(st, bucket),
             })))
         }
+        ["sql"] => app_sql_slot(st, q),
         ["sql", eid, "graph"] => sql_graph(st, eid.parse().map_err(|_| bad("execution id must be a number"))?),
         ["stages", sid, att, "skew"] => {
             let key = (sid.parse().map_err(|_| bad("stage id"))?, att.parse().map_err(|_| bad("attempt"))?);
             Ok(json(&stage_distribution(st, key)))
         }
         _ => Err(nf("no such app resource")),
+    }?;
+    if completed {
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
     }
+    Ok(resp)
 }
 
 fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
@@ -311,6 +319,7 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
         },
         "catalog": row,
         "sparkProperties": st.environment.as_ref().map(|e| e.spark_properties.len()),
+        "comet": comet::is_comet_app(st),
     })))
 }
 
@@ -350,7 +359,7 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
             let att = (!prev.attempt_id.is_empty()).then_some(prev.attempt_id.as_str());
             // loaded without entering the UI cache: viewing one run must not
             // evict others
-            if let Some(base) = p.store_for(&prev.app_id, att) {
+            if let Some(base) = p.store_for_diff(&prev.app_id, att) {
                 let d = diff::diff(&base, &ui.store, &report.cost.profile, &p.conf.redactor());
                 // `_acls`: who may see that run, from its catalog row, kept
                 // with the cached report and removed before it is served
@@ -453,6 +462,143 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
 static STAGE_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"stage (\d+)\.(\d+)").unwrap());
 
 /// Plan graph with per-node heat (time, spill, shuffle, rows) for the DAG heatmap.
+/// `GET /v2/apps/{id}[/{attempt}]/sql?from=&to=&status=&q=&sort=&limit=`
+///
+/// Time-slot-bounded SQL execution list for long-running engines (strictly <= 24h
+/// between `from` and `to`) returning compact metadata without `planDescription`
+/// so live polling stays tiny even on engines with tens of thousands of queries.
+fn app_sql_slot(st: &AppStore, q: &Query) -> R {
+    let now = ember_core::util::now_ms();
+    let max_sub = st.sql_executions.values().map(|e| e.submission_time).max().unwrap_or(0);
+    let is_running = st.app_info.as_ref().and_then(|i| i.attempts.first()).map(|a| !a.completed).unwrap_or(false);
+    let anchor = if is_running { now } else if max_sub > 0 { max_sub + 1000 } else { now };
+
+    let to = q_i64(q, "to")?.unwrap_or(anchor);
+    let from = q_i64(q, "from")?.unwrap_or(to - 6 * 3_600_000);
+    if to <= from {
+        return Err(bad("'to' must be after 'from'"));
+    }
+    if to - from > ember_search::MAX_RANGE_MS {
+        return Err(bad("Time slot cannot exceed 24 hours."));
+    }
+
+    let status_filter = q_first(q, "status").unwrap_or("all");
+    let needle = q_text(q, "q").map(|s| s.to_ascii_lowercase());
+    let sort = q_first(q, "sort").unwrap_or("live");
+    let limit = q_first(q, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(500)
+        .clamp(1, 2000);
+
+    let mut in_slot = 0usize;
+    let mut running_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut slow_count = 0usize;
+    let mut slot_durs: Vec<i64> = Vec::new();
+    let mut rows: Vec<(bool, i64, i64, Value)> = Vec::new();
+
+    for e in st.sql_executions.values() {
+        let status = e.execution_status();
+        let is_run = status == "RUNNING";
+        if !is_run && e.submission_time > 0 && (e.submission_time < from || e.submission_time > to) {
+            continue;
+        }
+        in_slot += 1;
+
+        let end = e.completion_time.unwrap_or_else(|| if is_run { now } else { e.submission_time });
+        let dur = (end - e.submission_time).max(0);
+        let failed_jobs = e.jobs.entries.iter().filter(|(_, s)| matches!(s, ember_core::status::model::JobStatus::Failed)).count();
+        let running_jobs = e.jobs.entries.iter().filter(|(_, s)| matches!(s, ember_core::status::model::JobStatus::Running)).count();
+        let is_fail = status == "FAILED" || failed_jobs > 0;
+
+        if is_run {
+            running_count += 1;
+        }
+        if is_fail {
+            failed_count += 1;
+        }
+        if dur >= 10_000 {
+            slow_count += 1;
+        }
+        slot_durs.push(dur);
+
+        match status_filter {
+            "running" if !is_run => continue,
+            "failed" if !is_fail => continue,
+            "slow" if dur < 10_000 => continue,
+            _ => {}
+        }
+
+        let desc_raw = e.description.as_deref().unwrap_or("");
+        if let Some(ref n) = needle {
+            let id_match = e.execution_id.to_string().contains(n);
+            let desc_match = desc_raw.to_ascii_lowercase().contains(n);
+            if !id_match && !desc_match {
+                continue;
+            }
+        }
+
+        // UTF-8 safe truncation to keep live payloads compact
+        let desc: String = if desc_raw.len() > 512 {
+            let mut end_idx = 512;
+            while end_idx > 0 && !desc_raw.is_char_boundary(end_idx) {
+                end_idx -= 1;
+            }
+            format!("{}…", &desc_raw[..end_idx])
+        } else {
+            desc_raw.to_string()
+        };
+
+        rows.push((
+            is_run,
+            e.execution_id,
+            dur,
+            json!({
+                "id": e.execution_id,
+                "status": status,
+                "description": desc,
+                "submissionTime": e.submission_time,
+                "duration": dur,
+                "runningJobs": running_jobs,
+                "failedJobs": failed_jobs,
+                "totalJobs": e.jobs.entries.len(),
+            }),
+        ));
+    }
+
+    slot_durs.sort_unstable();
+    let p50 = (!slot_durs.is_empty()).then(|| slot_durs[slot_durs.len() / 2]);
+    let p95 = (!slot_durs.is_empty()).then(|| slot_durs[(slot_durs.len() * 95 / 100).min(slot_durs.len() - 1)]);
+
+    match sort {
+        "duration" => rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1))),
+        "oldest" => rows.sort_by(|a, b| a.1.cmp(&b.1)),
+        _ => rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))),
+    }
+
+    let matched = rows.len();
+    let truncated = matched > limit;
+    let items: Vec<Value> = rows.into_iter().take(limit).map(|(_, _, _, v)| v).collect();
+
+    Ok(json(&json!({
+        "from": from,
+        "to": to,
+        "anchorMs": anchor,
+        "totalExecutions": st.sql_executions.len(),
+        "inSlot": in_slot,
+        "matched": matched,
+        "truncated": truncated,
+        "counts": {
+            "running": running_count,
+            "failed": failed_count,
+            "slow": slow_count,
+        },
+        "p50Ms": p50,
+        "p95Ms": p95,
+        "rows": items,
+    })))
+}
+
 fn sql_graph(st: &AppStore, eid: i64) -> R {
     Ok(json(&sql_graph_value(st, eid)?))
 }

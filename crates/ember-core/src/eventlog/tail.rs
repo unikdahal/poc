@@ -171,7 +171,7 @@ impl TailState {
             vec![]
         };
         self.handed_off |= !closed.is_empty();
-        let mut l = self.listener.clone();
+        let mut l = self.listener.clone_for_view(hand_off || completed);
         l.set_last_update_time(last_updated);
         if let Some(p) = &self.partial {
             let t = p.trim_end_matches('\r');
@@ -181,7 +181,10 @@ impl TailState {
                 }
         }
         let store = l.finish();
-        if self.handed_off
+        if !hand_off && !completed {
+            // HTTP view without statement hand-off: drop empty statement set
+            let _ = store.statements.take();
+        } else if self.handed_off
             && let Some(Statements::Full(open)) = store.statements.take()
         {
             store.statements.put(Statements::Live { closed, open });
@@ -189,9 +192,26 @@ impl TailState {
         store
     }
 
-    /// Finish for good (the application ended): the final store.
+    /// Finish for good (the application ended): consumes the listener without
+    /// cloning to avoid a 2x memory spike on completion.
     pub fn into_store(mut self, last_updated: i64) -> AppStore {
-        self.view(last_updated, true, true)
+        let closed = self.listener.take_closed_statements(0, 1, 0);
+        self.handed_off |= !closed.is_empty();
+        self.listener.set_last_update_time(last_updated);
+        if let Some(p) = &self.partial {
+            let t = p.trim_end_matches('\r');
+            if !t.is_empty()
+                && let Ok(ev) = events::parse_event(t) {
+                    self.listener.on_event(&ev);
+                }
+        }
+        let store = self.listener.finish();
+        if self.handed_off
+            && let Some(Statements::Full(open)) = store.statements.take()
+        {
+            store.statements.put(Statements::Live { closed, open });
+        }
+        store
     }
 
     pub fn consumed_bytes(&self) -> u64 {

@@ -8,11 +8,19 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { api } from "../api";
 import { useLoad } from "../hooks";
-import { ErrorNote } from "../components/ui";
+import { CopyButton, ErrorNote } from "../components/ui";
 
 const EXAMPLES: { label: string; sql: string }[] = [
   {
-    label: "Slowest stages across all runs",
+    label: "Slowest SQL queries in last 24h",
+    sql: `SELECT app_id, execution_id, duration_ms, tables_read, tables_written
+FROM sql_executions
+WHERE duration_ms IS NOT NULL
+ORDER BY duration_ms DESC
+LIMIT 25`,
+  },
+  {
+    label: "Slowest stages across all engines",
     sql: `SELECT app_id, stage_id, name,
        completion_time_ms - first_task_launched_time_ms AS duration_ms,
        disk_bytes_spilled
@@ -22,14 +30,15 @@ ORDER BY duration_ms DESC
 LIMIT 20`,
   },
   {
-    label: "Spill by run",
-    sql: `SELECT app_id, SUM(disk_bytes_spilled) / 1048576 AS spill_mib, COUNT(*) AS stages
+    label: "Disk spill by engine",
+    sql: `SELECT app_id, ROUND(SUM(disk_bytes_spilled) / 1048576.0, 1) AS spill_mib, COUNT(*) AS stages
 FROM stages
 GROUP BY app_id
-ORDER BY spill_mib DESC`,
+ORDER BY spill_mib DESC
+LIMIT 25`,
   },
   {
-    label: "Task duration percentiles per stage",
+    label: "Task skew (p50 vs p99 vs max)",
     sql: `SELECT app_id, stage_id,
        approx_percentile_cont(duration_ms, 0.5) AS p50,
        approx_percentile_cont(duration_ms, 0.99) AS p99,
@@ -41,41 +50,60 @@ ORDER BY max_ms DESC
 LIMIT 25`,
   },
   {
-    label: "Executors lost and why",
+    label: "Executors lost / OOM reasons",
     sql: `SELECT app_id, executor_id, remove_reason
 FROM executors
-WHERE remove_reason IS NOT NULL AND remove_reason <> ''`,
+WHERE remove_reason IS NOT NULL AND remove_reason <> ''
+LIMIT 50`,
   },
   {
     label: "Queries that wrote a table",
     sql: `SELECT app_id, execution_id, tables_written, duration_ms
 FROM sql_executions
-WHERE array_length(tables_written) > 0`,
+WHERE array_length(tables_written) > 0
+ORDER BY duration_ms DESC
+LIMIT 25`,
   },
 ];
 
 const highlight = HighlightStyle.define([
-  { tag: tags.keyword, color: "#ea7426" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#ffd486" },
-  { tag: tags.number, color: "#79a8d9" },
-  { tag: tags.comment, color: "#8592a6", fontStyle: "italic" },
-  { tag: [tags.operator, tags.punctuation], color: "#8592a6" },
+  { tag: tags.keyword, color: "#93c5fd", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#86efac" },
+  { tag: tags.number, color: "#fdba74" },
+  { tag: tags.comment, color: "#64748b", fontStyle: "italic" },
+  { tag: [tags.operator, tags.punctuation], color: "#94a3b8" },
 ]);
 
 const theme = EditorView.theme(
   {
-    "&": { backgroundColor: "#18202c", color: "#d5dde8" },
-    ".cm-content": { fontFamily: "var(--font-mono)", padding: "12px 0", caretColor: "#ffd486" },
+    "&": { backgroundColor: "#0f131a", color: "#e8ecf3", fontSize: "13px" },
+    ".cm-content": { fontFamily: "var(--font-mono)", padding: "14px 4px", caretColor: "#93c5fd" },
     ".cm-gutters": { display: "none" },
-    ".cm-activeLine": { backgroundColor: "transparent" },
-    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "#33405a !important" },
-    ".cm-tooltip": { backgroundColor: "#232d3c", border: "1px solid #33405a" },
-    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "#33405a", color: "#d5dde8" },
+    ".cm-activeLine": { backgroundColor: "rgba(121, 169, 255, 0.06)" },
+    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "#2a4a80 !important" },
+    ".cm-tooltip": { backgroundColor: "#161b24", border: "1px solid #323b4c" },
+    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "#2a4a80", color: "#e8ecf3" },
   },
   { dark: true },
 );
 
 type Result = Awaited<ReturnType<typeof api.sql>>;
+
+function downloadCsv(result: Result) {
+  const esc = (v: unknown) => {
+    const s = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = result.columns.map((c) => esc(c.name)).join(",");
+  const lines = result.rows.map((r) => result.columns.map((c) => esc(r[c.name])).join(","));
+  const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `ember-query-${Date.now()}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 export function ConsolePage() {
   const host = useRef<HTMLDivElement>(null);
@@ -84,11 +112,13 @@ export function ConsolePage() {
   const [result, setResult] = useState<Result | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [sqlText, setSqlText] = useState(EXAMPLES[0].sql);
   const run = useRef<() => void>(() => {});
 
   run.current = async () => {
     const q = view.current?.state.doc.toString().trim();
     if (!q) return;
+    setSqlText(q);
     setRunning(true);
     setError(null);
     try {
@@ -127,35 +157,61 @@ export function ConsolePage() {
   }, [schema.loading, schema.data]);
 
   const setDoc = (s: string) => {
+    setSqlText(s);
     const v = view.current;
     if (v) v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: s } });
   };
 
   return (
-    <div className="max-w-[1400px]">
-      <h1 className="text-[28px] font-semibold tracking-tight mb-1">Query</h1>
-      <p className="text-mist mb-5 max-w-[80ch]">
-        Read-only SQL over every analysed run. Each table has <span className="code">date</span>, <span className="code">app_id</span> and{" "}
-        <span className="code">attempt</span> columns for filtering.
-      </p>
-      <div className="grid grid-cols-[minmax(0,1fr)_260px] gap-6">
-        <div>
-          <div ref={host} className="border border-steel-2 rounded-md overflow-hidden min-h-[180px]" />
-          <div className="flex items-center gap-4 mt-3">
-            <button onClick={() => run.current()} disabled={running} className="px-4 py-1.5 rounded-md bg-heat-3 text-steel-0 font-medium disabled:opacity-50">
-              {running ? "Running…" : "Run query"}
-            </button>
-            <span className="text-mist text-[13px]">Ctrl+Enter also runs it.</span>
-            {result && (
-              <span className="text-mist text-[13px] num ml-auto">
-                {result.rowCount.toLocaleString()} rows{result.truncated ? " (first 1,000)" : ""} in {result.elapsedMs} ms
+    <div className="max-w-[1440px] mx-auto pb-12">
+      <header className="mb-5">
+        <h1 className="text-[26px] font-semibold tracking-tight leading-tight">Warehouse SQL Console</h1>
+        <p className="text-mist text-[13px] mt-0.5 max-w-[84ch]">
+          Query Ember's Parquet telemetry warehouse directly with DataFusion. Filter by <span className="code">date</span>, <span className="code">app_id</span>, and{" "}
+          <span className="code">attempt</span> for instant cross-engine analytics.
+        </p>
+      </header>
+
+      <div className="grid lg:grid-cols-[minmax(0,1fr)_280px] gap-6 items-start">
+        <div className="min-w-0">
+          <div className="card overflow-hidden">
+            <div ref={host} className="min-h-[190px]" />
+            <div className="px-4 py-2.5 border-t border-steel-2 bg-steel-1 flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => run.current()}
+                disabled={running}
+                className="px-4 py-1.5 rounded-lg bg-ink text-steel-0 text-[13px] font-medium hover:opacity-90 disabled:opacity-50"
+              >
+                {running ? "Running…" : "▶ Run query"}
+              </button>
+              <span className="text-mist text-[12px]">
+                <kbd className="px-1.5 py-0.5 rounded bg-steel-0 border border-steel-2 text-[11px]">⌘</kbd>+
+                <kbd className="px-1.5 py-0.5 rounded bg-steel-0 border border-steel-2 text-[11px]">↵</kbd> to run
               </span>
-            )}
+              <CopyButton text={view.current?.state.doc.toString() ?? sqlText} label="Copy SQL" copiedLabel="Copied" />
+              {result && (
+                <div className="ml-auto flex items-center gap-3 text-[12.5px]">
+                  <span className="text-mist num">
+                    <strong className="text-ink font-medium">{result.rowCount.toLocaleString()}</strong> rows
+                    {result.truncated ? " (capped at 1,000)" : ""} · {result.elapsedMs} ms
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => downloadCsv(result)}
+                    className="px-2.5 py-1 rounded-md border border-steel-2 bg-steel-0 hover:border-cool text-ink text-[12px] font-medium"
+                  >
+                    Export CSV ↓
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
-          {error && <ErrorNote error={error} />}
+
+          {error && <div className="mt-4"><ErrorNote error={error} /></div>}
+
           {result && (
-            <div className="mt-5 overflow-auto max-h-[60vh] border border-steel-2 rounded-md">
-              <table className="grid-table text-[13px]">
+            <div className="card mt-5 overflow-auto max-h-[60vh]">
+              <table className="grid-table text-[12.5px]">
                 <thead>
                   <tr>
                     {result.columns.map((c) => (
@@ -172,7 +228,11 @@ export function ConsolePage() {
                         const v = r[c.name];
                         const num = typeof v === "number";
                         return (
-                          <td key={c.name} className={`${num ? "r num" : ""} max-w-[420px] truncate`} title={v == null ? "" : String(typeof v === "object" ? JSON.stringify(v) : v)}>
+                          <td
+                            key={c.name}
+                            className={`${num ? "r num" : ""} max-w-[420px] truncate`}
+                            title={v == null ? "" : String(typeof v === "object" ? JSON.stringify(v) : v)}
+                          >
                             {v == null ? <span className="text-mist">null</span> : typeof v === "object" ? JSON.stringify(v) : String(v)}
                           </td>
                         );
@@ -184,36 +244,43 @@ export function ConsolePage() {
             </div>
           )}
         </div>
-        <aside className="text-[13px] space-y-6">
-          <section>
-            <h2 className="font-medium mb-2">Examples</h2>
-            <ul className="space-y-1">
+
+        <aside className="space-y-4 text-[13px]">
+          <section className="card p-4">
+            <h2 className="font-semibold text-[13.5px] mb-2">Starter Queries</h2>
+            <ul className="space-y-1.5">
               {EXAMPLES.map((e) => (
                 <li key={e.label}>
-                  <button className="text-left text-cool hover:underline" onClick={() => setDoc(e.sql)}>
+                  <button
+                    className="w-full text-left px-2.5 py-1.5 rounded-md bg-steel-1/70 hover:bg-steel-1 border border-transparent hover:border-steel-2 text-[12.5px] text-ink transition-colors"
+                    onClick={() => setDoc(e.sql)}
+                  >
                     {e.label}
                   </button>
                 </li>
               ))}
             </ul>
           </section>
-          <section>
-            <h2 className="font-medium mb-2">Tables</h2>
-            {schema.error && <p className="text-mist">{schema.error}</p>}
-            {(schema.data ?? []).length === 0 && !schema.loading && <p className="text-mist">No runs analysed yet.</p>}
-            {(schema.data ?? []).map((t) => (
-              <details key={t.table} className="mb-1">
-                <summary className="cursor-pointer code">{t.table}</summary>
-                <ul className="pl-4 py-1 text-mist">
-                  {t.columns.map((c) => (
-                    <li key={c.name} className="flex justify-between gap-2">
-                      <span className="code text-ink/80">{c.name}</span>
-                      <span className="truncate">{c.type.replace(/List\(.*\)/, "list")}</span>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            ))}
+
+          <section className="card p-4">
+            <h2 className="font-semibold text-[13.5px] mb-2">Warehouse Schema</h2>
+            {schema.error && <p className="text-mist text-[12px]">{schema.error}</p>}
+            {(schema.data ?? []).length === 0 && !schema.loading && <p className="text-mist text-[12px]">No indexed runs yet.</p>}
+            <div className="space-y-1.5">
+              {(schema.data ?? []).map((t) => (
+                <details key={t.table} className="rounded-md border border-steel-2/80 bg-steel-1/50 px-2.5 py-1.5">
+                  <summary className="cursor-pointer code text-[12px] font-medium">{t.table}</summary>
+                  <ul className="pt-1.5 space-y-0.5 text-[11.5px] text-mist">
+                    {t.columns.map((c) => (
+                      <li key={c.name} className="flex justify-between gap-2">
+                        <span className="code text-ink/85">{c.name}</span>
+                        <span className="truncate">{c.type.replace(/List\(.*\)/, "list")}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ))}
+            </div>
           </section>
         </aside>
       </div>

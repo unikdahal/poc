@@ -129,15 +129,55 @@ impl Clone for StatementSet {
 }
 
 impl AppStore {
-    /// Rough heap size, for the UI cache's memory budget. Tasks dominate:
-    /// a store holding 192,000 tasks measured about 210 MB, ~1.1 KB a task.
+    /// Release excess backing capacity after bulk evictions or replay completion.
+    pub fn shrink_to_fit(&mut self) {
+        self.tasks.shrink_to_fit();
+        self.stage_tasks.shrink_to_fit();
+    }
+
+    /// Estimated heap size in bytes, for the UI cache's memory budget.
+    /// Accounts for tasks (dominant on batch jobs) as well as SQL plans,
+    /// metric maps, stage/executor summaries, and environment strings
+    /// (dominant on long-running SQL/Kyuubi engines).
     pub fn approx_bytes(&self) -> usize {
-        64 * 1024
+        let mut bytes = 64 * 1024
             + self.tasks.len() * 1100
+            + self.stage_tasks.len() * 128
             + self.stages.len() * 2000
             + self.jobs.len() * 500
             + self.executors.len() * 2000
-            + self.sql_executions.len() * 1000
-            + self.sql_graphs.values().map(|g| g.nodes.len() * 600 + g.edges.len() * 16).sum::<usize>()
+            + self.exec_stage_summaries.len() * 512
+            + self.rdds.len() * 512
+            + self.op_graphs.len() * 2048
+            + self.streaming.len() * 8192;
+
+        for e in self.sql_executions.values() {
+            bytes += 512
+                + e.description.as_ref().map_or(0, String::len)
+                + e.details.as_ref().map_or(0, String::len)
+                + e.physical_plan_description.as_ref().map_or(0, String::len)
+                + e.error_message.as_ref().map_or(0, String::len)
+                + e.metrics.len() * 96
+                + e.metric_values.as_ref().map_or(0, |m| m.len() * 96)
+                + e.metric_totals.as_ref().map_or(0, |m| m.len() * 24);
+        }
+
+        for g in self.sql_graphs.values() {
+            bytes += g.edges.len() * 16;
+            for n in g.all_nodes() {
+                bytes += 256 + n.name.len() + n.desc.len() + n.metrics.len() * 96;
+            }
+        }
+
+        if let Some(env) = &self.environment {
+            bytes += (env.spark_properties.len()
+                + env.hadoop_properties.len()
+                + env.system_properties.len()
+                + env.metrics_properties.len()
+                + env.classpath_entries.len())
+                * 128;
+        }
+
+        bytes
     }
 }

@@ -14,7 +14,7 @@ use crate::events::{self, Event};
 use crate::status::listener::AppStatusListener;
 use crate::status::store::AppStore;
 
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 1 << 20;
 
 /// Splits the decoded files into newline-aligned chunks. A partial last line
 /// of a file is emitted as its own line, exactly like `for_each_line`.
@@ -95,15 +95,15 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
     let mut n = 0u64;
     let mut bytes = 0u64;
 
-    let (work_tx, work_rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
+    let (work_tx, work_rx) = sync_channel::<(u64, Vec<u8>)>(threads);
     let work_rx = Mutex::new(work_rx);
     // Parsed chunks are applied in order. The reader stays at most `window`
-    // chunks ahead of the last one applied, so a chunk that parses slowly
-    // (a very deep plan) can't make the others pile up in memory.
-    let window = threads as u64 * 4;
+    // chunks ahead of the last one applied, keeping in-flight raw + parsed
+    // chunks tightly bounded so parallel replay cannot spike RSS.
+    let window = (threads as u64 * 2).max(4);
     let applied = (Mutex::new(0u64), std::sync::Condvar::new());
     std::thread::scope(|s| {
-        let (done_tx, done_rx) = sync_channel::<(u64, Vec<Event>, u64)>(threads * 2);
+        let (done_tx, done_rx) = sync_channel::<(u64, Vec<Event>, u64)>(threads);
 
         let applied = &applied;
         s.spawn(move || {
@@ -145,10 +145,11 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
         for (seq, evs, b) in done_rx {
             pending.insert(seq, (evs, b));
             while let Some((evs, b)) = pending.remove(&next) {
-                for ev in &evs {
-                    listener.on_event(ev);
+                let count = evs.len() as u64;
+                for ev in evs {
+                    listener.on_event(&ev);
                 }
-                n += evs.len() as u64;
+                n += count;
                 bytes += b;
                 next += 1;
                 *applied.0.lock().unwrap_or_else(|e| e.into_inner()) = next;

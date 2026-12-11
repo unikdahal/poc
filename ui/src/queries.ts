@@ -75,6 +75,8 @@ export interface QueryParams {
   q: string;
   user: string;
   state: string;
+  /** filter to a single long-running engine (appId) */
+  app?: string;
   minDurationMs: number;
   sort: string;
   /** only runs of one query */
@@ -115,6 +117,7 @@ export async function searchQueries(p: QueryParams): Promise<QuerySearch> {
   if (p.q.trim()) qs.set("q", p.q);
   if (p.user) qs.set("user", p.user);
   if (p.state) qs.set("state", p.state);
+  if (p.app) qs.set("app", p.app);
   if (p.minDurationMs) qs.set("minDurationMs", String(p.minDurationMs));
   if (p.fp) qs.set("fp", p.fp);
   if (p.sort && p.sort !== "start") qs.set("sort", p.sort);

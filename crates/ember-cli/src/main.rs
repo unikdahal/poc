@@ -30,6 +30,7 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(ember_core::util::DEEP_STACK)
+        .max_blocking_threads(32)
         .build()?
         .block_on(serve())
 }

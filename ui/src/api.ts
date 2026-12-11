@@ -106,6 +106,7 @@ export interface Summary {
   loadMillis: number;
   window: { start: number; end: number };
   counts: { jobs: number; stages: number; tasksRetained: number; executors: number; sqlExecutions: number; streamingQueries?: number };
+  comet?: boolean;
 }
 
 export interface StreamingProgress {
@@ -154,6 +155,31 @@ export interface PlanNode {
   table: string | null;
 }
 
+export interface AppSqlSlotRow {
+  id: number;
+  status: string;
+  description: string;
+  submissionTime: number;
+  duration: number;
+  runningJobs: number;
+  failedJobs: number;
+  totalJobs: number;
+}
+
+export interface AppSqlSlot {
+  from: number;
+  to: number;
+  anchorMs: number;
+  totalExecutions: number;
+  inSlot: number;
+  matched: number;
+  truncated: boolean;
+  counts: { running: number; failed: number; slow: number };
+  p50Ms: number | null;
+  p95Ms: number | null;
+  rows: AppSqlSlotRow[];
+}
+
 export interface PlanGraph {
   executionId: number;
   description: string | null;
@@ -167,24 +193,113 @@ export interface PlanGraph {
   joins: string[];
 }
 
+export interface CometReport {
+  detected: boolean;
+  pluginEnabled: boolean;
+  explainFallbackEnabled: boolean;
+  configs: { key: string; value: string }[];
+  summary: {
+    totalExecutions: number;
+    executionsWithComet: number;
+    executionsWithFallbacks: number;
+    nativeOps: number;
+    jvmOps: number;
+    transitionOps: number;
+    totalOps: number;
+    nativeOpPct: number;
+    nativeTimeMs: number;
+    jvmTimeMs: number;
+    transitionTimeMs: number;
+    nativeTimePct: number | null;
+    totalFallbackReasons: number;
+  };
+  reasons: {
+    reason: string;
+    category: string;
+    occurrences: number;
+    executions: number[];
+    operators: string[];
+    hint: string | null;
+  }[];
+  jvmOperators: {
+    operator: string;
+    count: number;
+    timeMs: number;
+    executions: number[];
+    topReasons: string[];
+  }[];
+  executions: {
+    executionId: number;
+    description: string;
+    durationMs: number | null;
+    nativeOps: number;
+    jvmOps: number;
+    transitionOps: number;
+    nativePct: number;
+    nativeTimeMs: number;
+    jvmTimeMs: number;
+    transitionTimeMs: number;
+    fallbacks: { operator: string; reason: string; category: string }[];
+  }[];
+}
+
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
   }
 }
 
+const CACHE_TTL_MS = 4_000;
+const CACHE_MAX = 80;
+const respCache = new Map<string, { ts: number; data: unknown }>();
+const inflight = new Map<string, Promise<unknown>>();
+
+const TIMELINE_CACHE_MAX = 4;
+const timelineCache = new Map<string, { ts: number; data: TimelineData }>();
+const timelineInflight = new Map<string, Promise<TimelineData>>();
+
+export function clearApiCache(): void {
+  respCache.clear();
+  timelineCache.clear();
+}
+
 async function get<T>(url: string): Promise<T> {
-  const r = await fetch(withBase(url));
-  if (!r.ok) {
-    let msg = await r.text();
-    try {
-      msg = JSON.parse(msg).error ?? msg;
-    } catch {
-      /* plain text */
-    }
-    throw new ApiError(r.status, msg);
+  const key = withBase(url);
+  const now = Date.now();
+  const cached = respCache.get(key);
+  if (cached && now - cached.ts < CACHE_TTL_MS) {
+    // Refresh LRU position on hit.
+    respCache.delete(key);
+    respCache.set(key, cached);
+    return cached.data as T;
   }
-  return r.json() as Promise<T>;
+  const existing = inflight.get(key);
+  if (existing) return existing as Promise<T>;
+
+  const req = (async () => {
+    const r = await fetch(key);
+    if (!r.ok) {
+      let msg = await r.text();
+      try {
+        msg = JSON.parse(msg).error ?? msg;
+      } catch {
+        /* plain text */
+      }
+      throw new ApiError(r.status, msg);
+    }
+    const data = (await r.json()) as T;
+    if (respCache.size >= CACHE_MAX) {
+      const oldest = respCache.keys().next().value;
+      if (oldest != null) respCache.delete(oldest);
+    }
+    respCache.set(key, { ts: Date.now(), data });
+    return data;
+  })().finally(() => {
+    inflight.delete(key);
+  });
+
+  inflight.set(key, req);
+  return req;
 }
 
 export function appBase(id: string, attempt?: string | null) {
@@ -203,6 +318,22 @@ export const api = {
   diagnostics: (id: string, a?: string | null) => get<Diagnostics>(`/v2/apps/${appBase(id, a)}/diagnostics`),
   utilization: (id: string, a?: string | null) => get<UtilSeries>(`/v2/apps/${appBase(id, a)}/utilization`),
   streaming: (id: string, a?: string | null) => get<{ queries: StreamingQuery[] }>(`/v2/apps/${appBase(id, a)}/streaming`),
+  comet: (id: string, a?: string | null) => get<CometReport>(`/v2/apps/${appBase(id, a)}/comet`),
+  appSqlSlot: (
+    id: string,
+    a: string | null | undefined,
+    opts: { from?: number; to?: number; status?: string; q?: string; sort?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.from != null) qs.set("from", String(Math.round(opts.from)));
+    if (opts.to != null) qs.set("to", String(Math.round(opts.to)));
+    if (opts.status && opts.status !== "all") qs.set("status", opts.status);
+    if (opts.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts.sort) qs.set("sort", opts.sort);
+    if (opts.limit != null) qs.set("limit", String(opts.limit));
+    const s = qs.toString();
+    return get<AppSqlSlot>(`/v2/apps/${appBase(id, a)}/sql${s ? `?${s}` : ""}`);
+  },
   plan: (id: string, a: string | null | undefined, exec: number) =>
     get<PlanGraph>(`/v2/apps/${appBase(id, a)}/sql/${exec}/graph`),
   stageTasks: (id: string, a: string | null | undefined, s: number, sa: number) =>
@@ -210,9 +341,30 @@ export const api = {
       `/v2/apps/${appBase(id, a)}/stages/${s}/${sa}/skew`,
     ),
   timeline: async (id: string, a?: string | null) => {
-    const r = await fetch(withBase(`/v2/apps/${appBase(id, a)}/timeline/tasks`));
-    if (!r.ok) throw new ApiError(r.status, await r.text());
-    return decodeTimeline(await r.arrayBuffer());
+    const key = withBase(`/v2/apps/${appBase(id, a)}/timeline/tasks`);
+    const cached = timelineCache.get(key);
+    if (cached && Date.now() - cached.ts < CACHE_TTL_MS * 3) {
+      timelineCache.delete(key);
+      timelineCache.set(key, cached);
+      return cached.data;
+    }
+    const existing = timelineInflight.get(key);
+    if (existing) return existing;
+    const req = (async () => {
+      const r = await fetch(key);
+      if (!r.ok) throw new ApiError(r.status, await r.text());
+      const decoded = decodeTimeline(await r.arrayBuffer());
+      if (timelineCache.size >= TIMELINE_CACHE_MAX) {
+        const oldest = timelineCache.keys().next().value;
+        if (oldest != null) timelineCache.delete(oldest);
+      }
+      timelineCache.set(key, { ts: Date.now(), data: decoded });
+      return decoded;
+    })().finally(() => {
+      timelineInflight.delete(key);
+    });
+    timelineInflight.set(key, req);
+    return req;
   },
   tables: () => get<{ table: string; readRuns: number; writeRuns: number }[]>("/v2/tables"),
   tableRuns: (t: string) =>

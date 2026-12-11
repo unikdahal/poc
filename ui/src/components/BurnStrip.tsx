@@ -9,7 +9,7 @@ import { cssVar, useTheme } from "../theme";
  */
 export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const [hover, setHover] = useState<{ x: number; i: number } | null>(null);
+  const [hover, setHover] = useState<{ x: number; w: number; i: number } | null>(null);
   const s = data.series;
   const maxAlloc = Math.max(1, ...s.map((b) => b.allocated_cores));
   const theme = useTheme();
@@ -33,7 +33,7 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
         const busy = Math.min(b.busy_cores, b.allocated_cores || b.busy_cores);
         const bh = (busy / maxAlloc) * (height - 2);
         const ratio = b.allocated_cores > 0 ? busy / b.allocated_cores : 0;
-        g.fillStyle = idle; // allocated but idle: grey under the heat of busy cores
+        g.fillStyle = idle;
         g.fillRect(x, height - ah, Math.ceil(bw), ah);
         const [r, gg, bb] = heatRgb(0.35 + 0.65 * ratio);
         g.fillStyle = `rgb(${r | 0},${gg | 0},${bb | 0})`;
@@ -47,26 +47,44 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
   }, [s, height, maxAlloc, theme]);
 
   const b = hover ? s[hover.i] : null;
+  const utilPct = b && b.allocated_cores > 0 ? Math.round((Math.min(b.busy_cores, b.allocated_cores) / b.allocated_cores) * 100) : 0;
+  const clampedLeft = hover ? Math.min(Math.max(hover.x, 120), Math.max(120, hover.w - 120)) : 0;
+
   return (
     <div className="relative">
       <canvas
         ref={ref}
         style={{ width: "100%", height }}
+        className="rounded-md cursor-crosshair"
         role="img"
         aria-label={`Core usage over time: ${Math.round((1 - data.summary.idle_fraction) * 100)}% of allocated core time was busy`}
         onMouseMove={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
           const i = Math.floor(((e.clientX - r.left) / r.width) * s.length);
-          if (i >= 0 && i < s.length) setHover({ x: e.clientX - r.left, i });
+          if (i >= 0 && i < s.length) setHover({ x: e.clientX - r.left, w: r.width, i });
         }}
         onMouseLeave={() => setHover(null)}
       />
+      {hover && (
+        <div
+          aria-hidden
+          className="absolute top-0 bottom-0 w-px bg-ink/45 pointer-events-none"
+          style={{ left: hover.x }}
+        />
+      )}
       {b && hover && (
         <div
-          className="absolute -top-2 -translate-y-full pointer-events-none bg-steel-2 border border-steel-3 rounded px-2 py-1 text-[12.5px] num whitespace-nowrap"
-          style={{ left: Math.min(hover.x, 9999), transform: `translate(-50%, -100%)` }}
+          className="absolute -top-2 pointer-events-none bg-steel-0 border border-steel-3 shadow-md rounded-lg px-2.5 py-1 text-[12px] num whitespace-nowrap z-20"
+          style={{ left: clampedLeft, transform: "translate(-50%, -100%)" }}
         >
-          {ms(b.t - data.summary.app_start_ms)} in: {b.busy_cores.toFixed(1)} of {b.allocated_cores.toFixed(0)} cores busy
+          <span className="font-semibold text-ink">
+            {new Date(b.t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}
+          </span>
+          <span className="text-mist mx-1.5">·</span>
+          <span>
+            {b.busy_cores.toFixed(1)} / {b.allocated_cores.toFixed(0)} cores ({utilPct}%)
+          </span>
+          <span className="text-mist ml-1.5">({ms(b.t - data.summary.app_start_ms)} in)</span>
         </div>
       )}
     </div>

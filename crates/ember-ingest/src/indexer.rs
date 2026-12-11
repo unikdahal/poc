@@ -48,7 +48,12 @@ impl Indexer {
         Ok(Indexer {
             snapshots: Snapshots::new(data_dir.join("snapshots"))?,
             warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?.with_redaction(conf.redactor()),
-            queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(conf.get_usize("ember.queries.cacheMb", 256) << 20),
+            queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(
+                conf.get_usize(
+                    "ember.queries.cacheMb",
+                    conf.memory_limit_bytes().map(|l| ((l >> 20) as usize * 8 / 100).clamp(32, 256)).unwrap_or(256),
+                ) << 20,
+            ),
             query_retention_days: conf.get_usize("ember.queries.retentionDays", 30) as i64,
             snapshot_quota: conf
                 .get("ember.snapshots.maxDiskUsage")

@@ -234,7 +234,8 @@ fn rebase_html(resp: Response<Body>, prefix: &str) -> Response<Body> {
 async fn sql(p: &Arc<HistoryProvider>, path: &str, req: Request) -> Response<Body> {
     let engine = QUERY.get_or_init(|| {
         p.index.as_ref().map(|ix| {
-            let mb = p.conf.get_usize("ember.query.maxMemoryMb", 1024);
+            let default_mb = p.conf.memory_limit_bytes().map(|l| ((l >> 20) as usize * 20 / 100).clamp(128, 1024)).unwrap_or(1024);
+            let mb = p.conf.get_usize("ember.query.maxMemoryMb", default_mb);
             ember_query::QueryEngine::new(ix.warehouse.root().to_path_buf(), mb)
         })
     });

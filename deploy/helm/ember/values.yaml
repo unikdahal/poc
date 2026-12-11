@@ -21,7 +21,7 @@ sparkConf:
   spark.history.retainedApplications: "50"
   # spark.hadoop.fs.s3a.endpoint.region: "eu-west-1"
   # spark.history.fs.cleaner.enabled: "true"   # deletes old logs: needs write access
-  # ember.cache.maxMemoryMb: ""                # default: 40% of the memory limit
+  # ember.cache.maxMemoryMb: ""                # default: 20% of the memory limit
   # ember.snapshots.maxDiskUsage: "10g"
   # ember.queries.retentionDays: "30"
 
@@ -92,7 +92,8 @@ resources:
     cpu: "1"
     memory: 4Gi
   limits:
-    # Ember sizes its caches from this limit (40% for loaded applications);
+    # Ember scales its caches and query pools from this limit (20% UI cache,
+    # 20% SQL console, 8% query search, 15% per-app tasks, 60% high-water);
     # keep requests equal to it.
     memory: 4Gi
 

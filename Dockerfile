@@ -43,7 +43,8 @@ COPY --from=build --chown=65532:65532 /out/data /data
 USER 65532:65532
 WORKDIR /data
 ENV EMBER_DATA_DIR=/data \
-    RUST_LOG=info
+    RUST_LOG=info \
+    MALLOC_ARENA_MAX=2
 EXPOSE 18080
 ENTRYPOINT ["/usr/local/bin/ember"]
 CMD ["serve"]

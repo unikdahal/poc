@@ -2,6 +2,7 @@
 //! parser, cost estimates and run diffs, all computed from a replayed
 //! [`AppStore`].
 
+pub mod comet;
 pub mod cost;
 pub mod diff;
 pub mod plan;

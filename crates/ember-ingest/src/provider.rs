@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -84,7 +84,7 @@ pub struct HistoryProvider {
     tails: Mutex<HashMap<Key, Arc<Mutex<TailState>>>>,
     tail_enabled: bool,
     pub index: Option<Arc<Indexer>>,
-    queue: Mutex<VecDeque<(Key, Option<Arc<AppStore>>)>>,
+    queue: Mutex<VecDeque<(Key, Option<Weak<AppStore>>)>>,
     pub indexed_total: AtomicU64,
     known: Mutex<std::collections::HashSet<Key>>,
     last_retention: Mutex<i64>,
@@ -641,6 +641,11 @@ impl HistoryProvider {
                 tracing::info!("stopped following {} running application(s) nobody has opened for {}", before - tails.len(), ember_core::util::human_duration(self.tail_idle_ms));
             }
         }
+        // prune per-app load locks not currently held by any active request
+        self.loading.lock().retain(|_, v| Arc::strong_count(v) > 1);
+        if !live.is_empty() {
+            self.indexed_ok.lock().retain(|(k, _)| live.contains(k));
+        }
         self.persist(false);
         let Some(ix) = self.index.clone() else { return };
         // attempts whose logs disappeared since the last scan (an empty listing
@@ -691,9 +696,9 @@ impl HistoryProvider {
         todo.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         {
             let mut q = self.queue.lock();
-            // requests' hand-offs (with a store) stay in front
-            let queued: HashSet<Key> = q.iter().filter(|(_, h)| h.is_some()).map(|(k, _)| k.clone()).collect();
-            q.retain(|(_, h)| h.is_some());
+            // requests' hand-offs (with a still-live store) stay in front
+            let queued: HashSet<Key> = q.iter().filter(|(_, h)| h.as_ref().is_some_and(|w| w.strong_count() > 0)).map(|(k, _)| k.clone()).collect();
+            q.retain(|(_, h)| h.as_ref().is_some_and(|w| w.strong_count() > 0));
             q.extend(todo.into_iter().filter(|(_, k)| !queued.contains(k)).map(|(_, k)| (k, None)));
         }
         // running apps that somebody is looking at and whose log changed:
@@ -730,10 +735,11 @@ impl HistoryProvider {
             if rss < high {
                 return true;
             }
-            // drop the least recently used half of the cache (the newest stays)
+            // drop the least recently used half of the cache (and the last
+            // entry too if still above high-water)
             {
                 let mut cache = self.cache.lock();
-                let n = cache.len() / 2;
+                let n = (cache.len() / 2).max(1).min(cache.len());
                 cache.drain(..n);
             }
             if !warned {
@@ -759,12 +765,33 @@ impl HistoryProvider {
         })
     }
 
+    /// Evict cached UI stores if process RSS is already at or above
+    /// `high_water`, freeing headroom before a cold replay or snapshot load.
+    fn reclaim_if_high(&self) {
+        let Some(high) = self.high_water else { return };
+        let Some(rss) = ember_core::util::rss_bytes() else { return };
+        if rss >= high {
+            let mut cache = self.cache.lock();
+            let n = cache.len();
+            if n > 0 {
+                cache.clear();
+                tracing::info!("evicted {n} cached app(s) under memory pressure (rss {} MiB >= {} MiB)", rss >> 20, high >> 20);
+            }
+        }
+    }
+
     /// Adds to the UI cache, then evicts the least recently used apps beyond
-    /// `spark.history.retainedApplications` or the memory budget (the newest
-    /// always stays).
+    /// `spark.history.retainedApplications` or the memory budget. An app
+    /// larger than the whole budget is not pinned when RSS is already above
+    /// `high_water`.
     fn cache_put(&self, key: Key, loaded: Arc<LoadedApp>) {
         let mut cache = self.cache.lock();
         cache.retain(|(k, _)| *k != key);
+        let over_high = self.high_water.zip(ember_core::util::rss_bytes()).is_some_and(|(h, r)| r >= h);
+        if loaded.bytes > self.cache_budget && over_high {
+            cache.clear();
+            return;
+        }
         cache.push((key, loaded));
         let mut bytes: usize = cache.iter().map(|(_, l)| l.bytes).sum();
         while cache.len() > 1 && (cache.len() > self.retained_apps.max(1) || bytes > self.cache_budget) {
@@ -790,7 +817,7 @@ impl HistoryProvider {
             }
             // go through the UI cache and its per-app load lock, so a request
             // for the same app waits for this replay instead of starting another
-            let store = match hint {
+            let store = match hint.and_then(|w| w.upgrade()) {
                 Some(s) => Some(s),
                 None => {
                     if !self.wait_for_memory() {
@@ -895,7 +922,7 @@ impl HistoryProvider {
                 && !ix.is_indexed(app_id, &attempt) {
                     let mut q = self.queue.lock();
                     q.retain(|(k, _)| *k != key);
-                    q.push_front((key.clone(), Some(store.clone())));
+                    q.push_front((key.clone(), Some(Arc::downgrade(&store))));
                 }
         let loaded = self.loaded(&app, &attempt, store, source, events, t);
         self.cache_put(key, loaded.clone());
@@ -930,6 +957,26 @@ impl HistoryProvider {
         let app = self.app_listing(app_id)?;
         let a = app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == attempt_id)?.clone();
         self.load_for_index(&app, &a)
+    }
+
+    /// Best-effort baseline store for diffing against a previous pipeline run.
+    /// Uses the UI cache if present, or loads a saved snapshot only when memory
+    /// headroom allows — never triggers a cold event-log replay.
+    pub fn store_for_diff(&self, app_id: &str, attempt_id: Option<&str>) -> Option<Arc<AppStore>> {
+        let app = self.app_listing(app_id)?;
+        let a = app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == attempt_id)?.clone();
+        let key: Key = (app.id.clone(), a.info.attempt_id.clone());
+        if let Some(hit) = self.cached(&key, &a) {
+            return Some(hit.store.clone());
+        }
+        if let Some(high) = self.high_water
+            && let Some(rss) = ember_core::util::rss_bytes()
+            && rss >= high * 4 / 5
+        {
+            return None;
+        }
+        let ix = self.index.as_ref()?;
+        ix.load_snapshot(&a).map(Arc::new)
     }
 
     fn load_for_index(&self, app: &AppListing, a: &AttemptListing) -> Option<Arc<AppStore>> {
@@ -977,7 +1024,12 @@ impl HistoryProvider {
                 };
                 let mut st = tail.lock();
                 // a new tail reads the whole log so far: that is a cold replay
-                let _slot = (st.events == 0).then(|| self.replays.acquire());
+                let _slot = if st.events == 0 {
+                    self.reclaim_if_high();
+                    Some(self.replays.acquire())
+                } else {
+                    None
+                };
                 if let Err(e) = st.advance(&reader) {
                     tracing::warn!("tailing {} failed (will resume from here): {e}", attempt.log_path);
                     if attempt.finished() {
@@ -987,12 +1039,19 @@ impl HistoryProvider {
                         return self.load_completed(&reader, attempt);
                     }
                 }
-                let store = st.view(attempt.info.last_updated, hand_off, attempt.finished());
+                if attempt.finished() {
+                    let events = st.events;
+                    drop(st);
+                    self.tails.lock().remove(&key);
+                    let store = match Arc::try_unwrap(tail) {
+                        Ok(mutex) => mutex.into_inner().into_store(attempt.info.last_updated),
+                        Err(tail) => tail.lock().view(attempt.info.last_updated, hand_off, true),
+                    };
+                    return Some((store, Source::Tail, events));
+                }
+                let store = st.view(attempt.info.last_updated, hand_off, false);
                 let events = st.events;
                 drop(st);
-                if attempt.finished() {
-                    self.tails.lock().remove(&key);
-                }
                 return Some((store, Source::Tail, events));
             }
         }
@@ -1000,6 +1059,7 @@ impl HistoryProvider {
     }
 
     fn load_completed(&self, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
+        self.reclaim_if_high();
         if let Some(ix) = &self.index
             && let Some(s) = ix.load_snapshot(attempt) {
                 return Some((s, Source::Snapshot, 0));
@@ -1064,18 +1124,18 @@ pub fn num_threads() -> usize {
 /// The memory this process should stay within: `ember.memory.limitMb`, else
 /// the container's limit (Kubernetes `limits.memory`).
 fn memory_limit(conf: &Conf) -> Option<u64> {
-    conf.get("ember.memory.limitMb").and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20).or_else(ember_core::util::container_memory_limit)
+    conf.memory_limit_bytes()
 }
 
-/// The UI cache's memory budget: `ember.cache.maxMemoryMb`, else 25% of the
-/// memory limit, else 2 GiB. The rest is for replays in progress (each holds
-/// one application's state) and the indexer.
+/// The UI cache's memory budget: `ember.cache.maxMemoryMb`, else 20% of the
+/// memory limit (min 64 MiB), else 1 GiB. The rest is for replays in progress
+/// (each holds one application's state), the SQL console, and the indexer.
 fn cache_budget(conf: &Conf) -> usize {
     if let Some(mb) = conf.get("ember.cache.maxMemoryMb").and_then(|v| v.trim().parse::<usize>().ok()) {
         return mb << 20;
     }
     match memory_limit(conf) {
-        Some(limit) => (limit / 4) as usize,
-        None => 2 << 30,
+        Some(limit) => (limit / 5).max(64 << 20) as usize,
+        None => 1 << 30,
     }
 }

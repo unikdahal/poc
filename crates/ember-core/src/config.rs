@@ -144,6 +144,15 @@ impl Conf {
         self.get_or("spark.history.fs.logDirectory", "file:/tmp/spark-events")
     }
 
+    /// The memory limit this process should stay within: `ember.memory.limitMb`,
+    /// else the container's cgroup memory limit (Kubernetes `limits.memory`).
+    pub fn memory_limit_bytes(&self) -> Option<u64> {
+        self.get("ember.memory.limitMb")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+            .or_else(crate::util::container_memory_limit)
+    }
+
     pub fn status(&self) -> StatusConfig {
         StatusConfig {
             retained_jobs: self.get_usize("spark.ui.retainedJobs", 1000),
@@ -153,13 +162,12 @@ impl Conf {
             retained_executions: self.get_usize("spark.sql.ui.retainedExecutions", 1000),
             max_graph_root_nodes: self.get_usize("spark.ui.dagGraph.retainedRootRDDs", i32::MAX as usize),
             max_total_tasks: self.get("ember.ui.maxTotalTasks").and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
-                // ~1.1 KB a task: a third of the memory limit for one application
-                let limit = self
-                    .get("ember.memory.limitMb")
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map(|mb| mb << 20)
-                    .or_else(crate::util::container_memory_limit);
-                limit.map(|l| (l / 3 / 1100) as usize).unwrap_or(usize::MAX)
+                // ~1.1 KB a task: cap one application to 15% of the memory limit
+                // (floor 10,000 tasks) so a single replay leaves headroom for the
+                // parser pipeline, UI cache, query search, and DataFusion.
+                self.memory_limit_bytes()
+                    .map(|l| ((l * 15 / 100) / 1100).max(10_000) as usize)
+                    .unwrap_or(usize::MAX)
             }),
             streaming: crate::status::streaming::StreamingConf {
                 retained_queries: self.get_usize("spark.sql.streaming.ui.retainedQueries", 100),

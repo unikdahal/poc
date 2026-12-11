@@ -34,7 +34,14 @@
   --color-line-heat: #f2c99a;
   --color-tint-mark: #fff4d6;
   --color-ink-mark: #7a5300;
+  --color-tint-ok: #eaf7f0;
+  --color-ink-ok: #13683f;
   --color-select: #cfe0fb;
+  --sql-kw: #1d4ed8;
+  --sql-fn: #7c3aed;
+  --sql-str: #15803d;
+  --sql-num: #c2410c;
+  --sql-com: #64748b;
   --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
@@ -44,11 +51,11 @@
    in both themes. Chosen in the header (system, light, dark). */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --color-steel-0: #11151c;
-  --color-steel-1: #171c25;
-  --color-steel-2: #232a36;
-  --color-steel-3: #333c4b;
-  --color-ink: #e4e8ef;
+  --color-steel-0: #0f131a;
+  --color-steel-1: #161b24;
+  --color-steel-2: #222936;
+  --color-steel-3: #323b4c;
+  --color-ink: #e8ecf3;
   --color-mist: #9aa4b6;
   --color-faint: #687285;
   --color-cool: #79a9ff;
@@ -56,7 +63,7 @@
   --color-ok: #45c08a;
   --color-fail: #ff6f57;
   --color-mark: #4a3f14;
-  --color-tint-cool: #1a2740;
+  --color-tint-cool: #182640;
   --color-tint-fail: #2e1a17;
   --color-line-fail: #5c2a22;
   --color-ink-fail: #ffb4a6;
@@ -64,7 +71,14 @@
   --color-line-heat: #6b4a25;
   --color-tint-mark: #332a10;
   --color-ink-mark: #f3d58a;
+  --color-tint-ok: #122d22;
+  --color-ink-ok: #6ee7b7;
   --color-select: #2a4a80;
+  --sql-kw: #93c5fd;
+  --sql-fn: #c4b5fd;
+  --sql-str: #86efac;
+  --sql-num: #fdba74;
+  --sql-com: #64748b;
 }
 
 html,
@@ -74,7 +88,7 @@ body,
 }
 
 body {
-  background: var(--color-steel-0);
+  background: var(--color-steel-1);
   color: var(--color-ink);
   font-family: var(--font-sans);
   font-size: 14px;
@@ -86,7 +100,7 @@ body {
 :focus-visible {
   outline: 2px solid var(--color-cool);
   outline-offset: 2px;
-  border-radius: 2px;
+  border-radius: 4px;
 }
 
 ::selection {
@@ -107,7 +121,18 @@ a {
   font-size: 12.5px;
 }
 
-/* data tables: dense, ruled rows, no zebra */
+/* Elevated card surface */
+.card {
+  background: var(--color-steel-0);
+  border: 1px solid var(--color-steel-2);
+  border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+:root[data-theme="dark"] .card {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+/* Data tables: crisp, dense, scannable */
 .grid-table {
   width: 100%;
   border-collapse: collapse;
@@ -115,10 +140,11 @@ a {
 .grid-table th {
   text-align: left;
   font-weight: 500;
-  font-size: 12.5px;
+  font-size: 12px;
+  letter-spacing: 0.01em;
   color: var(--color-mist);
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--color-steel-3);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--color-steel-2);
   white-space: nowrap;
   position: sticky;
   top: 0;
@@ -130,9 +156,12 @@ a {
   text-align: right;
 }
 .grid-table td {
-  padding: 7px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--color-steel-2);
-  vertical-align: top;
+  vertical-align: middle;
+}
+.grid-table tbody tr:last-child td {
+  border-bottom: none;
 }
 .grid-table tbody tr:hover td {
   background: var(--color-steel-1);
@@ -140,6 +169,34 @@ a {
 .grid-table th button {
   color: inherit;
   font: inherit;
+  cursor: pointer;
+}
+
+/* Skeleton shimmer */
+@keyframes ember-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.skeleton {
+  background: var(--color-steel-2);
+  border-radius: 6px;
+  animation: ember-pulse 1.5s ease-in-out infinite;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-steel-3);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-faint);
 }
 
 @media (prefers-reduced-motion: reduce) {

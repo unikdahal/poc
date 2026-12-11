@@ -18,13 +18,14 @@ use arrow::array::{
     ArrayRef, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder, RecordBatch, StringBuilder,
 };
 use arrow::datatypes::{DataType, Field, Schema};
-use ember_core::status::model::JobStatus;
+use ember_core::status::model::{JobStatus, TaskDataWrapper};
 use ember_core::status::store::AppStore;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
 pub const TABLES: [&str; 7] = ["jobs", "stages", "tasks", "executors", "sql_executions", "sql_plan_nodes", "environment"];
+const TASK_BATCH_ROWS: usize = 32_768;
 
 /// Extra per-execution data computed outside the store (plan parser).
 #[derive(Default)]
@@ -118,21 +119,23 @@ impl Warehouse {
     /// Write all tables for one attempt, replacing a previous version. Each
     /// file is written under a temporary name and renamed into place.
     pub fn write_app(&self, store: &AppStore, app_id: &str, attempt: Option<&str>, start_ms: i64, extras: &SqlExtras) -> anyhow::Result<PathBuf> {
-        for (name, batch) in tables(store, extras, &self.redact)? {
-            let d = app_dir(&self.root, name, start_ms, app_id, attempt);
-            std::fs::create_dir_all(&d)?;
-            let tmp = d.join(".data.parquet.tmp");
-            let f = std::fs::File::create(&tmp)?;
-            let props = WriterProperties::builder()
-                .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
-                .set_dictionary_enabled(true)
-                .set_max_row_group_row_count(Some(32_768))
-                .build();
-            let mut w = ArrowWriter::try_new(f, batch.schema(), Some(props))?;
-            w.write(&batch)?;
-            w.close()?;
-            std::fs::rename(&tmp, d.join("data.parquet"))?;
+        // Stream one table at a time (and chunk `tasks` to row-group size) so
+        // Arrow buffers for all 7 tables are never resident simultaneously.
+        write_parquet_table(&self.root, "jobs", start_ms, app_id, attempt, std::iter::once(jobs(store)))?;
+        write_parquet_table(&self.root, "stages", start_ms, app_id, attempt, std::iter::once(stages(store)))?;
+        {
+            let mut ts: Vec<&TaskDataWrapper> = store.tasks.values().collect();
+            ts.sort_by_key(|t| (t.stage_id, t.stage_attempt_id, t.task_id));
+            if ts.is_empty() {
+                write_parquet_table(&self.root, "tasks", start_ms, app_id, attempt, std::iter::once(tasks_batch(&[])))?;
+            } else {
+                write_parquet_table(&self.root, "tasks", start_ms, app_id, attempt, ts.chunks(TASK_BATCH_ROWS).map(tasks_batch))?;
+            }
         }
+        write_parquet_table(&self.root, "executors", start_ms, app_id, attempt, std::iter::once(executors(store)))?;
+        write_parquet_table(&self.root, "sql_executions", start_ms, app_id, attempt, std::iter::once(sql_executions(store, extras)))?;
+        write_parquet_table(&self.root, "sql_plan_nodes", start_ms, app_id, attempt, std::iter::once(sql_plan_nodes(extras)))?;
+        write_parquet_table(&self.root, "environment", start_ms, app_id, attempt, std::iter::once(environment(store, &self.redact)))?;
         self.bump();
         Ok(self.root.clone())
     }
@@ -341,9 +344,45 @@ fn stages(s: &AppStore) -> anyhow::Result<RecordBatch> {
     batch(fields, cols)
 }
 
+fn write_parquet_table(
+    root: &Path,
+    name: &str,
+    start_ms: i64,
+    app_id: &str,
+    attempt: Option<&str>,
+    mut batches: impl Iterator<Item = anyhow::Result<RecordBatch>>,
+) -> anyhow::Result<()> {
+    let Some(first) = batches.next() else {
+        return Ok(());
+    };
+    let first = first?;
+    let d = app_dir(root, name, start_ms, app_id, attempt);
+    std::fs::create_dir_all(&d)?;
+    let tmp = d.join(".data.parquet.tmp");
+    let f = std::fs::File::create(&tmp)?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+        .set_dictionary_enabled(true)
+        .set_max_row_group_row_count(Some(TASK_BATCH_ROWS))
+        .build();
+    let mut w = ArrowWriter::try_new(f, first.schema(), Some(props))?;
+    w.write(&first)?;
+    drop(first);
+    for batch in batches {
+        w.write(&batch?)?;
+    }
+    w.close()?;
+    std::fs::rename(&tmp, d.join("data.parquet"))?;
+    Ok(())
+}
+
 fn tasks(s: &AppStore) -> anyhow::Result<RecordBatch> {
-    let mut ts: Vec<_> = s.tasks.values().collect();
+    let mut ts: Vec<&TaskDataWrapper> = s.tasks.values().collect();
     ts.sort_by_key(|t| (t.stage_id, t.stage_attempt_id, t.task_id));
+    tasks_batch(&ts)
+}
+
+fn tasks_batch(ts: &[&TaskDataWrapper]) -> anyhow::Result<RecordBatch> {
     let mut task_id = Int64Builder::with_capacity(ts.len());
     let mut index = Int32Builder::with_capacity(ts.len());
     let mut attempt = Int32Builder::with_capacity(ts.len());
@@ -360,7 +399,7 @@ fn tasks(s: &AppStore) -> anyhow::Result<RecordBatch> {
     let mut err = StringBuilder::new();
     const N: usize = 19;
     let mut ints: Vec<Int64Builder> = (0..N).map(|_| Int64Builder::with_capacity(ts.len())).collect();
-    for t in ts {
+    for &t in ts {
         task_id.append_value(t.task_id);
         index.append_value(t.index);
         attempt.append_value(t.attempt);

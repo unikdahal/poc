@@ -54,12 +54,22 @@ const STAGE_TONES: [number, number, number][] = [
 
 type Mode = "slowness" | "stage";
 
+const ZOOM_PRESETS: { label: string; ms: number }[] = [
+  { label: "5m", ms: 5 * 60_000 },
+  { label: "15m", ms: 15 * 60_000 },
+  { label: "1h", ms: 60 * 60_000 },
+  { label: "6h", ms: 6 * 3_600_000 },
+  { label: "24h", ms: 24 * 3_600_000 },
+];
+
 interface Layout {
   rows: Float32Array;
   rowCount: number;
   laneStart: { exec: string; row: number; rows: number }[];
   byRow: number[][]; // task indices per row, sorted by start
   end: number;
+  failedIndices: number[];
+  slowestIndex: number | null;
 }
 
 function layout(d: TimelineData): Layout {
@@ -67,6 +77,9 @@ function layout(d: TimelineData): Layout {
   const rows = new Float32Array(d.n);
   const laneStart: Layout["laneStart"] = [];
   const byRow: number[][] = [];
+  const failedIndices: number[] = [];
+  let slowestIndex: number | null = null;
+  let maxDur = -1;
   let base = 0;
   let i = 0;
   let end = 0;
@@ -77,13 +90,20 @@ function layout(d: TimelineData): Layout {
     for (; j < order.length && d.lane[order[j]] === lane; j++) {
       const t = order[j];
       const s = d.start[t];
-      end = Math.max(end, s + d.duration[t]);
+      const dur = d.duration[t];
+      end = Math.max(end, s + dur);
+      if (dur > maxDur) {
+        maxDur = dur;
+        slowestIndex = t;
+      }
+      const st = d.statuses[d.status[t]];
+      if (st === "FAILED" || st === "KILLED") failedIndices.push(t);
       let slot = slotsEnd.findIndex((e) => e <= s);
       if (slot < 0) {
         slot = slotsEnd.length;
         slotsEnd.push(0);
       }
-      slotsEnd[slot] = s + d.duration[t];
+      slotsEnd[slot] = s + dur;
       rows[t] = base + slot;
       (byRow[base + slot] ??= []).push(t);
     }
@@ -91,10 +111,11 @@ function layout(d: TimelineData): Layout {
     base += slotsEnd.length;
     i = j;
   }
-  return { rows, rowCount: base, laneStart, byRow, end };
+  failedIndices.sort((a, b) => d.start[a] - d.start[b]);
+  return { rows, rowCount: base, laneStart, byRow, end, failedIndices, slowestIndex };
 }
 
-function colors(d: TimelineData, mode: Mode): Float32Array {
+function computeColors(d: TimelineData, mode: Mode, stageFilter: number | null): Float32Array {
   const c = new Float32Array(d.n * 3);
   if (mode === "stage") {
     for (let i = 0; i < d.n; i++) {
@@ -102,7 +123,6 @@ function colors(d: TimelineData, mode: Mode): Float32Array {
       c.set([t[0] / 255, t[1] / 255, t[2] / 255], i * 3);
     }
   } else {
-    // median duration per stage
     const per = new Map<number, number[]>();
     for (let i = 0; i < d.n; i++) {
       const s = d.stage[i];
@@ -115,7 +135,6 @@ function colors(d: TimelineData, mode: Mode): Float32Array {
       med.set(k, Math.max(1, v[Math.floor(v.length / 2)]));
     });
     for (let i = 0; i < d.n; i++) {
-      // at or under the median = coldest, 16× the median and above = hottest
       const r = d.duration[i] / med.get(d.stage[i])!;
       const t = Math.min(1, Math.max(0, Math.log2(Math.max(r, 1)) / 4));
       const [rr, gg, bb] = heatRgb(0.12 + 0.88 * t);
@@ -123,40 +142,78 @@ function colors(d: TimelineData, mode: Mode): Float32Array {
     }
   }
   for (let i = 0; i < d.n; i++) {
-    if (d.statuses[d.status[i]] === "FAILED" || d.statuses[d.status[i]] === "KILLED") c.set([0.93, 0.3, 0.33], i * 3);
+    const st = d.statuses[d.status[i]];
+    if (st === "FAILED" || st === "KILLED") {
+      c.set([0.93, 0.3, 0.33], i * 3);
+    }
+    if (stageFilter != null) {
+      const sid = d.stages[d.stage[i]]?.stageId;
+      if (sid !== stageFilter) {
+        c[i * 3] = c[i * 3] * 0.25 + 0.22;
+        c[i * 3 + 1] = c[i * 3 + 1] * 0.25 + 0.24;
+        c[i * 3 + 2] = c[i * 3 + 2] * 0.25 + 0.28;
+      }
+    }
   }
   return c;
 }
 
-const GUTTER = 92;
-const AXIS = 24;
+function fmtWallClock(t0: number, offsetMs: number): string {
+  if (!t0) return ms(offsetMs);
+  return new Date(t0 + offsetMs).toLocaleTimeString(undefined, { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+interface GLState {
+  gl: WebGL2RenderingContext;
+  prog: WebGLProgram;
+  vao: WebGLVertexArrayObject;
+  colorBuf: WebGLBuffer;
+  uView: WebGLUniformLocation | null;
+  uViewLo: WebGLUniformLocation | null;
+  uRowH: WebGLUniformLocation | null;
+  uRowOffset: WebGLUniformLocation | null;
+  uSize: WebGLUniformLocation | null;
+}
+
+const GUTTER = 96;
+const AXIS = 26;
 
 export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage: { stageId: number; attemptId: number }) => void }) {
   const glRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<Mode>("slowness");
+  const [stageInput, setStageInput] = useState("");
+  const [failedCursor, setFailedCursor] = useState(0);
+  const stageFilter = useMemo(() => {
+    const s = stageInput.trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  }, [stageInput]);
+
   const lay = useMemo(() => layout(data), [data]);
+  const colorData = useMemo(() => computeColors(data, mode, stageFilter), [data, mode, stageFilter]);
   const view = useRef({ t0: 0, t1: Math.max(1, lay.end), rowOffset: 0 });
   const [, force] = useState(0);
   const [hover, setHover] = useState<{ x: number; y: number; i: number } | null>(null);
   const [fps, setFps] = useState<number | null>(null);
   const rowH = Math.max(2, Math.min(14, Math.floor(480 / Math.max(1, lay.rowCount))));
-  const plotH = Math.min(560, Math.max(120, lay.rowCount * rowH));
-  const glState = useRef<{ gl: WebGL2RenderingContext; prog: WebGLProgram; vao: WebGLVertexArrayObject; colorBuf: WebGLBuffer } | null>(null);
+  const plotH = Math.min(560, Math.max(140, lay.rowCount * rowH));
+  const glState = useRef<GLState | null>(null);
   const frame = useRef(0);
+  const [noGL, setNoGL] = useState(false);
 
   useEffect(() => {
-    view.current = { t0: 0, t1: Math.max(1, lay.end) * 1.01, rowOffset: 0 };
+    // On engines running > 24h, default initial view to the most recent 24h slot so tasks remain readable.
+    const cap = 24 * 3_600_000;
+    const end = Math.max(1, lay.end) * 1.01;
+    const start = end > cap ? end - cap : 0;
+    view.current = { t0: start, t1: end, rowOffset: 0 };
+    setFailedCursor(0);
   }, [lay]);
 
   // GL setup (falls back to Canvas 2D when WebGL2 is unavailable)
-  const [noGL, setNoGL] = useState(false);
-  const colorArr = useRef<Float32Array>(new Float32Array(0));
-  useEffect(() => {
-    colorArr.current = colors(data, mode);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, mode]);
   useEffect(() => {
     if (noGL) {
       draw();
@@ -203,8 +260,18 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
       buf(Float32Array.from(data.start, (s, i) => s - hi[i]), "a_startLo", 1, 1);
       buf(data.duration, "a_dur", 1, 1);
       buf(lay.rows, "a_row", 1, 1);
-      const colorBuf = buf(colors(data, mode), "a_color", 3, 1);
-      glState.current = { gl, prog, vao, colorBuf };
+      const colorBuf = buf(colorData, "a_color", 3, 1);
+      glState.current = {
+        gl,
+        prog,
+        vao,
+        colorBuf,
+        uView: gl.getUniformLocation(prog, "u_view"),
+        uViewLo: gl.getUniformLocation(prog, "u_viewLo"),
+        uRowH: gl.getUniformLocation(prog, "u_rowH"),
+        uRowOffset: gl.getUniformLocation(prog, "u_rowOffset"),
+        uSize: gl.getUniformLocation(prog, "u_size"),
+      };
     } catch (e) {
       console.warn("WebGL timeline unavailable, using Canvas 2D:", e);
       setNoGL(true);
@@ -212,7 +279,6 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     }
     draw();
     return () => {
-      // keep the context: React may re-run this effect on the same canvas
       created.forEach((b) => gl.deleteBuffer(b));
       if (vao) gl.deleteVertexArray(vao);
       if (prog) gl.deleteProgram(prog);
@@ -221,14 +287,25 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, lay, noGL]);
 
+  // Upload updated colors without rebuilding WebGL buffers
   useEffect(() => {
     const s = glState.current;
     if (!s) return draw();
     s.gl.bindBuffer(s.gl.ARRAY_BUFFER, s.colorBuf);
-    s.gl.bufferData(s.gl.ARRAY_BUFFER, colors(data, mode), s.gl.STATIC_DRAW);
+    s.gl.bufferData(s.gl.ARRAY_BUFFER, colorData, s.gl.STATIC_DRAW);
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+  }, [colorData]);
+
+  // Re-render crisply when container resizes
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => draw());
+    ro.observe(el);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lay]);
 
   function draw() {
     cancelAnimationFrame(frame.current);
@@ -248,7 +325,7 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     g.scale(dpr, dpr);
     const v = view.current;
     const span = v.t1 - v.t0;
-    const c = colorArr.current;
+    const c = colorData;
     const pad = rowH > 4 ? 1 : 0;
     for (let i = 0; i < data.n; i++) {
       const x = ((data.start[i] - v.t0) / span) * w;
@@ -282,11 +359,11 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     gl.bindVertexArray(vao);
     const v = view.current;
     const [h0, h1] = [Math.fround(v.t0), Math.fround(v.t1)];
-    gl.uniform2f(gl.getUniformLocation(prog, "u_view"), h0, h1);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_viewLo"), v.t0 - h0, v.t1 - h1);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_rowH"), rowH * dpr);
-    gl.uniform1f(gl.getUniformLocation(prog, "u_rowOffset"), v.rowOffset);
-    gl.uniform2f(gl.getUniformLocation(prog, "u_size"), canvas.width, canvas.height);
+    gl.uniform2f(s.uView, h0, h1);
+    gl.uniform2f(s.uViewLo, v.t0 - h0, v.t1 - h1);
+    gl.uniform1f(s.uRowH, rowH * dpr);
+    gl.uniform1f(s.uRowOffset, v.rowOffset);
+    gl.uniform2f(s.uSize, canvas.width, canvas.height);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, data.n);
     drawOverlay();
   }
@@ -297,40 +374,69 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
     const dpr = window.devicePixelRatio || 1;
     const w = c.clientWidth;
     const h = c.clientHeight;
-    c.width = w * dpr;
-    c.height = h * dpr;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
     const g = c.getContext("2d")!;
     g.scale(dpr, dpr);
     g.clearRect(0, 0, w, h);
-    g.font = "12px Instrument Sans, sans-serif";
-    // time axis
+
+    // Read active light/dark theme tokens so gridlines and labels have crisp contrast in both modes.
+    const cs = getComputedStyle(document.documentElement);
+    const mist = cs.getPropertyValue("--color-mist").trim() || "#8592a6";
+    const gridLine = cs.getPropertyValue("--color-steel-2").trim() || "#232d3c";
+    const laneLine = cs.getPropertyValue("--color-steel-3").trim() || "#33405a";
+
+    g.font = "11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
     const v = view.current;
     const pw = w - GUTTER;
     const span = v.t1 - v.t0;
     const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 2e4, 3e4, 6e4, 12e4, 3e5, 6e5, 12e5, 18e5, 36e5, 72e5];
-    const step = steps.find((s) => (s / span) * pw >= 90) ?? 144e5;
-    g.fillStyle = "#8592a6";
-    g.strokeStyle = "#232d3c";
+    const step = steps.find((s) => (s / span) * pw >= 100) ?? 144e5;
+    g.fillStyle = mist;
+    g.strokeStyle = gridLine;
     for (let t = Math.ceil(v.t0 / step) * step; t <= v.t1; t += step) {
       const x = GUTTER + ((t - v.t0) / span) * pw;
       g.beginPath();
       g.moveTo(x + 0.5, AXIS - 6);
       g.lineTo(x + 0.5, h);
       g.stroke();
-      g.fillText(ms(t), x + 4, 14);
+      g.fillText(fmtWallClock(data.t0, t), x + 4, 15);
     }
     // executor labels
-    g.fillStyle = "#8592a6";
+    g.fillStyle = mist;
     for (const l of lay.laneStart) {
       const y = AXIS + (l.row - v.rowOffset) * rowH;
       if (y + l.rows * rowH < AXIS || y > h) continue;
-      g.strokeStyle = "#33405a";
+      g.strokeStyle = laneLine;
       g.beginPath();
       g.moveTo(0, y + 0.5);
       g.lineTo(w, y + 0.5);
       g.stroke();
-      if (l.rows * rowH >= 12) g.fillText(l.exec === "driver" ? "driver" : `executor ${l.exec}`, 8, Math.max(y, AXIS) + 13);
+      if (l.rows * rowH >= 12) g.fillText(l.exec === "driver" ? "driver" : `exec ${l.exec}`, 8, Math.max(y, AXIS) + 13);
     }
+  }
+
+  function focusTask(idx: number) {
+    const start = data.start[idx];
+    const dur = Math.max(data.duration[idx], 200);
+    const pad = Math.max(dur * 6, 3_000);
+    view.current.t0 = Math.max(0, start - pad);
+    view.current.t1 = start + dur + pad;
+    const row = lay.rows[idx];
+    const visibleRows = plotH / rowH;
+    const maxOff = Math.max(0, lay.rowCount - visibleRows);
+    view.current.rowOffset = Math.min(maxOff, Math.max(0, row - visibleRows / 2));
+    draw();
+  }
+
+  function zoomTail(windowMs: number | null) {
+    const end = Math.max(1, lay.end) * 1.01;
+    view.current = {
+      t0: windowMs == null ? 0 : Math.max(0, end - windowMs),
+      t1: end,
+      rowOffset: 0,
+    };
+    draw();
   }
 
   // FPS probe for the acceptance check: time 60 redraws
@@ -403,40 +509,92 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
   const stageOf = (i: number) => data.stages[data.stage[i]];
   return (
     <div>
-      <div className="flex items-center gap-4 mb-3 text-[13px]">
+      <div className="flex flex-wrap items-center gap-2.5 mb-3 text-[12.5px]">
         <span className="text-mist num">
-          {data.n.toLocaleString()} tasks on {lay.laneStart.length} {lay.laneStart.length === 1 ? "executor" : "executors"}
-          {noGL && " (drawn without WebGL, which this browser does not provide)"}
+          {data.n.toLocaleString()} tasks · {lay.laneStart.length} {lay.laneStart.length === 1 ? "executor" : "executors"}
+          {noGL && " (Canvas 2D)"}
         </span>
-        <div className="flex gap-1 ml-auto" role="radiogroup" aria-label="Colour tasks by">
+
+        {/* Stage highlighter */}
+        <input
+          type="text"
+          inputMode="numeric"
+          value={stageInput}
+          onChange={(e) => setStageInput(e.target.value)}
+          placeholder="Highlight stage #"
+          aria-label="Highlight stage ID"
+          className="w-32 px-2 py-1 rounded-md border border-steel-2 bg-steel-0 text-[12px] code focus:outline-none focus:border-cool"
+        />
+
+        {/* Quick jump to failed or slowest straggler */}
+        {lay.failedIndices.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              const idx = lay.failedIndices[failedCursor % lay.failedIndices.length];
+              focusTask(idx);
+              setFailedCursor((c) => (c + 1) % lay.failedIndices.length);
+            }}
+            className="px-2.5 py-1 rounded-md border border-fail/30 bg-[var(--color-tint-fail)] text-fail font-medium hover:brightness-95"
+            title="Zoom to next failed/killed task"
+          >
+            Failed ({lay.failedIndices.length}) →
+          </button>
+        )}
+        {lay.slowestIndex != null && (
+          <button
+            type="button"
+            onClick={() => focusTask(lay.slowestIndex!)}
+            className="px-2.5 py-1 rounded-md border border-steel-2 bg-steel-0 hover:border-cool text-ink"
+            title={`Zoom to longest task (${ms(data.duration[lay.slowestIndex])})`}
+          >
+            Slowest ({ms(data.duration[lay.slowestIndex])})
+          </button>
+        )}
+
+        {/* Quick tail zoom presets */}
+        <div className="flex items-center rounded-md border border-steel-2 bg-steel-1 p-0.5 ml-auto">
+          {ZOOM_PRESETS.map((z) => (
+            <button
+              key={z.label}
+              type="button"
+              onClick={() => zoomTail(z.ms)}
+              className="px-2 py-0.5 rounded text-[11.5px] text-mist hover:text-ink hover:bg-steel-0 transition-colors"
+              title={`Zoom to last ${z.label}`}
+            >
+              {z.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => zoomTail(null)}
+            className="px-2 py-0.5 rounded text-[11.5px] text-mist hover:text-ink hover:bg-steel-0 transition-colors"
+            title="Fit all retained tasks"
+          >
+            Fit
+          </button>
+        </div>
+
+        <div className="flex gap-1 rounded-md border border-steel-2 bg-steel-1 p-0.5" role="radiogroup" aria-label="Colour tasks by">
           {(["slowness", "stage"] as Mode[]).map((m) => (
             <button
               key={m}
               role="radio"
               aria-checked={mode === m}
               onClick={() => setMode(m)}
-              className={`px-2.5 py-1 rounded ${mode === m ? "bg-steel-2 text-ink" : "text-mist hover:text-ink"}`}
+              className={`px-2 py-0.5 rounded text-[12px] transition-colors ${mode === m ? "bg-steel-0 text-ink font-medium shadow-xs" : "text-mist hover:text-ink"}`}
             >
-              {m === "slowness" ? "Slower than stage median" : "By stage"}
+              {m === "slowness" ? "Straggler heat" : "By stage"}
             </button>
           ))}
         </div>
-        <button
-          className="text-mist hover:text-ink"
-          onClick={() => {
-            view.current = { t0: 0, t1: lay.end * 1.01, rowOffset: 0 };
-            draw();
-          }}
-        >
-          Reset zoom
-        </button>
-        <button className="text-mist hover:text-ink" onClick={measure} title="Redraw 60 frames and report frames per second">
-          {fps ? `${fps} fps` : "Measure fps"}
+        <button className="text-mist hover:text-ink text-[12px]" onClick={measure} title="Redraw 60 frames and report frames per second">
+          {fps ? `${fps} fps` : "FPS"}
         </button>
       </div>
       <div
         ref={wrapRef}
-        className="relative select-none rounded-md bg-steel-1 border border-steel-2 cursor-grab active:cursor-grabbing"
+        className="relative select-none rounded-xl bg-steel-1 border border-steel-2 cursor-grab active:cursor-grabbing overflow-hidden shadow-xs"
         style={{ height: plotH + AXIS }}
         onMouseDown={(e) => {
           drag.current = { x: e.clientX, y: e.clientY, t0: view.current.t0, t1: view.current.t1, ro: view.current.rowOffset };
@@ -474,21 +632,29 @@ export function Timeline({ data, onTask }: { data: TimelineData; onTask?: (stage
         <canvas ref={overlayRef} className="absolute inset-0 pointer-events-none" style={{ width: "100%", height: "100%" }} />
         {hv != null && hover && (
           <div
-            className="absolute z-10 pointer-events-none bg-steel-2 border border-steel-3 rounded px-3 py-2 text-[12.5px] num leading-relaxed"
-            style={{ left: Math.min(hover.x + 14, (wrapRef.current?.clientWidth ?? 600) - 240), top: hover.y + 14 }}
+            className="absolute z-10 pointer-events-none bg-steel-0 border border-steel-3 rounded-lg px-3 py-2 text-[12px] num leading-relaxed shadow-md"
+            style={{
+              left: Math.min(hover.x + 14, Math.max(8, (wrapRef.current?.clientWidth ?? 600) - 256)),
+              top: Math.min(hover.y + 14, Math.max(8, plotH + AXIS - 84)),
+            }}
           >
-            <div className="font-medium text-ink">
-              Task {data.taskId[hv]} in stage {stageOf(hv)?.stageId}
+            <div className="font-semibold text-ink">
+              Task {data.taskId[hv]} · Stage {stageOf(hv)?.stageId}
               {stageOf(hv)?.attemptId ? `.${stageOf(hv).attemptId}` : ""}
             </div>
             <div className="text-mist">
-              {ms(data.duration[hv])} on executor {data.executors[data.lane[hv]]?.id}, {data.statuses[data.status[hv]].toLowerCase()}
+              {ms(data.duration[hv])} on exec {data.executors[data.lane[hv]]?.id} ·{" "}
+              <span className={data.statuses[data.status[hv]] === "FAILED" ? "text-fail font-medium" : ""}>
+                {data.statuses[data.status[hv]].toLowerCase()}
+              </span>
             </div>
-            <div className="text-mist">started {ms(data.start[hv])} after the first task</div>
+            <div className="text-faint">
+              {fmtWallClock(data.t0, data.start[hv])} (+{ms(data.start[hv])})
+            </div>
           </div>
         )}
       </div>
-      <p className="mt-2 text-[12.5px] text-mist">Scroll to zoom, drag to pan, click a task to open its stage.</p>
+      <p className="mt-2 text-[12px] text-mist">Scroll to zoom · Shift+scroll or drag to pan · Click any task to open its stage.</p>
     </div>
   );
 }

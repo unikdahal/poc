@@ -756,6 +756,7 @@ impl AppStatusListener {
                 stage.saved_tasks -= n as i64;
             }
         }
+        self.store.shrink_to_fit();
     }
 
     fn cleanup_tasks(&mut self, key: (i32, i32)) {
@@ -1658,6 +1659,19 @@ impl AppStatusListener {
         self.queries.take_closed(quiet_ms, min_batch, max_wait_ms)
     }
 
+    /// Clones the listener to build a live snapshot; when `include_queries` is
+    /// false (HTTP reads that never hand off statements), skips cloning
+    /// `QueryTracker` to avoid duplicating thousands of SQL statements in RAM.
+    pub fn clone_for_view(&mut self, include_queries: bool) -> Self {
+        if include_queries {
+            return self.clone();
+        }
+        let saved = std::mem::take(&mut self.queries);
+        let cloned = self.clone();
+        self.queries = saved;
+        cloned
+    }
+
     pub fn finish(mut self) -> AppStore {
         let mut keys: Vec<(i32, i32)> = self.live_stages.keys().copied().collect();
         keys.sort();
@@ -1693,6 +1707,7 @@ impl AppStatusListener {
         let mut sql = std::mem::take(&mut self.sql);
         sql.flush(&mut self.store);
         self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.statements()));
+        self.store.shrink_to_fit();
         self.store
     }
 }

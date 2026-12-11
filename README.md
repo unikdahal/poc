@@ -86,14 +86,14 @@ aliases `ingest.log_directory`, `server.port` and `store.data_dir`.
 | `ember.replay.maxConcurrent` | 1 under 8 GiB of memory, else half the CPUs | cold replays that may run at once |
 | `ember.memory.limitMb` | the container's memory limit | the memory the defaults below are sized from |
 | `ember.memory.highWaterMb` | 60% of the limit | background indexing pauses (and the UI cache shrinks) while the process uses more |
-| `ember.cache.maxMemoryMb` | 25% of the memory limit, else 2 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
-| `ember.ui.maxTotalTasks` | a third of the memory limit / 1.1 KB | task rows one application keeps (each stage keeps at least 1,000); totals and stage metrics are unaffected |
+| `ember.cache.maxMemoryMb` | 20% of the memory limit (at least 64 MiB), else 1 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
+| `ember.ui.maxTotalTasks` | 15% of the memory limit / 1.1 KB, minimum 10,000, unlimited without a memory limit | cap on stored task rows per application. Eviction prefers keeping 1,000 per stage, then drops older samples if needed. Stage and job totals remain intact. Task quantiles reflect retained rows. |
 | `ember.io.connectTimeout` / `timeout` / `ioTimeout` / `retries` / `proxy` | 10s / 60s / 60s / 4 / none | object-store requests; S3A's `fs.s3a.connection.*`, `attempts.maximum` and `proxy.*` are honoured |
 | `ember.snapshots.maxDiskUsage` | `spark.history.store.maxDiskUsage`, else `10g` | disk for snapshots of loaded applications; the least recently used are deleted first |
 | `ember.queries.retentionDays` | `30` | how long SQL statements stay searchable, independent of the event logs |
-| `ember.queries.cacheMb` | `256` | memory for cached statement metadata (least recently used days are dropped) |
+| `ember.queries.cacheMb` | 8% of the memory limit, 32–256 MiB, else 256 MiB | memory for cached statement metadata (least recently used days are dropped) |
 | `ember.cost.vcpuHourUsd` / `memoryGbHourUsd` / `spotDiscount` | 0.034 / 0.0045 / 0 | placeholder prices: set your own |
-| `ember.query.maxRows` / `timeout` / `maxMemoryMb` | 10000 / 30s / 1024 | limits for `POST /v2/sql` |
+| `ember.query.maxRows` / `timeout` / `maxMemoryMb` | 10000 / 30s / 20% of the memory limit, 128–1024 MiB, else 1024 MiB | limits for `POST /v2/sql` |
 | `ember.storage.<key>` | | passed to OpenDAL as-is |
 | `ember.auth.userHeader` / `groupsHeader` | | headers an authenticating proxy sets: who is asking, for the ACLs |
 | `ember.health.scanStallTimeout` | `30min` | `/healthz` fails while a log scan runs longer than this |
@@ -240,6 +240,13 @@ CI (`.github/workflows/ci.yml`) also:
 Each push to `shs-rs-v2` that passes publishes the image to Docker Hub as
 `unikdahal/ember` (see [docs/kubernetes.md](docs/kubernetes.md#publishing)).
 
+**Parallel replay.** The reader recycles two more batches than the number
+of parser threads. Each holds at most 1,024 lines and targets 512 KiB of
+decoded data. A long record can cross that target, since JSON records stay
+intact. Results are applied in input order. The task cap controls stored
+rows independently of in-flight tasks, SQL plans, and statement metadata.
+It is not a process RSS limit.
+
 **Query history.** Tested on real Spark 3.5.8 logs written by
 `tools/gen_kyuubi.py`: three long-lived engines running statements from
 five users the way Kyuubi's Spark engine runs them (a job group per
@@ -291,15 +298,16 @@ With software rendering (llvmpipe), 500,000 synthetic tasks
 
 ## The UI
 
-The home page is **Query history**: every SQL statement across all engines,
-one day at a time. Type part of the SQL (case and spacing don't matter),
-filter by user, status and duration, and drag across the day's chart to
-narrow the time window. A search never covers more than 24 hours, which
-keeps every search to at most two days of data. Each statement opens a
-profile: its SQL, totals, the operators that took the time, the plan, and
-earlier runs of the same query (same text apart from literals).
+**Query history** opens on the last six hours and refreshes every five
+seconds while visible. Pause live updates to investigate a result. Drag on
+the chart to zoom, or pick a fixed window of up to 24 hours. The chart
+counts all matching statements. The latency percentiles and CSV export
+cover the loaded rows, from 200 to 5,000. CSV includes SQL previews. The
+inspector can copy the full SQL.
 
-![Query history](docs/query-history.png)
+Press `/` to search, `j` or `k` to inspect adjacent queries, `Enter` to open
+a profile and `Esc` to close the inspector. Use `Ctrl+K` or `Cmd+K` to
+find engines and pages, and `?` for the shortcut guide.
 
 **Engines** lists runs with severity, cost and findings. Search matches
 names, users, tags and the tables a run touched.
@@ -333,6 +341,8 @@ view.
 | `GET /v2/apps/{id}/timeline/tasks` | packed binary task timeline (`EMB2` header + typed columns; task starts are f64) |
 | `GET /v2/apps/{id}/streaming` | Structured Streaming runs with their retained progress |
 | `GET /v2/apps/{id}/utilization?bucket=1s\|5s\|30s` | allocated vs busy cores over time |
+| `GET /v2/apps/{id}/sql?from=&to=&status=&q=&sort=&limit=` | executions, status counts and duration percentiles for an engine |
+| `GET /v2/apps/{id}/comet` | Comet acceleration and fallback reasons |
 | `GET /v2/apps/{id}/sql/{exec}/graph` | plan graph with per-operator time, spill, shuffle and rows |
 | `GET /v2/apps/{id}/stages/{s}/{a}/skew` | per-task distribution of one stage |
 | `GET /v2/tables`, `/v2/tables/{name}/runs` | lineage: which runs read or wrote a table |
@@ -360,7 +370,8 @@ The indexer writes each engine's statements to one file per UTC day:
 statements' metadata, then their SQL in zstd blocks of about 2 MiB, each
 with a Bloom filter of the trigrams in its lower-cased,
 whitespace-collapsed text. A search reads the metadata of at most two days,
-filters on it, and decompresses a text block only when its Bloom filter
+passes each visible part to a worker without holding all parts in memory,
+and decompresses a text block only when its Bloom filter
 holds every trigram of the search text. Cost per statement is its task
 time priced at the engine's average cost per allocated core, so an
 engine's idle time is not charged to whoever ran queries on it.

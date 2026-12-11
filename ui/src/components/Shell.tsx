@@ -2,17 +2,19 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { setThemePref, themePref, type ThemePref } from "../theme";
 import { api } from "../api";
 import { useLoad } from "../hooks";
+import { Icon, type Glyph } from "./Icon";
 import { Link } from "./ui";
 import { navigate } from "../router";
 import { bytes, count } from "../format";
 import { CommandPalette } from "./CommandPalette";
 
-const NAV = [
-  { to: "/", label: "Queries", key: "q", match: (p: string) => p === "/" || p.startsWith("/queries") },
-  { to: "/engines", label: "Engines", key: "e", match: (p: string) => p.startsWith("/engines") || p.startsWith("/history") },
-  { to: "/tables", label: "Tables", key: "t", match: (p: string) => p.startsWith("/tables") || p.startsWith("/pipelines") },
-  { to: "/compare", label: "Compare", key: "c", match: (p: string) => p.startsWith("/compare") },
-  { to: "/query", label: "SQL", key: "s", match: (p: string) => p.startsWith("/query") },
+const NAV: { to: string; label: string; key: string; icon: Glyph; match: (p: string) => boolean }[] = [
+  { to: "/", label: "Queries", key: "q", icon: "queries", match: (p) => p === "/" || p === "/index.html" || p.startsWith("/queries/") },
+  { to: "/engines", label: "Engines", key: "e", icon: "engines", match: (p) => p.startsWith("/engines") || p.startsWith("/history/") },
+  { to: "/tables", label: "Tables", key: "t", icon: "tables", match: (p) => p.startsWith("/tables") },
+  { to: "/pipelines", label: "Pipelines", key: "p", icon: "pipelines", match: (p) => p.startsWith("/pipelines") },
+  { to: "/compare", label: "Compare", key: "c", icon: "compare", match: (p) => p.startsWith("/compare") },
+  { to: "/query", label: "SQL console", key: "s", icon: "sql", match: (p) => p.startsWith("/query") },
 ];
 
 const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }[] }[] = [
@@ -20,15 +22,16 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
     title: "Navigation",
     items: [
       { keys: ["⌘", "K"], label: "Open command palette (engines, routes, theme)" },
-      { keys: ["g", "q"], label: "Go to Live Query Stream" },
+      { keys: ["g", "q"], label: "Go to Query history" },
       { keys: ["g", "e"], label: "Go to Engines" },
-      { keys: ["g", "t"], label: "Go to Tables & Pipelines" },
+      { keys: ["g", "t"], label: "Go to Tables" },
+      { keys: ["g", "p"], label: "Go to Pipelines" },
       { keys: ["g", "c"], label: "Go to Compare Engines" },
       { keys: ["g", "s"], label: "Go to SQL Console" },
     ],
   },
   {
-    title: "Live Query Stream",
+    title: "Query history",
     items: [
       { keys: ["/"], label: "Focus SQL search input" },
       { keys: ["j", "k"], label: "Select next / previous query" },
@@ -95,10 +98,9 @@ function ShortcutsModal({ open, onClose }: { open: boolean; onClose: () => void 
 
 function Mark() {
   return (
-    <svg width="20" height="20" viewBox="0 0 16 16" aria-hidden>
-      <rect x="2" y="9" width="2.5" height="5" rx="0.8" fill="#f2b35c" />
-      <rect x="6.75" y="5" width="2.5" height="9" rx="0.8" fill="#e3762d" />
-      <rect x="11.5" y="2" width="2.5" height="12" rx="0.8" fill="#c4421b" />
+    <svg width="28" height="30" viewBox="0 0 28 30" aria-hidden>
+      <path fill="#ff754a" d="M13 0c1 8-10 10-10 19a11 11 0 0 0 22 0C25 12 20 5 13 0Z" />
+      <path fill="#ffbd6a" d="M14 11c0 5-6 6-6 12a6 6 0 1 0 12 0c0-4-2-8-6-12Z" />
     </svg>
   );
 }
@@ -217,101 +219,55 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
     rssBytes?: number;
   } | null;
 
+  const [collapsed, setCollapsed] = useState(false);
+  const current = NAV.find((n) => n.match(path));
+  const scanning = (s?.listingRead ?? 0) < (s?.listingToRead ?? 0);
+  const health = status.error ? "Disconnected" : !s ? "Connecting…" : scanning
+    ? `Scanning ${count(s.listingRead ?? 0)}/${count(s.listingToRead ?? 0)}`
+    : s.indexQueue ? `Indexing ${count(s.indexQueue)}` : "Connected";
+
   return (
-    <div className="min-h-full flex flex-col">
-      <header className="h-[54px] shrink-0 border-b border-steel-2 bg-steel-0/92 backdrop-blur-md flex items-center px-5 gap-5 sticky top-0 z-30">
-        <Link to="/" className="flex items-center gap-2 shrink-0">
-          <Mark />
-          <span className="text-[15.5px] font-semibold tracking-tight">Ember</span>
-        </Link>
-
+    <div className="workspace" data-collapsed={collapsed}>
+      <a href="#content" className="skip-link">Skip to content</a>
+      <aside className="sidebar">
+        <Link to="/" className="brand" title="Ember home"><Mark /><span>Ember</span></Link>
         <nav aria-label="Main">
-          <ul className="flex gap-1">
-            {NAV.map((n) => {
-              const active = n.match(path);
-              return (
-                <li key={n.to}>
-                  <Link
-                    to={n.to}
-                    className={`px-3 py-1.5 rounded-md text-[13.5px] transition-colors ${
-                      active
-                        ? "bg-steel-2/85 text-ink font-semibold"
-                        : "text-mist hover:text-ink hover:bg-steel-1"
-                    }`}
-                  >
-                    {n.label}
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
+          {NAV.map((n, i) => (
+            <div key={n.key}>
+              {(i === 0 || i === 4) && <div className="nav-heading">{i === 0 ? "Workspace" : "Tools"}</div>}
+              <Link to={n.to} current={n === current} className="nav-link" title={n.label}>
+                <Icon name={n.icon} size={18} /><span>{n.label}</span>
+              </Link>
+            </div>
+          ))}
         </nav>
-
-        <div className="ml-auto flex items-center gap-2.5 text-[12px] text-mist num">
-          {/* Command palette launcher */}
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-steel-2 bg-steel-1 hover:border-steel-3 text-mist hover:text-ink transition-colors"
-            title="Open command palette (⌘K / Ctrl+K)"
-          >
-            <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden>
-              <circle cx="7" cy="7" r="4.8" fill="none" stroke="currentColor" strokeWidth="1.6" />
-              <path d="M10.8 10.8L14 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-            <span>Jump…</span>
-            <kbd className="px-1 py-0.2 rounded bg-steel-0 border border-steel-2 text-[10.5px] code">⌘K</kbd>
+        <div className="nav-bottom">
+          <section className="server-state" aria-label="Index status">
+            <strong><i className={status.error ? "bg-fail" : s ? "bg-emerald-400" : "bg-mist"} />{health}</strong>
+            {s && <dl>
+              <div><dt>Indexed</dt><dd>{count(s.indexedApplications ?? 0)}</dd></div>
+              <div><dt>Live tails</dt><dd>{count(s.liveTails ?? 0)}</dd></div>
+              {s.rssBytes != null && <div><dt>Server RSS</dt><dd>{bytes(s.rssBytes)}</dd></div>}
+            </dl>}
+          </section>
+          <button className="nav-link" title="Keyboard shortcuts" onClick={() => setShortcutsOpen(true)}>
+            <Icon name="keys" /><span>Shortcuts</span><kbd>?</kbd>
           </button>
-
-          {/* Live status & RSS pill */}
-          <div className="hidden xl:flex items-center gap-2.5 px-2.5 py-1 rounded-md bg-steel-1 border border-steel-2">
-            {s ? (
-              (s.listingToRead ?? 0) > 0 && (s.listingRead ?? 0) < (s.listingToRead ?? 0) ? (
-                <span>
-                  Scanning {count(s.listingRead ?? 0)}/{count(s.listingToRead ?? 0)}…
-                </span>
-              ) : (s.indexQueue ?? 0) > 0 ? (
-                <span>Indexing {s.indexQueue}…</span>
-              ) : (
-                <span>{count(s.indexedApplications ?? 0)} indexed</span>
-              )
-            ) : (
-              <span>Connecting…</span>
-            )}
-            {(s?.liveTails ?? 0) > 0 && (
-              <span className="inline-flex items-center gap-1.5 text-run font-medium">
-                <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" aria-hidden />
-                {s!.liveTails} live
-              </span>
-            )}
-            {s?.rssBytes != null && (
-              <span className="text-faint border-l border-steel-2 pl-2" title="Ember server process RSS memory">
-                RSS {bytes(s.rssBytes)}
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShortcutsOpen(true)}
-            className="hidden sm:grid w-7 h-7 place-items-center rounded-md border border-steel-2 bg-steel-1 hover:border-steel-3 text-mist hover:text-ink code text-[12px]"
-            title="Keyboard shortcuts (?)"
-            aria-label="Keyboard shortcuts"
-          >
-            ?
-          </button>
-
-          <ThemeSwitch pref={pref} onChange={setPref} />
         </div>
-      </header>
-
-      {FULL_BLEED(path) ? (
-        <main className="flex-1 min-w-0 bg-steel-0">{children}</main>
-      ) : (
-        <main className="flex-1 min-w-0 px-6 lg:px-8 py-6">{children}</main>
-      )}
-
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onThemeChange={setPref} />
+      </aside>
+      <div className="min-w-0">
+        <header className="app-bar">
+          <button className="icon-button sidebar-toggle" aria-label="Toggle sidebar" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}><Icon name="panel" /></button>
+          <span className="crumb">Spark history</span>
+          {current && <Link to={current.to} className="font-semibold">{current.label}</Link>}
+          <button className="jump" onClick={() => setPaletteOpen(true)} aria-label="Open command palette">
+            <Icon name="search" size={15} /><span>Jump to…</span><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
+          </button>
+          <ThemeSwitch pref={pref} onChange={setPref} />
+        </header>
+        <main id="content" tabIndex={-1} className={FULL_BLEED(path) ? "" : "page-body"}>{children}</main>
+      </div>
+      {paletteOpen && <CommandPalette open onClose={() => setPaletteOpen(false)} onThemeChange={setPref} />}
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );

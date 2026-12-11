@@ -41,7 +41,7 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: numbe
   }, [...deps, tick]);
 
   useEffect(() => {
-    if (!pollMs) return;
+    if (!pollMs || loading) return;
     const t = setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) {
         setTick((x) => x + 1);
@@ -61,7 +61,7 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], pollMs?: numbe
         document.removeEventListener("visibilitychange", onVis);
       }
     };
-  }, [pollMs]);
+  }, [pollMs, loading]);
 
   return {
     data,

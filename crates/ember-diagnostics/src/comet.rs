@@ -167,7 +167,8 @@ pub fn analyze(store: &AppStore) -> CometReport {
     let mut executions = vec![];
 
     // reason -> (category, count, exec_ids, operators)
-    let mut reason_agg: BTreeMap<String, (&'static str, usize, BTreeSet<i64>, BTreeSet<String>)> = BTreeMap::new();
+    type ReasonStats = (&'static str, usize, BTreeSet<i64>, BTreeSet<String>);
+    let mut reason_agg: BTreeMap<String, ReasonStats> = BTreeMap::new();
     // jvm operator -> (count, time_ms, exec_ids, reasons)
     let mut jvm_op_agg: BTreeMap<String, (usize, f64, BTreeSet<i64>, BTreeSet<String>)> = BTreeMap::new();
 
@@ -495,18 +496,17 @@ fn infer_op_from_reason(reason: &str) -> Option<String> {
 /// Extract a Spark physical operator name from a tree-formatted plan line,
 /// e.g. `+- *(2) HashAggregate(keys=...)` -> `HashAggregate`.
 fn extract_op_name(line: &str) -> Option<String> {
-    let mut s = line.trim_start_matches(|c: char| matches!(c, '|' | '+' | ':' | '-' | ' '));
+    let mut s = line.trim_start_matches(['|', '+', ':', '-', ' ']);
     // Skip `*(N) ` WholeStageCodegen prefix or `(12) ` node id prefix
     if let Some(rest) = s.strip_prefix("*(") {
         if let Some(end) = rest.find(')') {
             s = rest[end + 1..].trim_start();
         }
-    } else if let Some(rest) = s.strip_prefix('(') {
-        if let Some(end) = rest.find(')')
-            && rest[..end].chars().all(|c| c.is_ascii_digit())
-        {
-            s = rest[end + 1..].trim_start();
-        }
+    } else if let Some(rest) = s.strip_prefix('(')
+        && let Some(end) = rest.find(')')
+        && rest[..end].chars().all(|c| c.is_ascii_digit())
+    {
+        s = rest[end + 1..].trim_start();
     }
     if s.is_empty() || s.starts_with("==") || s.starts_with('-') {
         return None;

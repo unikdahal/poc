@@ -250,11 +250,12 @@ export class ApiError extends Error {
 }
 
 const CACHE_TTL_MS = 4_000;
-const CACHE_MAX = 80;
+const CACHE_MAX = 32;
 const respCache = new Map<string, { ts: number; data: unknown }>();
 const inflight = new Map<string, Promise<unknown>>();
 
-const TIMELINE_CACHE_MAX = 4;
+const TIMELINE_CACHE_MAX = 2;
+const TIMELINE_BUDGET = 32 * 1024 * 1024;
 const timelineCache = new Map<string, { ts: number; data: TimelineData }>();
 const timelineInflight = new Map<string, Promise<TimelineData>>();
 
@@ -288,6 +289,11 @@ async function get<T>(url: string): Promise<T> {
       throw new ApiError(r.status, msg);
     }
     const data = (await r.json()) as T;
+    // Keep large result sets in the active view only.
+    if (Number(r.headers.get("content-length")) > 1024 * 1024 || (Array.isArray(data) && data.length > 1000)) return data;
+    for (const [url, entry] of respCache) {
+      if (Date.now() - entry.ts >= CACHE_TTL_MS) respCache.delete(url);
+    }
     if (respCache.size >= CACHE_MAX) {
       const oldest = respCache.keys().next().value;
       if (oldest != null) respCache.delete(oldest);
@@ -308,9 +314,9 @@ export function appBase(id: string, attempt?: string | null) {
 
 export const api = {
   status: () => get<Record<string, unknown>>("/v2/status"),
-  runs: (q = "", severity = "", from: number | null = null, to: number | null = null) =>
+  runs: (q = "", severity = "", from: number | null = null, to: number | null = null, limit = 500) =>
     get<RunRow[]>(
-      `/v2/apps?q=${encodeURIComponent(q)}&severity=${encodeURIComponent(severity)}${from != null ? `&from=${from}` : ""}${to != null ? `&to=${to}` : ""}`,
+      `/v2/apps?limit=${limit}&q=${encodeURIComponent(q)}&severity=${encodeURIComponent(severity)}${from != null ? `&from=${from}` : ""}${to != null ? `&to=${to}` : ""}`,
     ),
   /** Local days (midnight, epoch ms) on which applications started, with counts. */
   runDays: () => get<{ day: number; runs: number }[]>(`/v2/app-days?tzOffsetMin=${new Date().getTimezoneOffset()}`),
@@ -354,9 +360,15 @@ export const api = {
       const r = await fetch(key);
       if (!r.ok) throw new ApiError(r.status, await r.text());
       const decoded = decodeTimeline(await r.arrayBuffer());
-      if (timelineCache.size >= TIMELINE_CACHE_MAX) {
-        const oldest = timelineCache.keys().next().value;
-        if (oldest != null) timelineCache.delete(oldest);
+      // All six typed arrays share one ArrayBuffer. Count it exactly once.
+      timelineCache.delete(key);
+      let size = decoded.taskId.buffer.byteLength;
+      if (size > TIMELINE_BUDGET) return decoded;
+      for (const entry of timelineCache.values()) size += entry.data.taskId.buffer.byteLength;
+      for (const [url, entry] of timelineCache) {
+        if (timelineCache.size < TIMELINE_CACHE_MAX && size <= TIMELINE_BUDGET) break;
+        size -= entry.data.taskId.buffer.byteLength;
+        timelineCache.delete(url);
       }
       timelineCache.set(key, { ts: Date.now(), data: decoded });
       return decoded;

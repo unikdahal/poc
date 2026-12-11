@@ -34,8 +34,8 @@ export function CommandPalette({
     setTimeout(() => inputRef.current?.focus(), 10);
     let live = true;
     api
-      .runs("", "", null, null)
-      .then((r) => live && setRuns(r.slice(0, 60)))
+      .runs("", "", null, null, 60)
+      .then((r) => live && setRuns(r))
       .catch(() => {});
     return () => {
       live = false;
@@ -50,7 +50,8 @@ export function CommandPalette({
     const navItems: PaletteItem[] = [
       { id: "nav-queries", group: "Navigation", title: "Query History", subtitle: "Browse all SQL statements across engines", badge: "g q", run: go("/") },
       { id: "nav-engines", group: "Navigation", title: "Engines & Runs", subtitle: "All Spark applications, costs, and findings", badge: "g e", run: go("/engines") },
-      { id: "nav-tables", group: "Navigation", title: "Tables & Pipelines", subtitle: "Lakehouse lineage and table run history", badge: "g t", run: go("/tables") },
+      { id: "nav-tables", group: "Navigation", title: "Tables", subtitle: "Lakehouse lineage and table run history", badge: "g t", run: go("/tables") },
+      { id: "nav-pipelines", group: "Navigation", title: "Pipelines", subtitle: "Explore recurring workloads", badge: "g p", run: go("/pipelines") },
       { id: "nav-compare", group: "Navigation", title: "Compare Runs", subtitle: "Diff configs, metrics, plans, and stages", badge: "g c", run: go("/compare") },
       { id: "nav-sql", group: "Navigation", title: "SQL Analytics Console", subtitle: "Query the Parquet warehouse with DataFusion", badge: "g s", run: go("/query") },
 

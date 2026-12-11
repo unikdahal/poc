@@ -2,18 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getStatement, SearchUnavailable, searchQueries, statementPath, type QueryDetail, type QueryRow, type QuerySearch } from "../queries";
 import { bytes, count, errorParts, ms, tableName, usd } from "../format";
 import { navigate } from "../router";
-import { appBase, clearApiCache } from "../api";
-import { CopyButton } from "../components/ui";
+import { appBase } from "../api";
+import { Icon } from "../components/Icon";
+import { CopyButton, Link } from "../components/ui";
 import { SqlHighlight } from "../components/SqlHighlight";
 import { clampWindow, makePresetWindow, MAX_WINDOW_MS, TimeWindowPicker, type TimeWindow } from "../components/TimeWindowPicker";
 
-function hhmm(t: number) {
-  return new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
-function clock(t: number) {
-  return new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-}
+const timeFormat = (seconds: boolean) => new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit", minute: "2-digit", second: seconds ? "2-digit" : undefined, hourCycle: "h23",
+});
+const hhmm = timeFormat(false).format;
+const clock = timeFormat(true).format;
 
 const STATE_LABEL: Record<string, string> = { FINISHED: "Succeeded", FAILED: "Failed", RUNNING: "Running", CANCELED: "Cancelled", INCOMPLETE: "Incomplete" };
 
@@ -111,12 +110,12 @@ function WindowHistogram({
               {hoveredBad > 0 && <span className="text-fail ml-1.5">({count(hoveredBad)} failed)</span>}
             </span>
           ) : (
-            <span>Query volume across slot · drag to zoom in</span>
+            <span>Drag to zoom</span>
           )}
         </span>
         <span className="flex items-center gap-3">
           <span className="inline-flex items-center gap-1">
-            <span className="w-2 h-2 rounded-[2px] bg-cool/75" /> Succeeded
+            <span className="w-2 h-2 rounded-[2px] bg-cool/75" /> Other
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="w-2 h-2 rounded-[2px] bg-fail" /> Failed
@@ -127,20 +126,21 @@ function WindowHistogram({
         ref={ref}
         viewBox={`0 0 ${W} ${H + 16}`}
         preserveAspectRatio="none"
-        className="w-full h-[68px] cursor-crosshair"
+        className="w-full h-[72px] cursor-crosshair touch-pan-y"
         role="img"
         aria-label="Statements per time bucket; drag to zoom into a narrower slot"
-        onMouseDown={(e) => {
+        onPointerDown={(e) => {
+          e.currentTarget.setPointerCapture(e.pointerId);
           const t = tAt(e.clientX);
           setDrag([t, t]);
         }}
-        onMouseMove={(e) => {
+        onPointerMove={(e) => {
           const t = tAt(e.clientX);
           if (drag) setDrag([drag[0], t]);
           const idx = Math.min(bins - 1, Math.max(0, Math.floor((t - from) / binMs)));
           setHoverIdx(ok.length > 0 ? idx : null);
         }}
-        onMouseUp={() => {
+        onPointerUp={() => {
           if (drag) {
             const a = Math.min(...drag);
             const b = Math.max(...drag);
@@ -148,7 +148,8 @@ function WindowHistogram({
           }
           setDrag(null);
         }}
-        onMouseLeave={() => {
+        onPointerCancel={() => setDrag(null)}
+        onPointerLeave={() => {
           setDrag(null);
           setHoverIdx(null);
         }}
@@ -223,15 +224,15 @@ function Detail({
   onFilterEngine: (appId: string) => void;
   onFilterFp: (fp: string) => void;
 }) {
+  const [loadError, setLoadError] = useState(false);
   const [full, setFull] = useState<QueryDetail | null>(null);
   useEffect(() => {
-    let live = true;
-    setFull(null);
-    getStatement(row, false).then((d) => live && setFull(d), () => {});
-    return () => {
-      live = false;
-    };
-  }, [row]);
+    const controller = new AbortController();
+    getStatement(row, false, controller.signal).then(setFull, () => {
+      if (!controller.signal.aborted) setLoadError(true);
+    });
+    return () => controller.abort();
+  }, [row.appId, row.attemptId, row.key]);
   const sql = full?.sql ?? row.sqlHead;
   const stats: [string, string][] = [
     ["Started", clock(row.submitted)],
@@ -247,7 +248,7 @@ function Detail({
   ];
   const profile = `/queries/${statementPath(row)}`;
   return (
-    <aside aria-label="Selected statement" className="w-[480px] shrink-0 border-l border-steel-2 bg-steel-0 overflow-y-auto shadow-xl">
+    <aside aria-label="Selected statement" className="statement-panel">
       <div className="px-5 pt-4 pb-3 border-b border-steel-2 flex items-start gap-3 sticky top-0 bg-steel-0/95 backdrop-blur-sm z-10">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 text-[13px]">
@@ -307,10 +308,11 @@ function Detail({
       <div className="px-5 pt-4">
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-mist">SQL Statement</span>
-          <CopyButton text={sql} label="Copy SQL" copiedLabel="Copied SQL" />
+          {full && <CopyButton text={sql} label="Copy SQL" copiedLabel="Copied SQL" />}
         </div>
         <pre className="text-[12px] leading-[1.6] bg-steel-1 border border-steel-2 rounded-lg p-3 whitespace-pre-wrap break-words max-h-[300px] overflow-auto">
           <SqlHighlight sql={sql} />
+          {!full && <span className="block text-mist">{loadError ? "Full SQL unavailable. Showing preview." : "Loading full SQL…"}</span>}
         </pre>
       </div>
 
@@ -389,6 +391,107 @@ function initWindow(p0: URLSearchParams): TimeWindow {
   return makePresetWindow(6 * 60 * 60_000);
 }
 
+const identity = (row: QueryRow) => statementPath(row);
+
+function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
+  rows: QueryRow[];
+  selected: QueryRow | null;
+  onSelect: (row: QueryRow | null) => void;
+  compact: boolean;
+  onEngine: (id: string) => void;
+}) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const [bounds, setBounds] = useState({ top: 0, height: 640 });
+  const height = compact ? 36 : 54;
+  const max = useMemo(() => rows.reduce((m, r) => Math.max(m, r.durationMs ?? 0), 1), [rows]);
+  const selectedId = selected && identity(selected);
+  useEffect(() => {
+    const el = viewport.current!;
+    const measure = () => setBounds({ top: el.scrollTop, height: el.clientHeight });
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const index = selectedId ? rows.findIndex((r) => identity(r) === selectedId) : -1;
+  useEffect(() => {
+    const el = viewport.current!;
+    if (index < 0) return;
+    const top = index * height;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (top + height > el.scrollTop + el.clientHeight - 36) el.scrollTop = top + height - el.clientHeight + 36;
+  }, [index, height]);
+
+  const start = Math.min(rows.length, Math.max(0, Math.floor(bounds.top / height) - 5));
+  const end = Math.min(rows.length, start + Math.ceil(bounds.height / height) + 11);
+  return (
+    <div ref={viewport} className="result-scroll" onScroll={(e) => {
+      const top = e.currentTarget.scrollTop;
+      if (Math.abs(bounds.top - top) >= height) setBounds({ ...bounds, top });
+    }}>
+      <table className="result-table" aria-label="Queries" aria-rowcount={rows.length + 1}>
+        <thead><tr>
+          <th style={{ width: 110 }}>Status</th><th>Statement</th><th style={{ width: "12%" }}>User</th>
+          <th style={{ width: 102 }}>Submitted</th><th className="right" style={{ width: 126 }}>Duration</th>
+          <th className="right" style={{ width: 105 }}>Read</th><th style={{ width: 130 }}>Engine</th>
+          <th style={{ width: 44 }} aria-label="Profile" />
+        </tr></thead>
+        <tbody>
+          {start > 0 && <tr aria-hidden><td colSpan={8} style={{ height: start * height }} /></tr>}
+          {rows.slice(start, end).map((row, i) => {
+            const id = identity(row);
+            const active = selectedId === id;
+            const duration = row.durationMs;
+            const user = row.user ?? row.sparkUser;
+            return (
+              <tr key={id} aria-rowindex={start + i + 2} aria-selected={active} style={{ height }}
+                onClick={() => onSelect(active ? null : row)} onDoubleClick={() => navigate(`/queries/${id}`)}>
+                <td><span className="result-badge" data-state={row.state}>
+                  <Icon name={row.state === "FINISHED" ? "check" : row.state === "RUNNING" ? "running" : "failed"} size={13} />
+                  {STATE_LABEL[row.state] ?? row.state}
+                </span></td>
+                <td><button className="sql-preview" title="Inspect statement" aria-expanded={active}>
+                  <SqlLines sql={row.sqlHead} snippet={row.snippet} />
+                  {!compact && row.error && <span className="block truncate text-fail text-xs">{errorParts(row.error).summary}</span>}
+                </button></td>
+                <td title={user}>{user}</td>
+                <td className="text-mist" title={new Date(row.submitted).toLocaleString()}>{clock(row.submitted)}</td>
+                <td className="right">{duration == null ? "—" : <span className="duration-cell">
+                  <i style={{ width: 3 + 34 * Math.sqrt(Math.max(0, duration) / max), background: durationColor(duration, max) }} />{ms(duration)}
+                </span>}</td>
+                <td className="right">{bytes(row.inputBytes)}{!compact && row.spillBytes > 0 && <small>{bytes(row.spillBytes)} spill</small>}</td>
+                <td><button className="engine-filter" title={`Filter to ${row.appId}`} onClick={(e) => {
+                  e.stopPropagation();
+                  onEngine(row.appId);
+                }}>{engineLabel(row.appId)}</button></td>
+                <td onClick={(e) => e.stopPropagation()}><Link className="icon-button" to={`/queries/${id}`} title="Open query profile and DAG"><Icon name="arrow" /></Link></td>
+              </tr>
+            );
+          })}
+          {end < rows.length && <tr aria-hidden><td colSpan={8} style={{ height: (rows.length - end) * height }} /></tr>}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function exportRows(rows: QueryRow[], from: number) {
+  const fields = ["submitted_iso", "state", "app_id", "user", "duration_ms", "input_bytes", "shuffle_read_bytes", "spill_bytes", "tasks", "failed_tasks", "cost_usd", "sql_preview"];
+  const quote = (v: unknown) => {
+    const text = String(v ?? "");
+    const safe = typeof v === "string" && /^\s*[=+@-]/.test(text) ? "'" + text : text;
+    return '"' + safe.replace(/"/g, '""') + '"';
+  };
+  const lines = rows.map((r) => [
+    new Date(r.submitted).toISOString(), r.state, r.appId, r.user ?? r.sparkUser, r.durationMs, r.inputBytes,
+    r.shuffleReadBytes, r.spillBytes, r.tasks, r.failedTasks, r.costUsd, r.sqlHead,
+  ].map(quote).join(","));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([[fields.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" }));
+  a.download = `ember-queries-${from}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 export function QueryHistoryPage({ search }: { search: string }) {
   const p0 = new URLSearchParams(search);
   const [windowState, setWindowState] = useState<TimeWindow>(() => initWindow(p0));
@@ -406,6 +509,11 @@ export function QueryHistoryPage({ search }: { search: string }) {
   const [res, setRes] = useState<QuerySearch | null>(null);
   const [err, setErr] = useState<Error | null>(null);
   const [sel, setSel] = useState<QueryRow | null>(null);
+
+  const [compact, setCompact] = useState(false);
+  const [limit, setLimit] = useState(200);
+  const [busy, setBusy] = useState(false);
+  const [showChart, setShowChart] = useState(true);
 
   // Effective [from, to) — strictly <= 24h; if rolling preset, slides forward on every tick
   const { from, to } = useMemo(() => {
@@ -426,7 +534,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
 
   // Live auto-refresh every 5s when anchored to a rolling window (pauses when tab is hidden)
   useEffect(() => {
-    if (!liveTail || windowState.presetMs == null) return;
+    if (!liveTail || busy || windowState.presetMs == null) return;
     const id = setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) setTick((n) => n + 1);
     }, 5000);
@@ -438,19 +546,22 @@ export function QueryHistoryPage({ search }: { search: string }) {
       clearInterval(id);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
     };
-  }, [liveTail, windowState.presetMs]);
+  }, [liveTail, windowState.presetMs, busy]);
 
   // Fetch statement stream + histogram in one request
   useEffect(() => {
-    let live = true;
-    searchQueries({ from, to, q, user, app, state, minDurationMs: minDur, sort, fp })
+    const controller = new AbortController();
+    setBusy(true);
+    searchQueries({ from, to, q, user, app, state, minDurationMs: minDur, sort, fp, limit }, controller.signal)
       .then((r) => {
-        if (!live) return;
+        if (controller.signal.aborted) return;
         setRes(r);
+        setSel((old) => old && (r.hits.find((h) => identity(h) === identity(old)) ?? null));
         setErr(null);
         setLastUpdated(Date.now());
       })
-      .catch((e) => live && setErr(e instanceof Error ? e : new Error(String(e))));
+      .catch((e) => !controller.signal.aborted && setErr(e instanceof Error ? e : new Error(String(e))))
+      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
     const u = new URLSearchParams({
       ...(windowState.presetMs != null ? { win: String(windowState.presetMs) } : { from: String(Math.round(from)), to: String(Math.round(to)) }),
       ...(q && { q }),
@@ -461,16 +572,17 @@ export function QueryHistoryPage({ search }: { search: string }) {
       ...(sort !== "start" && { sort }),
       ...(fp && { fp }),
     });
-    history.replaceState(null, "", `/?${u}`);
+    history.replaceState(null, "", `${location.pathname}?${u}`);
     return () => {
-      live = false;
+      controller.abort();
     };
-  }, [from, to, q, user, app, state, minDur, sort, fp, windowState.presetMs]);
+  }, [from, to, q, user, app, state, minDur, sort, fp, windowState.presetMs, tick, limit]);
 
   // keyboard: / to search, j/k to move, Enter to open profile, Esc to close
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || document.querySelector('[aria-modal="true"]')) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
         if (e.key === "Escape") (e.target as HTMLElement).blur();
         return;
@@ -480,32 +592,18 @@ export function QueryHistoryPage({ search }: { search: string }) {
         inputRef.current?.focus();
       } else if (e.key === "Escape") {
         setSel(null);
-      } else if (e.key === "Enter" && sel) {
+      } else if (e.key === "Enter" && sel && !(e.target instanceof HTMLButtonElement || e.target instanceof HTMLAnchorElement)) {
         navigate(`/queries/${statementPath(sel)}`);
       } else if ((e.key === "j" || e.key === "k") && res?.hits.length) {
         e.preventDefault();
-        const i = sel ? res.hits.findIndex((h) => h.key === sel.key && h.appId === sel.appId) : -1;
+        const i = sel ? res.hits.findIndex((h) => identity(h) === identity(sel)) : -1;
         const n = e.key === "j" ? Math.min(res.hits.length - 1, i + 1) : Math.max(0, i - 1);
         setSel(res.hits[n]);
-        requestAnimationFrame(() => {
-          document.querySelector('[data-selected-query="true"]')?.scrollIntoView({ block: "nearest" });
-        });
       }
     };
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
   }, [res, sel]);
-
-  const maxDur = Math.max(1, ...(res?.hits ?? []).map((h) => h.durationMs ?? 0));
-
-  const stateCounts = useMemo(() => {
-    const m = new Map<string, number>(res?.facets.states ?? []);
-    return {
-      running: m.get("RUNNING") ?? 0,
-      failed: m.get("FAILED") ?? 0,
-      finished: m.get("FINISHED") ?? 0,
-    };
-  }, [res]);
 
   const telemetry = useMemo(() => {
     const hits = res?.hits ?? [];
@@ -515,382 +613,126 @@ export function QueryHistoryPage({ search }: { search: string }) {
       .sort((a, b) => a - b);
     const p50 = durs.length ? durs[Math.floor(durs.length * 0.5)] : null;
     const p95 = durs.length ? durs[Math.min(durs.length - 1, Math.floor(durs.length * 0.95))] : null;
-    let totalRead = 0;
-    let totalSpill = 0;
-    for (const h of hits) {
-      totalRead += h.inputBytes ?? 0;
-      totalSpill += h.spillBytes ?? 0;
-    }
-    const mins = Math.max(1, (to - from) / 60_000);
-    const qpm = res ? res.inRange / mins : 0;
-    return { p50, p95, totalRead, totalSpill, qpm };
-  }, [res, from, to]);
+    const totalSpill = hits.reduce((sum, h) => sum + h.spillBytes, 0);
+    return { p50, p95, totalSpill };
+  }, [res]);
+
+  const filtered = Boolean(typed || user || app || state || fp || minDur);
+  const clear = () => {
+    setQ(""); setTyped(""); setUser(""); setApp(""); setState(""); setFp(""); setMinDur(0); setSel(null);
+  };
+  const tabs = [
+    ["", "All queries"], ["RUNNING", "Running"], ["FAILED", "Failed"], ["FINISHED", "Succeeded"],
+  ];
+  const counts = new Map(res?.facets.states);
+  const filterKey = JSON.stringify([q, user, app, state, minDur, sort, fp, windowState]);
+  useEffect(() => setSel(null), [filterKey]);
 
   return (
-    <div className="flex h-[calc(100vh-54px)]">
-      <div className="flex-1 min-w-0 flex flex-col">
-        <div className="px-6 pt-4 pb-3 border-b border-steel-2 bg-steel-0">
-          <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <h1 className="text-[21px] font-semibold tracking-tight">Live Query Stream</h1>
-              <TimeWindowPicker
-                value={{ from, to, presetMs: windowState.presetMs }}
-                onChange={(next) => {
-                  setWindowState(next);
-                  setLiveTail(next.presetMs != null);
-                }}
-              />
-            </div>
-
-            <div className="flex items-center gap-2 text-[12px]">
-              {windowState.presetMs != null && (
-                <button
-                  type="button"
-                  onClick={() => setLiveTail((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-medium transition-colors ${
-                    liveTail
-                      ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                      : "border-steel-2 bg-steel-1 text-mist hover:text-ink"
-                  }`}
-                  title="Auto-refresh every 5 seconds"
-                >
-                  <span className={`w-1.5 h-1.5 rounded-full ${liveTail ? "bg-emerald-500 animate-pulse" : "bg-mist"}`} />
-                  {liveTail ? "Live · 5s" : "Paused"}
-                </button>
-              )}
-              {res && res.hits.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-                    const header = ["submitted_iso", "state", "app_id", "user", "duration_ms", "input_bytes", "shuffle_read_bytes", "spill_bytes", "tasks", "failed_tasks", "cost_usd", "sql"];
-                    const lines = [
-                      header.join(","),
-                      ...res.hits.map((h) =>
-                        [
-                          new Date(h.submitted).toISOString(),
-                          h.state,
-                          h.appId,
-                          h.user ?? h.sparkUser,
-                          h.durationMs ?? "",
-                          h.inputBytes,
-                          h.shuffleReadBytes,
-                          h.spillBytes,
-                          h.tasks,
-                          h.failedTasks,
-                          h.costUsd,
-                          (h.sqlHead ?? '').replace(/\s+/g, " ").slice(0, 500),
-                        ]
-                          .map(esc)
-                          .join(","),
-                      ),
-                    ];
-                    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `ember-queries-${new Date(from).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.csv`;
-                    document.body.appendChild(a);
-                    a.click();
-                    a.remove();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="px-2.5 py-1 rounded-lg border border-steel-2 bg-steel-1 text-mist hover:text-ink"
-                  title="Export visible queries in this 24h slot as CSV"
-                >
-                  CSV ↓
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  clearApiCache();
-                  setTick((n) => n + 1);
-                }}
-                className="px-2.5 py-1 rounded-lg border border-steel-2 bg-steel-1 text-mist hover:text-ink"
-                title="Force refresh now"
-              >
-                ↻
-              </button>
-              {lastUpdated && <span className="text-[11.5px] text-mist num hidden sm:inline">{clock(lastUpdated)}</span>}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* SQL search */}
-            <div className="relative flex-1 min-w-[260px]">
-              <input
-                ref={inputRef}
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
-                placeholder="Search SQL text, table, or keyword…"
-                aria-label="Search SQL text"
-                className="w-full h-8 pl-3 pr-10 rounded-lg border border-steel-3 bg-steel-0 code text-[12.5px] placeholder:font-sans placeholder:text-mist/80 focus:border-cool focus:outline-none"
-              />
-              <kbd className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] text-mist border border-steel-2 rounded px-1.5 py-0.5 bg-steel-1">/</kbd>
-            </div>
-
-            {/* Engine filter */}
-            <select
-              aria-label="Engine"
-              value={app}
-              onChange={(e) => setApp(e.target.value)}
-              className={`h-8 rounded-lg border px-2.5 text-[12.5px] max-w-[210px] ${
-                app ? "border-cool bg-[var(--color-tint-cool)] text-ink font-medium" : "border-steel-3 bg-steel-0"
-              }`}
-            >
-              <option value="">All engines</option>
-              {app && !(res?.facets.engines ?? []).some(([e]) => e === app) && <option value={app}>{engineLabel(app)}</option>}
-              {(res?.facets.engines ?? []).map(([e, n]) => (
-                <option key={e} value={e}>
-                  {engineLabel(e)} ({n})
-                </option>
-              ))}
-            </select>
-
-            <select aria-label="User" value={user} onChange={(e) => setUser(e.target.value)} className="h-8 rounded-lg border border-steel-3 bg-steel-0 px-2.5 text-[12.5px]">
-              <option value="">All users</option>
-              {(res?.facets.users ?? []).map(([u, n]) => (
-                <option key={u} value={u}>
-                  {u} ({n})
-                </option>
-              ))}
-            </select>
-
-            <select aria-label="Duration" value={minDur} onChange={(e) => setMinDur(Number(e.target.value))} className="h-8 rounded-lg border border-steel-3 bg-steel-0 px-2.5 text-[12.5px]">
-              {DURATIONS.map(([l, v]) => (
-                <option key={v} value={v}>
-                  {l}
-                </option>
-              ))}
-            </select>
-
-            {fp && (
-              <span className="h-8 inline-flex items-center gap-1.5 pl-2.5 pr-1.5 rounded-lg bg-[var(--color-tint-cool)] text-cool text-[12px] font-medium">
-                Same query template
-                <button className="text-cool/70 hover:text-cool px-1" aria-label="Show all queries" onClick={() => setFp("")}>
-                  ✕
-                </button>
-              </span>
-            )}
-          </div>
-
-          <div className="mt-2.5">
-            <WindowHistogram
-              from={from}
-              to={to}
-              hist={res?.histogram ?? null}
-              onZoom={(a, b) => {
-                const c = clampWindow(a, b);
-                setWindowState({ from: c.from, to: c.to, presetMs: null });
-                setLiveTail(false);
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Status quick-filter & live telemetry ribbon */}
-        <div className="px-6 py-2 flex flex-wrap items-center gap-3 text-[12px] border-b border-steel-2 bg-steel-1">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setState("")}
-              className={`px-2.5 py-0.5 rounded-full border transition-colors ${
-                state === "" ? "border-ink bg-steel-2 text-ink font-medium" : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
-              }`}
-            >
-              All{res ? ` (${count(res.inRange)})` : ""}
+    <div className="explorer">
+      <div className="explorer-title">
+        <h1>Query history</h1>
+        <div className="flex items-center gap-2">
+          {lastUpdated && <span className="last-refresh">Updated {clock(lastUpdated)}</span>}
+          {windowState.presetMs != null && (
+            <button className="control live" aria-pressed={liveTail} onClick={() => setLiveTail(!liveTail)}
+              title={liveTail ? "Pause automatic refresh" : "Resume automatic refresh"}>
+              <Icon name={liveTail ? "pause" : "play"} size={14} />{liveTail ? "Live · 5s" : "Paused"}
             </button>
-            <button
-              type="button"
-              onClick={() => setState(state === "RUNNING" ? "" : "RUNNING")}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border transition-colors ${
-                state === "RUNNING"
-                  ? "border-run bg-[var(--color-tint-cool)] text-run font-medium"
-                  : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
-              }`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full bg-run ${stateCounts.running > 0 ? "animate-pulse" : ""}`} />
-              Running ({count(stateCounts.running)})
-            </button>
-            <button
-              type="button"
-              onClick={() => setState(state === "FAILED" ? "" : "FAILED")}
-              className={`px-2.5 py-0.5 rounded-full border transition-colors ${
-                state === "FAILED"
-                  ? "border-fail bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)] font-medium"
-                  : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
-              }`}
-            >
-              Failed ({count(stateCounts.failed)})
-            </button>
-            <button
-              type="button"
-              onClick={() => setMinDur(minDur === 10_000 ? 0 : 10_000)}
-              className={`px-2.5 py-0.5 rounded-full border transition-colors ${
-                minDur >= 10_000
-                  ? "border-[var(--color-heat-2)] bg-[var(--color-tint-heat)] text-[var(--color-heat-3)] font-medium"
-                  : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
-              }`}
-            >
-              Slow &gt;10s
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 num text-mist">
-            {res ? (
-              <>
-                <span>
-                  <strong className="text-ink font-medium">{count(res.matched)}</strong> shown ({res.elapsedMs < 1 ? "<1" : Math.round(res.elapsedMs)} ms)
-                </span>
-                {telemetry.qpm >= 0.1 && <span className="hidden lg:inline">{telemetry.qpm.toFixed(1)} q/min</span>}
-                {telemetry.p50 != null && (
-                  <span className="hidden xl:inline">
-                    p50 <strong className="text-ink font-medium">{ms(telemetry.p50)}</strong> · p95 <strong className="text-ink font-medium">{ms(telemetry.p95!)}</strong>
-                  </span>
-                )}
-                {telemetry.totalRead > 0 && <span className="hidden 2xl:inline">Read {bytes(telemetry.totalRead)}</span>}
-                {telemetry.totalSpill > 0 && <span className="text-[var(--color-heat-3)] font-medium">Spill {bytes(telemetry.totalSpill)}</span>}
-                {res.sample && <span className="px-1.5 py-0.5 rounded bg-[var(--color-tint-mark)] text-[var(--color-ink-mark)] text-[11px]">Sample</span>}
-              </>
-            ) : (
-              <span>Searching…</span>
-            )}
-          </div>
-
-          <label className="ml-auto flex items-center gap-1.5 text-mist">
-            Sort
-            <select value={sort} onChange={(e) => setSort(e.target.value)} className="bg-steel-0 border border-steel-2 rounded-md px-2 py-0.5 text-ink">
-              <option value="start">Newest first</option>
-              <option value="oldest">Oldest first</option>
-              <option value="duration">Longest</option>
-              <option value="input">Most data read</option>
-              <option value="cpu">Most CPU</option>
-              <option value="cost">Highest cost</option>
-            </select>
-          </label>
-        </div>
-
-        {err instanceof SearchUnavailable ? (
-          <div className="px-6 py-12 max-w-xl">
-            <h2 className="text-[16px] font-medium mb-1">Query history isn't available</h2>
-            <p className="text-mist">
-              {err.message} Statement search needs indexing turned on (<span className="code text-[12.5px]">ember.index.enabled=true</span>, the default).
-            </p>
-          </div>
-        ) : (
-          err && <div className="px-6 py-3 text-fail">{err.message}</div>
-        )}
-
-        <div className="flex-1 overflow-auto">
-          <table className="w-full text-[13px] border-collapse">
-            <thead className="sticky top-0 bg-steel-0 z-10">
-              <tr className="text-mist text-[11px] uppercase tracking-wider text-left border-b border-steel-2">
-                <th className="w-10 pl-6 py-2 font-medium" aria-label="Status" />
-                <th className="py-2 pr-5 font-medium">SQL Statement</th>
-                <th className="py-2 pr-4 font-medium">User</th>
-                <th className="py-2 pr-4 font-medium">Submitted</th>
-                <th className="py-2 pr-4 font-medium text-right">Duration</th>
-                <th className="py-2 pr-4 font-medium text-right">Read / Spill</th>
-                <th className="py-2 pr-6 font-medium">Engine</th>
-              </tr>
-            </thead>
-            <tbody>
-              {res?.hits.map((h) => {
-                const active = sel?.key === h.key && sel.appId === h.appId;
-                return (
-                  <tr
-                    key={h.appId + h.key}
-                    onClick={() => setSel(active ? null : h)}
-                    onDoubleClick={() => navigate(`/queries/${statementPath(h)}`)}
-                    aria-selected={active}
-                    data-selected-query={active ? "true" : undefined}
-                    className={`group border-b border-steel-2 cursor-pointer align-top transition-colors ${
-                      active ? "bg-[var(--color-tint-cool)]" : "hover:bg-steel-1"
-                    }`}
-                  >
-                    <td className="pl-6 pr-2 pt-[14px]">
-                      <StateDot state={h.state} />
-                    </td>
-                    <td className="py-2.5 pr-5 max-w-[660px] text-[12.5px] leading-[1.5] text-ink">
-                      <SqlLines sql={h.sqlHead} snippet={h.snippet} />
-                      {h.error && <div className="text-fail text-[11.5px] mt-1 truncate">{errorParts(h.error).summary}</div>}
-                    </td>
-                    <td className="py-2.5 pr-4 whitespace-nowrap text-[12.5px]">{h.user ?? <span className="text-mist">{h.sparkUser}</span>}</td>
-                    <td className="py-2.5 pr-4 whitespace-nowrap num text-mist text-[12.5px]">{clock(h.submitted)}</td>
-                    <td className="py-2.5 pr-4 text-right num whitespace-nowrap">
-                      {h.durationMs != null ? (
-                        <span className="inline-flex items-center gap-2 justify-end">
-                          <span className="h-1.5 rounded-full" style={{ width: 4 + 44 * Math.sqrt(h.durationMs / maxDur), background: durationColor(h.durationMs, maxDur) }} />
-                          <span className="font-medium">{ms(h.durationMs)}</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--color-tint-cool)] text-run text-[11.5px] font-semibold">
-                          <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />
-                          running
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-4 text-right num whitespace-nowrap text-[12.5px]">
-                      <div className="text-ink">{bytes(h.inputBytes)}</div>
-                      {h.spillBytes > 0 && <div className="text-[11px] text-[var(--color-heat-3)] font-medium">{bytes(h.spillBytes)} spill</div>}
-                    </td>
-                    <td className="py-2.5 pr-6 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setApp(app === h.appId ? "" : h.appId)}
-                          title={`Filter to engine ${h.appId}`}
-                          className={`code text-[11.5px] px-2 py-0.5 rounded-md border transition-colors ${
-                            app === h.appId
-                              ? "border-cool bg-[var(--color-tint-cool)] text-cool font-medium"
-                              : "border-steel-2 bg-steel-1 text-mist hover:text-ink"
-                          }`}
-                        >
-                          {engineLabel(h.appId)}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/queries/${statementPath(h)}`)}
-                          className="opacity-0 group-hover:opacity-100 px-1.5 py-0.5 rounded bg-ink text-steel-0 text-[11px] font-medium transition-opacity"
-                          title="Open full Query Profile & DAG"
-                        >
-                          DAG →
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {res && res.hits.length === 0 && (
-            <div className="px-6 py-16 max-w-xl">
-              <h2 className="text-[16px] font-medium mb-1">No statements in this time slot</h2>
-              <p className="text-mist text-[13.5px]">
-                Nothing between {clock(from)} and {clock(to)} matches these filters. Use ‹ / › to step across 24h slots or clear a filter.
-              </p>
-            </div>
           )}
-          {res && res.matched > res.hits.length && (
-            <p className="px-6 py-4 text-mist text-[12.5px]">Showing the first {res.hits.length} of {count(res.matched)}. Narrow the time slot or add SQL keywords to see the rest.</p>
-          )}
+          <button className="control" title="Refresh queries" aria-label="Refresh queries" disabled={busy} onClick={() => setTick((n) => n + 1)}>
+            <Icon name="refresh" size={15} />
+          </button>
+          <button className="control export" title="Export loaded rows with SQL previews" disabled={!res?.hits.length} onClick={() => res && exportRows(res.hits, from)}>
+            <Icon name="download" size={15} />CSV
+          </button>
         </div>
       </div>
-      {sel && (
-        <Detail
-          row={sel}
-          onClose={() => setSel(null)}
-          onFilterEngine={(id) => {
-            setApp(id);
-            setSel(null);
-          }}
-          onFilterFp={(f) => {
-            setFp(f);
-            setSel(null);
-          }}
-        />
-      )}
+      <section className="activity card" aria-label="Query activity">
+        <div className="activity-bar">
+          <button className="flex items-center gap-2 font-semibold" onClick={() => setShowChart(!showChart)} aria-expanded={showChart}>
+            <Icon name="activity" />Activity <span className="text-mist text-xs">{showChart ? "−" : "+"}</span>
+          </button>
+          <TimeWindowPicker value={{ from, to, presetMs: windowState.presetMs }} onChange={(next) => {
+            setWindowState(next); setLiveTail(next.presetMs != null);
+          }} />
+        </div>
+        {showChart && <div className="activity-body">
+          <div className="activity-metrics">
+            <div><span>Matching queries</span><strong>{res ? count(res.matched) : "—"}</strong></div>
+            <div><span>Queries / min</span><strong>{res ? (res.matched * 60000 / (res.to - res.from)).toFixed(1) : "—"}</strong></div>
+          </div>
+          <WindowHistogram from={res?.from ?? from} to={res?.to ?? to} hist={res?.histogram ?? null} onZoom={(a, b) => {
+            const c = clampWindow(Math.round(a), Math.round(b));
+            setWindowState({ from: c.from, to: c.to, presetMs: null }); setLiveTail(false);
+          }} />
+        </div>}
+      </section>
+      <section className="results card" aria-label="Query results" aria-busy={busy}>
+        <div className="result-tabs">
+          {tabs.map(([key, name]) => (
+            <button key={key} aria-pressed={key === state} onClick={() => setState(key)}>
+              {key && <StateDot state={key} />}{name}
+              {res && <span className="tab-count" title="Before text, user and duration filters">
+                {count(key ? counts.get(key) ?? 0 : Array.from(counts.values()).reduce((sum, n) => sum + n, 0))}
+              </span>}
+            </button>
+          ))}
+          <button className="icon-button density" aria-pressed={compact} title="Compact rows" aria-label="Compact rows" onClick={() => setCompact(!compact)}><Icon name="density" /></button>
+        </div>
+        <div className="result-tools">
+          <label className="sql-search"><Icon name="search" size={16} />
+            <input ref={inputRef} value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="Search SQL, table or keyword" aria-label="Search SQL text" />
+            <kbd>/</kbd>
+          </label>
+          <select aria-label="Engine" value={app} onChange={(e) => setApp(e.target.value)}>
+            <option value="">All engines</option>
+            {app && !res?.facets.engines.some(([id]) => id === app) && <option value={app}>{engineLabel(app)}</option>}
+            {res?.facets.engines.map(([id, n]) => <option key={id} value={id}>{engineLabel(id)} ({n})</option>)}
+          </select>
+          <select aria-label="User" value={user} onChange={(e) => setUser(e.target.value)}>
+            <option value="">All users</option>
+            {user && !res?.facets.users.some(([id]) => id === user) && <option value={user}>{user}</option>}
+            {res?.facets.users.map(([id, n]) => <option key={id} value={id}>{id} ({n})</option>)}
+          </select>
+          <select aria-label="Duration" value={minDur} onChange={(e) => setMinDur(Number(e.target.value))}>
+            {DURATIONS.map(([label, n]) => <option key={n} value={n}>{label}</option>)}
+          </select>
+          <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value)}>
+            <option value="start">Newest first</option><option value="oldest">Oldest first</option>
+            <option value="duration">Longest</option><option value="input">Most read</option>
+            <option value="spill">Most spill</option><option value="cpu">Most CPU</option><option value="cost">Highest cost</option>
+          </select>
+          {fp && <button className="control" onClick={() => setFp("")}>Same template ×</button>}
+          {filtered && <button className="reset" onClick={clear}>Clear filters</button>}
+        </div>
+        {err && <div className="px-4 py-3 text-fail" role="alert">
+          {err instanceof SearchUnavailable && "Query history unavailable. "}{err.message}
+          {res && " Showing the last successful results."}
+        </div>}
+        {res?.hits.length ? (
+          <ResultGrid key={filterKey} rows={res.hits} selected={sel} onSelect={setSel} compact={compact} onEngine={(id) => setApp(app === id ? "" : id)} />
+        ) : !err && (
+          <div className="empty-queries">
+            {busy || !res ? <span role="status">Searching statements…</span> : <>
+              <Icon name="search" size={24} /><h2>No matching queries</h2>
+              <p>{filtered ? "Try removing a filter or changing the time range." : "Try a previous time window or browse the engines."}</p>
+              {filtered ? <button className="control" onClick={clear}>Clear filters</button> : <Link className="control" to="/engines">Browse engines <Icon name="arrow" size={14} /></Link>}
+            </>}
+          </div>
+        )}
+        {res && <footer className="result-footer">
+          <span>{count(res.hits.length)} of {count(res.matched)} matches · {Math.ceil(res.elapsedMs)} ms {res.sample && "· Sample"}</span>
+          <span className="footer-stats" title="Calculated from loaded rows">
+            {telemetry.p50 != null && `Loaded rows · p50 ${ms(telemetry.p50)} · p95 ${ms(telemetry.p95!)}`}
+            {telemetry.totalSpill > 0 && ` · ${bytes(telemetry.totalSpill)} spill`}
+          </span>
+          <label>Load <select aria-label="Result limit" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
+            {[200, 500, 1000, 5000].map((n) => <option key={n}>{n}</option>)}
+          </select></label>
+        </footer>}
+      </section>
+      {sel && <Detail key={identity(sel)} row={sel} onClose={() => setSel(null)} onFilterEngine={(v) => { setApp(v); setSel(null); }} onFilterFp={(v) => { setFp(v); setSel(null); }} />}
     </div>
   );
 }

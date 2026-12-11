@@ -80,9 +80,10 @@ export function TimeWindowPicker({
   const popRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (open) return;
     setDraftFrom(toLocalInput(value.from));
     setDraftTo(toLocalInput(value.to));
-  }, [value.from, value.to]);
+  }, [value.from, value.to, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -203,7 +204,7 @@ export function TimeWindowPicker({
 
       {/* Custom 24h-capped popover */}
       {open && (
-        <div className="absolute left-0 top-[calc(100%+6px)] z-40 w-[330px] rounded-xl border border-steel-3 bg-steel-0 shadow-xl p-4 space-y-3">
+        <div className="range-popup absolute left-0 top-[calc(100%+6px)] z-40 w-[330px] rounded-xl border border-steel-3 bg-steel-0 shadow-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-[12.5px] font-semibold">Custom time slot</span>
             <span className="px-2 py-0.5 rounded-full bg-[var(--color-tint-cool)] text-cool text-[10.5px] font-semibold">
@@ -211,7 +212,7 @@ export function TimeWindowPicker({
             </span>
           </div>
           <p className="text-[11.5px] text-mist leading-snug">
-            Searches are bounded to at most 24 hours between two slots to keep query indexing fast and low-memory.
+            Choose up to 24 hours in your local time zone.
           </p>
 
           <div className="space-y-2 text-[12px]">

@@ -6,15 +6,18 @@ import { initTheme } from "./theme";
 initTheme();
 import { useLocation } from "./router";
 import { Shell } from "./components/Shell";
-import { RunsPage } from "./pages/Runs";
-import { AppPage } from "./pages/App";
-import { PipelinesPage, TablesPage } from "./pages/Lakehouse";
-import { ComparePage } from "./pages/Compare";
-import { DevTimeline } from "./pages/DevTimeline";
+
 import { QueryHistoryPage } from "./pages/QueryHistory";
-import { QueryProfilePage } from "./pages/QueryProfile";
+
 import { Empty, Link, Loading } from "./components/ui";
 
+const RunsPage = lazy(() => import("./pages/Runs").then((m) => ({ default: m.RunsPage })));
+const AppPage = lazy(() => import("./pages/App").then((m) => ({ default: m.AppPage })));
+const PipelinesPage = lazy(() => import("./pages/Lakehouse").then((m) => ({ default: m.PipelinesPage })));
+const TablesPage = lazy(() => import("./pages/Lakehouse").then((m) => ({ default: m.TablesPage })));
+const ComparePage = lazy(() => import("./pages/Compare").then((m) => ({ default: m.ComparePage })));
+const DevTimeline = lazy(() => import("./pages/DevTimeline").then((m) => ({ default: m.DevTimeline })));
+const QueryProfilePage = lazy(() => import("./pages/QueryProfile").then((m) => ({ default: m.QueryProfilePage })));
 const ConsolePage = lazy(() => import("./pages/Console").then((m) => ({ default: m.ConsolePage })));
 
 function Routes() {
@@ -28,18 +31,14 @@ function Routes() {
   else if (path.startsWith("/tables")) page = <TablesPage path={path} />;
   else if (path.startsWith("/compare")) page = <ComparePage key={search} search={search} />;
   else if (path.startsWith("/dev/timeline")) page = <DevTimeline search={search} />;
-  else if (path.startsWith("/query")) page = (
-      <Suspense fallback={<Loading what="the query editor" />}>
-        <ConsolePage />
-      </Suspense>
-    );
+  else if (path.startsWith("/query")) page = <ConsolePage />;
   else
     page = (
       <Empty title="Page not found">
         Nothing lives at {path}. <Link to="/" className="text-cool hover:underline">Go to runs</Link>.
       </Empty>
     );
-  return <Shell path={path}>{page}</Shell>;
+  return <Shell path={path}><Suspense fallback={<Loading what="workspace" />}>{page}</Suspense></Shell>;
 }
 
 createRoot(document.getElementById("root")!).render(

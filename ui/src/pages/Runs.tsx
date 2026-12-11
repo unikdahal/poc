@@ -74,7 +74,12 @@ export function RunsPage() {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "startTime", desc: true });
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to], 10_000);
+  const [search, setSearch] = useState(q);
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(q), 220);
+    return () => clearTimeout(timer);
+  }, [q]);
+  const runs = useLoad(() => api.runs(search, severity, range.from, range.to), [search, severity, range.from, range.to], 10_000);
   const days = useLoad(api.runDays, [], 60_000);
   const marks = useMemo(() => new Set((days.data ?? []).map((d) => d.day)), [days.data]);
   useEffect(() => writeUrl(q, range), [q, range]);
@@ -155,9 +160,9 @@ export function RunsPage() {
       {/* Header */}
       <header className="flex flex-wrap items-end justify-between gap-4 mb-5">
         <div>
-          <h1 className="text-[26px] font-semibold tracking-tight leading-tight">Spark Engines</h1>
+          <h1 className="text-[26px] font-semibold tracking-tight leading-tight">Engines</h1>
           <p className="text-mist text-[13px] mt-0.5">
-            Long-running & historical Spark engines {rangePhrase(range) || "in the log directory"} · jump directly into live SQL queries or compare two engines
+            Spark applications {rangePhrase(range) || "in the log directory"}
           </p>
         </div>
         <div className="flex flex-wrap gap-2 items-center">
@@ -197,7 +202,7 @@ export function RunsPage() {
                 Live Engines ({liveEngines.length})
               </h2>
               <span className="text-[12px] text-mist hidden sm:inline">
-                Continuously accepting queries · auto-refreshing every 10s
+                Refreshes every 10 seconds
               </span>
             </div>
           </div>

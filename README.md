@@ -217,10 +217,15 @@ real router, with requests built as the proxy would send them:
 - the prefix;
 - a clean exit on SIGTERM.
 
-The Docker image and `helm lint` could not run where this was built, because
-image registries and Helm's download host were not reachable. The CI workflow
-(`.github/workflows/ci.yml`) builds the image and lints the chart, and
-renders it with default and all-features values through `kubeconform`.
+CI (`.github/workflows/ci.yml`) also:
+
+- lints the chart;
+- renders it with default and all-features values through `kubeconform`;
+- builds the image natively for amd64 and arm64;
+- runs each image as a cluster would before publishing it.
+
+A `v*` tag publishes the image to Docker Hub as `unikdahal/ember` (see
+[docs/kubernetes.md](docs/kubernetes.md#publishing-a-release)).
 
 **Query history.** Tested on real Spark 3.5.8 logs written by
 `tools/gen_kyuubi.py`: three long-lived engines running statements from

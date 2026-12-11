@@ -21,8 +21,30 @@ how to size it.
 
 ## Install
 
-The chart expects an image. CI builds and publishes
-`ghcr.io/<owner>/ember:<version>` for `v*` tags. To build your own:
+The chart uses the public image `docker.io/unikdahal/ember`, for amd64 and
+arm64. Its tags are `0.2.0`, `0.2` and `latest`.
+
+### Publishing a release
+
+CI builds and tests the image on every push. A version tag publishes it:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The tag must match the version in `Cargo.toml` and the chart's
+`appVersion`; CI checks this. Publishing needs a `DOCKERHUB_TOKEN`
+repository secret: a Docker Hub access token with Read & Write scope. If the
+Docker Hub account name differs from the GitHub owner, also set a
+`DOCKERHUB_USERNAME` repository variable. Each architecture is built on its
+own runner and tested before anything is pushed:
+
+- it runs as uid 65532 with a read-only root filesystem;
+- `/readyz` turns ready and every fixture application is listed;
+- the UI is served;
+- SIGTERM exits cleanly.
+
+### Building your own image
 
 ```bash
 docker build -t registry.example.com/ember:0.2.0 .

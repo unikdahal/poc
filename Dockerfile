@@ -28,10 +28,18 @@ ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p ember-cli ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
- && install -D target/release/ember /out/ember
+ && install -D target/release/ember /out/ember \
+ && mkdir -p /out/data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
+LABEL org.opencontainers.image.title="ember" \
+      org.opencontainers.image.description="A Spark History Server in Rust: Spark-compatible UI and REST API, diagnostics, statement search, SQL over all runs" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/unikdahal/poc"
 COPY --from=build /out/ember /usr/local/bin/ember
+# writable by the image's user, so `docker run` works without a volume
+# (on Kubernetes a PersistentVolume is mounted here)
+COPY --from=build --chown=65532:65532 /out/data /data
 USER 65532:65532
 WORKDIR /data
 ENV EMBER_DATA_DIR=/data \

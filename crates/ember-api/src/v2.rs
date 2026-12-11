@@ -896,3 +896,69 @@ fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query, scope: &Scope) -> R
     runs.retain(|r| scope.can_view_data(&r.app_id, r.attempt_id.as_deref(), r.acls.as_deref()));
     Ok(json(&json!({ "fingerprint": fp, "runs": runs })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_core::status::listener::AppStatusListener;
+
+    fn replay_fixture(name: &str) -> AppStore {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/fixtures");
+        let mut listener = AppStatusListener::new(Default::default(), Some(0));
+        for line in std::fs::read_to_string(format!("{root}/{name}")).unwrap().lines() {
+            listener.on_event(&ember_core::events::parse_event(line).unwrap());
+        }
+        listener.finish()
+    }
+
+    #[tokio::test]
+    async fn timeline_columns_match_ordered_stage_tasks() {
+        let store = replay_fixture("app-fixture-skew");
+        let params = vec![("stage".into(), "0".into()), ("attempt".into(), "0".into())];
+        let buf = axum::body::to_bytes(timeline(&store, &params).into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&buf[..4], b"EMB2");
+        let offset = 8 + u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        assert_eq!(offset % 8, 0);
+        let header: Value = serde_json::from_slice(&buf[8..offset]).unwrap();
+        let mut tasks = store.tasks_of_stage((0, 0));
+        tasks.sort_by_key(|t| (t.launch_time, t.task_id));
+        let n = tasks.len();
+        assert!(n > 1);
+        assert_eq!(header["n"], n);
+        assert_eq!(buf.len(), offset + 32 * n);
+        let data = &buf[offset..];
+        let f64_at = |i: usize| f64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        let i32_at = |i: usize| i32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+        for (i, task) in tasks.iter().enumerate() {
+            assert_eq!(f64_at(i * 8), task.task_id as f64);
+            assert_eq!(f64_at(n * 8 + i * 8) as i64 + header["t0"].as_i64().unwrap(), task.launch_time);
+            assert_eq!(f32::from_bits(i32_at(n * 16 + i * 4) as u32), task.duration as f32);
+            assert_eq!(header["executors"][i32_at(n * 20 + i * 4) as usize]["id"], task.executor_id);
+            assert_eq!(header["stages"][i32_at(n * 24 + i * 4) as usize]["stageId"], task.stage_id);
+            assert_eq!(header["statuses"][i32_at(n * 28 + i * 4) as usize], task.status);
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_top_k_preserves_counts_quantiles_and_ties() {
+        let mut store = replay_fixture("app-fixture-join-smj");
+        let base = store.sql_executions.values().next().unwrap().clone();
+        for id in 0..101 {
+            let mut row = base.clone();
+            row.execution_id = id;
+            row.completion_time = Some(row.submission_time + id / 2);
+            store.sql_executions.insert(id, row);
+        }
+        for (sort, expected) in [("duration", [100, 99, 98]), ("oldest", [0, 1, 2])] {
+            let params = vec![("limit".into(), "3".into()), ("sort".into(), sort.into())];
+            let response = app_sql_slot(&store, &params).ok().unwrap();
+            let buf = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let result: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(result["matched"], 101);
+            assert_eq!(result["p50Ms"], 25);
+            assert_eq!(result["p95Ms"], 47);
+            let ids: Vec<_> = result["rows"].as_array().unwrap().iter().map(|r| r["id"].as_i64().unwrap()).collect();
+            assert_eq!(ids, expected);
+        }
+    }
+}

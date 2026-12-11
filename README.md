@@ -312,16 +312,11 @@ find engines and pages, and `?` for the shortcut guide.
 **Engines** lists runs with severity, cost and findings. Search matches
 names, users, tags and the tables a run touched.
 
-Each run's page opens on its diagnosis, under a strip that shows busy cores
-(coloured) against allocated cores (grey) over the run's lifetime. Its tabs
-are:
-
-- **Timeline:** every task, coloured by how much slower it ran than its
-  stage's median.
-- **Queries:** each SQL plan, coloured by time, spill, shuffle or rows.
-- **Stages:** each stage with its task-duration distribution.
-- **Executors**
-- **Cost**
+Each engine opens on **SQL Queries**. Use **Overview** for application
+details, **Health** for diagnostics, and **Jobs** for the task timeline.
+**Stages** shows task-duration distributions. **Comet** and **Streaming**
+appear when the log includes those workloads. The other tabs cover
+executors, cost, and the Spark environment.
 
 Other pages cover pipelines (trends across runs), tables (lineage), run
 comparison and the SQL console. Spark's original UI stays available at

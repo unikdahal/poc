@@ -37,7 +37,7 @@ const FROM_PATH: Record<string, Tab> = {
   cost: "cost",
 };
 const TO_PATH: Record<Tab, string> = {
-  overview: "",
+  overview: "overview",
   jobs: "jobs",
   diagnosis: "diagnosis",
   queries: "SQL",

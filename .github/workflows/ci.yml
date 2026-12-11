@@ -33,6 +33,35 @@ jobs:
           toolchain: "1.97"
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Package a review image with the runner's shared libraries
+        run: |
+          cargo build --locked -p ember-cli --config profile.dev.package.ember-api.debug-assertions=false --config profile.dev.package.rust-embed.debug-assertions=false
+          root=/tmp/preview/root
+          mkdir -p "$root"/{usr/local/bin,data,tmp/spark-events,etc/ssl/certs}
+          chmod 1777 "$root/tmp"
+          strip -o "$root/usr/local/bin/ember" target/debug/ember
+          ldd target/debug/ember
+          ldd target/debug/ember | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}' | xargs -r cp -L --parents -t "$root"
+          cp /etc/ssl/certs/ca-certificates.crt "$root/etc/ssl/certs/"
+          cd /tmp/preview
+          cat > Dockerfile <<'EOF'
+          FROM scratch
+          COPY root /
+          COPY --chown=65532:65532 root/data /data
+          USER 65532:65532
+          WORKDIR /data
+          ENV EMBER_DATA_DIR=/data MALLOC_ARENA_MAX=2 RUST_LOG=info
+          ENTRYPOINT ["/usr/local/bin/ember"]
+          CMD ["serve"]
+          EOF
+          docker build -t ember:review .
+          docker save ember:review | gzip -1 > /tmp/ember-review.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ember-review-amd64
+          path: /tmp/ember-review.tar.gz
+          compression-level: 0
+          retention-days: 3
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings
 

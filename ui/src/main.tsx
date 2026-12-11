@@ -1,6 +1,9 @@
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "./theme.css";
+import { initTheme } from "./theme";
+
+initTheme();
 import { useLocation } from "./router";
 import { Shell } from "./components/Shell";
 import { RunsPage } from "./pages/Runs";

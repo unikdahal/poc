@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { UtilSeries } from "../api";
 import { heatRgb, ms } from "../format";
+import { cssVar, useTheme } from "../theme";
 
 /**
  * Cores over the life of the run: the full bar is what was allocated, the
@@ -11,6 +12,7 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
   const [hover, setHover] = useState<{ x: number; i: number } | null>(null);
   const s = data.series;
   const maxAlloc = Math.max(1, ...s.map((b) => b.allocated_cores));
+  const theme = useTheme();
 
   useEffect(() => {
     const c = ref.current;
@@ -24,13 +26,14 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
       g.scale(dpr, dpr);
       g.clearRect(0, 0, w, height);
       const bw = w / Math.max(1, s.length);
+      const idle = cssVar("--color-steel-2");
       s.forEach((b, i) => {
         const x = i * bw;
         const ah = (b.allocated_cores / maxAlloc) * (height - 2);
         const busy = Math.min(b.busy_cores, b.allocated_cores || b.busy_cores);
         const bh = (busy / maxAlloc) * (height - 2);
         const ratio = b.allocated_cores > 0 ? busy / b.allocated_cores : 0;
-        g.fillStyle = "#e3e6ec"; // allocated but idle: light grey under the heat of busy cores
+        g.fillStyle = idle; // allocated but idle: grey under the heat of busy cores
         g.fillRect(x, height - ah, Math.ceil(bw), ah);
         const [r, gg, bb] = heatRgb(0.35 + 0.65 * ratio);
         g.fillStyle = `rgb(${r | 0},${gg | 0},${bb | 0})`;
@@ -41,7 +44,7 @@ export function BurnStrip({ data, height = 56 }: { data: UtilSeries; height?: nu
     const ro = new ResizeObserver(draw);
     ro.observe(c);
     return () => ro.disconnect();
-  }, [s, height, maxAlloc]);
+  }, [s, height, maxAlloc, theme]);
 
   const b = hover ? s[hover.i] : null;
   return (

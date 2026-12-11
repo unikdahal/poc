@@ -193,8 +193,12 @@ export function appBase(id: string, attempt?: string | null) {
 
 export const api = {
   status: () => get<Record<string, unknown>>("/v2/status"),
-  runs: (q = "", severity = "") =>
-    get<RunRow[]>(`/v2/apps?q=${encodeURIComponent(q)}&severity=${encodeURIComponent(severity)}`),
+  runs: (q = "", severity = "", from: number | null = null, to: number | null = null) =>
+    get<RunRow[]>(
+      `/v2/apps?q=${encodeURIComponent(q)}&severity=${encodeURIComponent(severity)}${from != null ? `&from=${from}` : ""}${to != null ? `&to=${to}` : ""}`,
+    ),
+  /** Local days (midnight, epoch ms) on which applications started, with counts. */
+  runDays: () => get<{ day: number; runs: number }[]>(`/v2/app-days?tzOffsetMin=${new Date().getTimezoneOffset()}`),
   summary: (id: string, a?: string | null) => get<Summary>(`/v2/apps/${appBase(id, a)}/summary`),
   diagnostics: (id: string, a?: string | null) => get<Diagnostics>(`/v2/apps/${appBase(id, a)}/diagnostics`),
   utilization: (id: string, a?: string | null) => get<UtilSeries>(`/v2/apps/${appBase(id, a)}/utilization`),

@@ -25,8 +25,46 @@
   --color-fail: #c8321e;
   --color-run: #1f5fbf;
   --color-mark: #fff1b8;
+  --color-faint: #8a94a6;
+  --color-tint-cool: #e9f0fb;
+  --color-tint-fail: #fdf3f1;
+  --color-line-fail: #f3c6bd;
+  --color-ink-fail: #7a1d0f;
+  --color-tint-heat: #fff6ea;
+  --color-line-heat: #f2c99a;
+  --color-tint-mark: #fff4d6;
+  --color-ink-mark: #7a5300;
+  --color-select: #cfe0fb;
   --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+/* Ember, dark: the same instrument at night. Graphite with a blue cast,
+   ink a step off white; heat keeps its hues so a hot stage reads the same
+   in both themes. Chosen in the header (system, light, dark). */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --color-steel-0: #11151c;
+  --color-steel-1: #171c25;
+  --color-steel-2: #232a36;
+  --color-steel-3: #333c4b;
+  --color-ink: #e4e8ef;
+  --color-mist: #9aa4b6;
+  --color-faint: #687285;
+  --color-cool: #79a9ff;
+  --color-run: #79a9ff;
+  --color-ok: #45c08a;
+  --color-fail: #ff6f57;
+  --color-mark: #4a3f14;
+  --color-tint-cool: #1a2740;
+  --color-tint-fail: #2e1a17;
+  --color-line-fail: #5c2a22;
+  --color-ink-fail: #ffb4a6;
+  --color-tint-heat: #2c2116;
+  --color-line-heat: #6b4a25;
+  --color-tint-mark: #332a10;
+  --color-ink-mark: #f3d58a;
+  --color-select: #2a4a80;
 }
 
 html,
@@ -52,7 +90,7 @@ body {
 }
 
 ::selection {
-  background: #cfe0fb;
+  background: var(--color-select);
 }
 
 a {

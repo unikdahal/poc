@@ -81,7 +81,7 @@ export function QueryProfilePage({ path }: { path: string }) {
         </Link>
         <span aria-hidden>/</span>
         <span className="truncate">Statement {q.statementId ?? q.key}</span>
-        {sample && <span className="ml-2 px-1.5 py-0.5 rounded bg-[#fff4d6] text-[#7a5300] text-[12px]">Sample data</span>}
+        {sample && <span className="ml-2 px-1.5 py-0.5 rounded bg-[var(--color-tint-mark)] text-[var(--color-ink-mark)] text-[12px]">Sample data</span>}
       </div>
 
       <header className="flex flex-wrap items-start gap-x-8 gap-y-3 mb-5">
@@ -131,7 +131,7 @@ export function QueryProfilePage({ path }: { path: string }) {
                 </li>
               ))}
               {q.tablesWritten.map((t) => (
-                <li key={t} className="truncate text-[#a8250f]" title={`${t} (written)`}>
+                <li key={t} className="truncate text-[var(--color-heat-4)]" title={`${t} (written)`}>
                   {tableName(t)}
                 </li>
               ))}
@@ -197,7 +197,7 @@ export function QueryProfilePage({ path }: { path: string }) {
               const h = Math.max(2, Math.min(1, (s.durationMs ?? 0) / maxSim) * 84);
               const me = s.key === q.key;
               return (
-                <rect key={s.key} x={i * 16 + 3} y={88 - h} width={10} height={h} rx={1.5} fill={me ? "#1f5fbf" : s.state === "FAILED" ? "var(--color-fail)" : "#aab3c2"}>
+                <rect key={s.key} x={i * 16 + 3} y={88 - h} width={10} height={h} rx={1.5} fill={me ? "var(--color-cool)" : s.state === "FAILED" ? "var(--color-fail)" : "var(--color-faint)"}>
                   <title>{`${new Date(s.submitted).toLocaleTimeString()}: ${ms(s.durationMs)}${(s.durationMs ?? 0) > maxSim ? " (clipped)" : ""}`}</title>
                 </rect>
               );

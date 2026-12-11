@@ -53,6 +53,7 @@ pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) ->
     let r = match segs.as_slice() {
         ["status"] => status(p),
         ["apps"] => apps(p, q, scope),
+        ["app-days"] => app_days(p, q, scope),
         ["apps", id, rest @ ..] => {
             let (attempt, rest) = match rest.first() {
                 Some(a) if !APP_RESOURCES.contains(a) => (Some(*a), &rest[1..]),
@@ -211,6 +212,33 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     }
     out.truncate(limit.max(0) as usize);
     Ok(json(&Value::Array(out)))
+}
+
+/// Days on which listed attempts the viewer may see started, for the runs
+/// page's calendar: local midnights (by `tzOffsetMin`, as JavaScript's
+/// `getTimezoneOffset`) in epoch ms, with counts.
+fn app_days(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
+    let offset_ms: i64 = q_first(q, "tzOffsetMin").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 60_000;
+    let acls: HashMap<(String, String), Option<String>> = p
+        .index
+        .as_ref()
+        .map(|ix| ix.catalog.search_apps(None, None, 100_000).unwrap_or_default().into_iter().map(|r| ((r.app_id, r.attempt_id), r.view_acls)).collect())
+        .unwrap_or_default();
+    let mut days: std::collections::BTreeMap<i64, u64> = Default::default();
+    for app in p.listings() {
+        for t in &app.attempts {
+            let a = &t.info;
+            let att = a.attempt_id.clone().unwrap_or_default();
+            let row_acls = acls.get(&(app.id.clone(), att.clone())).and_then(|v| v.as_deref());
+            if a.start_time <= 0 || !scope.can_view_listed(&app.id, &att, row_acls, &a.spark_user) {
+                continue;
+            }
+            let local = a.start_time - offset_ms;
+            let day = local - local.rem_euclid(86_400_000) + offset_ms;
+            *days.entry(day).or_default() += 1;
+        }
+    }
+    Ok(json(&Value::Array(days.into_iter().map(|(day, runs)| json!({"day": day, "runs": runs})).collect())))
 }
 
 fn load(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>) -> Result<Arc<LoadedApp>, V2Error> {

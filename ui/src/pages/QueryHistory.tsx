@@ -60,7 +60,7 @@ function SqlLines({ sql, lines = 2, snippet }: { sql: string; lines?: number; sn
 
 function durationColor(d: number, max: number) {
   const t = Math.min(1, Math.log10(1 + d / 1000) / Math.log10(1 + max / 1000));
-  if (t < 0.35) return "#cfd4dc";
+  if (t < 0.35) return "var(--color-steel-3)";
   if (t < 0.6) return "#f2b35c";
   if (t < 0.8) return "#e3762d";
   return "#c4421b";
@@ -110,7 +110,7 @@ function DayStrip({ day, hist, from, to, onRange }: { day: number; hist: { ok: n
         }}
         onMouseLeave={() => setDrag(null)}
       >
-        {!full || drag ? <rect x={x(sel[0])} y={0} width={Math.max(2, x(sel[1]) - x(sel[0]))} height={H} fill="#e9f0fb" /> : null}
+        {!full || drag ? <rect x={x(sel[0])} y={0} width={Math.max(2, x(sel[1]) - x(sel[0]))} height={H} fill="var(--color-tint-cool)" /> : null}
         {counts.ok.map((v, i) => {
           const h = ((v + counts.bad[i]) / max) * (H - 4);
           const hb = (counts.bad[i] / max) * (H - 4);
@@ -120,22 +120,22 @@ function DayStrip({ day, hist, from, to, onRange }: { day: number; hist: { ok: n
           const bw = W / bins - 2;
           return (
             <g key={i} opacity={inSel || full ? 1 : 0.35}>
-              <rect x={bx} y={H - h} width={bw} height={h - hb} fill="#8a94a6" />
+              <rect x={bx} y={H - h} width={bw} height={h - hb} fill="var(--color-faint)" />
               {hb > 0 && <rect x={bx} y={H - hb} width={bw} height={hb} fill="var(--color-fail)" />}
             </g>
           );
         })}
-        <line x1={0} x2={W} y1={H + 0.5} y2={H + 0.5} stroke="#cfd4dc" />
+        <line x1={0} x2={W} y1={H + 0.5} y2={H + 0.5} stroke="var(--color-steel-3)" />
         {Date.now() > day && Date.now() < day + DAY && (
           <g>
-            <line x1={x(Date.now())} x2={x(Date.now())} y1={4} y2={H} stroke="#1f5fbf" strokeDasharray="2 3" />
-            <text x={x(Date.now()) + 4} y={12} fontSize={11} fill="#1f5fbf" fontFamily="inherit">
+            <line x1={x(Date.now())} x2={x(Date.now())} y1={4} y2={H} stroke="var(--color-cool)" strokeDasharray="2 3" />
+            <text x={x(Date.now()) + 4} y={12} fontSize={11} fill="var(--color-cool)" fontFamily="inherit">
               now
             </text>
           </g>
         )}
         {[0, 3, 6, 9, 12, 15, 18, 21].map((h) => (
-          <text key={h} x={(h / 24) * W + 2} y={H + 14} fontSize={11} fill="#5f6878" fontFamily="inherit" style={{ fontVariantNumeric: "tabular-nums" }}>
+          <text key={h} x={(h / 24) * W + 2} y={H + 14} fontSize={11} fill="var(--color-mist)" fontFamily="inherit" style={{ fontVariantNumeric: "tabular-nums" }}>
             {String(h).padStart(2, "0")}:00
           </text>
         ))}
@@ -150,7 +150,7 @@ function DayStrip({ day, hist, from, to, onRange }: { day: number; hist: { ok: n
 export function ErrorBox({ message, className = "", title = "Error" }: { message: string; className?: string; title?: string }) {
   const { summary, detail } = errorParts(message);
   return (
-    <div className={`rounded-md border border-[#f3c6bd] bg-[#fdf3f1] px-3 py-2.5 text-[13px] text-[#7a1d0f] ${className}`}>
+    <div className={`rounded-md border border-[var(--color-line-fail)] bg-[var(--color-tint-fail)] px-3 py-2.5 text-[13px] text-[var(--color-ink-fail)] ${className}`}>
       <div className="font-medium mb-0.5">{title}</div>
       <div className="code text-[12.5px] break-words">{summary}</div>
       {detail && (
@@ -238,7 +238,7 @@ function Detail({ row, onClose }: { row: QueryRow; onClose: () => void }) {
               </span>
             ))}
             {row.tablesWritten.map((t) => (
-              <span key={t} className="code text-[12px] px-1.5 py-0.5 rounded border border-[#f2c99a] bg-[#fff6ea]" title="written">
+              <span key={t} className="code text-[12px] px-1.5 py-0.5 rounded border border-[var(--color-line-heat)] bg-[var(--color-tint-heat)]" title="written">
                 {tableName(t)} (written)
               </span>
             ))}
@@ -413,7 +413,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
               ))}
             </select>
             {fp && (
-              <span className="h-9 inline-flex items-center gap-2 pl-3 pr-2 rounded-md bg-[#e9f0fb] text-[13px]">
+              <span className="h-9 inline-flex items-center gap-2 pl-3 pr-2 rounded-md bg-[var(--color-tint-cool)] text-[13px]">
                 Runs of one query
                 <button className="text-mist hover:text-ink px-1" aria-label="Show all queries" onClick={() => setFp("")}>
                   ✕
@@ -432,7 +432,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
               <span className="font-medium">{count(res.matched)}</span>
               <span className="text-mist"> of {count(res.inRange)} statements{q ? " match" : ""}</span>
               <span className="text-mist">, {res.elapsedMs < 1 ? "<1" : Math.round(res.elapsedMs)} ms</span>
-              {res.sample && <span className="ml-3 px-1.5 py-0.5 rounded bg-[#fff4d6] text-[#7a5300] text-[12px]">Sample data</span>}
+              {res.sample && <span className="ml-3 px-1.5 py-0.5 rounded bg-[var(--color-tint-mark)] text-[var(--color-ink-mark)] text-[12px]">Sample data</span>}
             </span>
           ) : (
             <span className="text-mist">Searching…</span>
@@ -481,7 +481,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
                     key={h.appId + h.key}
                     onClick={() => setSel(active ? null : h)}
                     aria-selected={active}
-                    className={`border-b border-steel-2 cursor-pointer align-top ${active ? "bg-[#eef3fc]" : "hover:bg-steel-1"}`}
+                    className={`border-b border-steel-2 cursor-pointer align-top ${active ? "bg-[var(--color-tint-cool)]" : "hover:bg-steel-1"}`}
                   >
                     <td className="pl-7 pr-3 pt-[14px]">
                       <StateDot state={h.state} />

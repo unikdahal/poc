@@ -109,7 +109,7 @@ function PipelineTrends({ fp }: { fp: string }) {
                   <rect x={i * bw + bw * 0.15} y={H - h} width={Math.max(1, bw * 0.7)} height={h} fill={heat(0.25 + 0.75 * (v / max))} />
                   {r.severity === "CRITICAL" && <rect x={i * bw + bw * 0.15} y={H + 6} width={Math.max(1, bw * 0.7)} height={3} fill="#ea7426" />}
                   {runs.length <= 30 && (
-                    <text x={i * bw + bw / 2} y={H - h - 6} textAnchor="middle" fontSize={11} fill="#8592a6">
+                    <text x={i * bw + bw / 2} y={H - h - 6} textAnchor="middle" fontSize={11} fill="var(--color-faint)">
                       {m.fmt(v)}
                     </text>
                   )}

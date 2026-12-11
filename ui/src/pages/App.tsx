@@ -6,18 +6,21 @@ import { navigate, withBase } from "../router";
 import { BurnStrip } from "../components/BurnStrip";
 import { Timeline } from "../components/Timeline";
 import { Empty, ErrorNote, Link, Loading, SeverityMark, Stat, Tabs } from "../components/ui";
+import { EnvironmentTab, JobsTable, OverviewTab } from "./AppSpark";
 
 // elkjs is large: load the plan view only when a query is opened
 const QueryGraph = lazy(() => import("../components/QueryGraph").then((m) => ({ default: m.QueryGraph })));
 
-type Tab = "diagnosis" | "timeline" | "queries" | "streaming" | "stages" | "executors" | "cost";
+type Tab = "overview" | "jobs" | "diagnosis" | "queries" | "streaming" | "stages" | "executors" | "environment" | "cost";
 
 // Spark UI tab paths map onto Ember's views so existing links keep working.
 const FROM_PATH: Record<string, Tab> = {
-  "": "diagnosis",
+  "": "overview",
+  overview: "overview",
   diagnosis: "diagnosis",
-  jobs: "timeline",
-  timeline: "timeline",
+  jobs: "jobs",
+  timeline: "jobs",
+  environment: "environment",
   SQL: "queries",
   sql: "queries",
   queries: "queries",
@@ -28,19 +31,29 @@ const FROM_PATH: Record<string, Tab> = {
   executors: "executors",
   cost: "cost",
 };
-const TO_PATH: Record<Tab, string> = { diagnosis: "", timeline: "jobs", queries: "SQL", streaming: "StreamingQuery", stages: "stages", executors: "executors", cost: "cost" };
+const TO_PATH: Record<Tab, string> = {
+  overview: "",
+  jobs: "jobs",
+  diagnosis: "diagnosis",
+  queries: "SQL",
+  streaming: "StreamingQuery",
+  stages: "stages",
+  executors: "executors",
+  environment: "environment",
+  cost: "cost",
+};
 
 export function parseAppPath(path: string): { id: string; attempt: string | null; tab: Tab; classic?: string } {
   const segs = path.split("/").filter(Boolean).slice(1).map(decodeURIComponent);
   const id = segs[0];
   let attempt: string | null = null;
   let rest = segs.slice(1);
-  if (rest.length && !(rest[0] in FROM_PATH) && !["environment", "storage"].includes(rest[0])) {
+  if (rest.length && !(rest[0] in FROM_PATH) && rest[0] !== "storage") {
     attempt = rest[0];
     rest = rest.slice(1);
   }
-  if (rest[0] === "environment" || rest[0] === "storage") return { id, attempt, tab: "diagnosis", classic: rest.join("/") };
-  return { id, attempt, tab: FROM_PATH[rest[0] ?? ""] ?? "diagnosis" };
+  if (rest[0] === "storage") return { id, attempt, tab: "overview", classic: rest.join("/") };
+  return { id, attempt, tab: FROM_PATH[rest[0] ?? ""] ?? "overview" };
 }
 
 export function AppPage({ path }: { path: string }) {
@@ -119,18 +132,22 @@ export function AppPage({ path }: { path: string }) {
         value={tab}
         onChange={setTab}
         tabs={[
-          { id: "diagnosis", label: "Diagnosis", badge: findings.length || undefined },
-          { id: "timeline", label: "Timeline" },
-          { id: "queries", label: "Queries", badge: s.counts.sqlExecutions || undefined },
-          ...(s.counts.streamingQueries ? [{ id: "streaming" as Tab, label: "Streaming", badge: s.counts.streamingQueries }] : []),
+          { id: "overview", label: "Overview" },
+          { id: "jobs", label: "Jobs" },
           { id: "stages", label: "Stages", badge: s.counts.stages },
+          { id: "queries", label: "SQL", badge: s.counts.sqlExecutions || undefined },
+          ...(s.counts.streamingQueries ? [{ id: "streaming" as Tab, label: "Streaming", badge: s.counts.streamingQueries }] : []),
           { id: "executors", label: "Executors", badge: s.counts.executors },
+          { id: "environment", label: "Environment" },
+          { id: "diagnosis", label: "Diagnosis", badge: findings.length || undefined },
           { id: "cost", label: "Cost" },
         ]}
       />
       <div className="pt-6">
         {tab === "diagnosis" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <DiagnosisTab d={d} onStage={openStage} onQuery={openQuery} /> : <Loading what="diagnosis" />)}
-        {tab === "timeline" && <TimelineTab id={id} attempt={attempt} onStage={openStage} />}
+        {tab === "overview" && <OverviewTab id={id} attempt={attempt} onStage={openStage} onJobs={() => setTab("jobs")} />}
+        {tab === "jobs" && <JobsTable id={id} attempt={attempt} onStage={openStage} timeline={<TimelineTab id={id} attempt={attempt} onStage={openStage} />} />}
+        {tab === "environment" && <EnvironmentTab id={id} attempt={attempt} />}
         {tab === "queries" && <QueriesTab id={id} attempt={attempt} focus={focusQuery} onStage={openStage} />}
         {tab === "streaming" && <StreamingTab id={id} attempt={attempt} running={!!running} />}
         {tab === "stages" && <StagesTab id={id} attempt={attempt} focus={focusStage} />}

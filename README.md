@@ -76,9 +76,19 @@ aliases `ingest.log_directory`, `server.port` and `store.data_dir`.
 | `ember.data.dir` | `./ember-data` | catalog, snapshots, warehouse |
 | `ember.index.enabled` | `true` | background indexing, diagnostics, `/v2` |
 | `ember.tail.enabled` | `true` | incremental replay of running apps |
-| `ember.replay.threads` | CPU count | JSON parser threads per replay |
-| `ember.replay.maxConcurrent` | half the CPUs | cold replays that may run at once |
-| `ember.cache.maxMemoryMb` | 40% of the container memory limit, else 2 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
+| `ember.listing.maxAge` | `10d` | only logs modified within this window are listed (decided from the storage listing, no read); `0` lists all. The cleaner still applies to older logs. |
+| `ember.listing.lazy` | `true` | list a log from its head and, uncompressed, its last `spark.history.fs.endEventReparseChunkSize`; never decode a whole compressed log or re-parse a whole log to list it |
+| `ember.listing.threads` | `8` | parallel log reads while listing |
+| `ember.listing.persist` | `true` | save the listing in `ember.data.dir` so a restart re-reads only changed logs |
+| `ember.index.maxAge` | `ember.listing.maxAge` | background indexing covers attempts updated within this window, newest first; others are indexed when opened |
+| `ember.tail.idleTimeout` | `15min` | a running application is followed live only while it was opened within this time |
+| `ember.replay.threads` | the container's CPU quota, else up to 8 | JSON parser threads per replay (`EMBER_CPUS` overrides the CPU count) |
+| `ember.replay.maxConcurrent` | 1 under 8 GiB of memory, else half the CPUs | cold replays that may run at once |
+| `ember.memory.limitMb` | the container's memory limit | the memory the defaults below are sized from |
+| `ember.memory.highWaterMb` | 60% of the limit | background indexing pauses (and the UI cache shrinks) while the process uses more |
+| `ember.cache.maxMemoryMb` | 25% of the memory limit, else 2 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
+| `ember.ui.maxTotalTasks` | a third of the memory limit / 1.1 KB | task rows one application keeps (each stage keeps at least 1,000); totals and stage metrics are unaffected |
+| `ember.io.connectTimeout` / `timeout` / `ioTimeout` / `retries` / `proxy` | 10s / 60s / 60s / 4 / none | object-store requests; S3A's `fs.s3a.connection.*`, `attempts.maximum` and `proxy.*` are honoured |
 | `ember.snapshots.maxDiskUsage` | `spark.history.store.maxDiskUsage`, else `10g` | disk for snapshots of loaded applications; the least recently used are deleted first |
 | `ember.queries.retentionDays` | `30` | how long SQL statements stay searchable, independent of the event logs |
 | `ember.queries.cacheMb` | `256` | memory for cached statement metadata (least recently used days are dropped) |

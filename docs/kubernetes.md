@@ -209,9 +209,29 @@ appears in lists only for its owner, and opening it loads it, as in Spark.
 
 | | |
 |---|---|
-| Memory | Set requests equal to limits. Ember sizes its cache of loaded applications at 40% of the container's memory limit (`ember.cache.maxMemoryMb` overrides). The rest covers replays in progress: about 380 MB peak for a 1.1 GB log. It also covers the SQL console (`ember.query.maxMemoryMb`, 1 GiB, with spills to `/tmp`) and statement metadata (`ember.queries.cacheMb`, 256 MB). |
-| CPU | A cold replay uses every core it is given. `ember.replay.maxConcurrent` (default: half the cores) caps how many run at once. A running engine's tail costs a few percent of a core. |
+| Memory | Set requests equal to limits. Defaults are sized from the container's memory limit: the UI cache gets 25%, background indexing pauses above 60%, one cold replay runs at a time under 8 GiB, and one application keeps at most a third of the limit in task rows. Replays stream in bounded ranged reads, so a log's size does not set the memory it needs. |
+| CPU | A cold replay uses as many parser threads as the container's CPU quota (up to 8 without one; `EMBER_CPUS` overrides). Set a CPU limit: a pod with a 0.5-CPU request and no limit otherwise sizes for 8 threads. A running engine's tail costs a few percent of a core. |
 | Disk | Indexed data is about 1% of the event-log volume it covers: statements, catalog and warehouse. Snapshots of loaded applications are capped at `ember.snapshots.maxDiskUsage` (falls back to `spark.history.store.maxDiskUsage`, then 10g), and the least recently used are dropped. |
 
-Ember runs as a single replica: there is no HA mode. A restart re-scans the log
-directory, and every index it built survives on the volume.
+Ember runs as a single replica: there is no HA mode. A restart restores the
+saved listing and re-reads only logs that changed, and every index it built
+survives on the volume.
+
+### Large log directories
+
+Measured against an S3-compatible server holding 9,400 logs, 1.13 TB, 7,400
+of them (1.09 TB) modified in the last 10 days, with
+`ember.memory.limitMb=5120` on 2 shared CPUs:
+
+| | |
+|---|---|
+| Ready (`/readyz`) | 2 s after start: the directory is listed, applications appear newest first as their heads are read |
+| Listing all 7,400 logs | about 8 s, one 256 KiB ranged read per log (1.9 GB); the 2,000 older logs cost no reads |
+| Background indexing | about 180 MB/s of event log on 2 cores; peak RSS 483 MB over 7 minutes |
+| Four 410 MB applications opened at once, during indexing | peak RSS 975 MB |
+| Restart | the saved listing of 7,400 applications loads in 31 ms; no log is re-read |
+
+Indexing reads every byte once: at that rate 1 TB takes about 1.5 hours per
+2 cores, newest applications first, and only once. Until an application is
+indexed, opening it replays its log (seconds for a few hundred MB).
+

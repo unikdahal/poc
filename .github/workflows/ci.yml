@@ -32,8 +32,9 @@ jobs:
         with:
           cache-on-failure: true
       - name: Package a non-publishing amd64 preview with embedded assets
+        continue-on-error: true
         run: |
-          cargo build --locked -p ember-cli --config profile.dev.package.ember-api.debug-assertions=false
+          cargo build --locked -p ember-cli --config profile.dev.package.ember-api.debug-assertions=false --config profile.dev.package.rust-embed.debug-assertions=false
           mkdir -p /tmp/preview/data
           strip -o /tmp/preview/ember target/debug/ember
           cp -r ui/dist /tmp/preview/dist

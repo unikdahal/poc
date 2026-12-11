@@ -15,7 +15,8 @@
 //! only when its Bloom filter holds every trigram of the search text, and
 //! then matched as a case-insensitive substring with whitespace collapsed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -144,35 +145,29 @@ pub struct Engine {
 
 // ------------------------------------------------------------------ text
 
-/// Lower-cases ASCII and collapses whitespace runs to one space; `map[i]` is
-/// the byte offset in the input of output byte `i`.
-fn fold(input: &[u8], with_map: bool) -> (Vec<u8>, Vec<u32>) {
-    let mut out = Vec::with_capacity(input.len());
-    let mut map = if with_map { Vec::with_capacity(input.len()) } else { Vec::new() };
+/// Yield normalized bytes and their original offsets. Searches reuse one
+/// scratch buffer and recover only the two offsets needed for a snippet.
+fn folded_bytes(input: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
     let mut space = false;
-    for (i, &b) in input.iter().enumerate() {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            if !space {
-                out.push(b' ');
-                if with_map {
-                    map.push(i as u32);
-                }
-            }
-            space = true;
-        } else {
-            out.push(b.to_ascii_lowercase());
-            if with_map {
-                map.push(i as u32);
-            }
-            space = false;
-        }
-    }
-    (out, map)
+    input.iter().enumerate().filter_map(move |(i, &b)| {
+        let ws = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let skip = ws && space;
+        space = ws;
+        (!skip).then_some((i, if ws { b' ' } else { b.to_ascii_lowercase() }))
+    })
 }
 
-fn fold_needle(q: &str) -> Vec<u8> {
-    let (f, _) = fold(q.trim().as_bytes(), false);
-    f
+fn fold(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    out.extend(folded_bytes(input).map(|(_, b)| b));
+    out
+}
+
+fn matched_snippet(text: &[u8], pos: usize, len: usize) -> Snippet {
+    let mut offsets = folded_bytes(text).map(|(i, _)| i);
+    let start = offsets.nth(pos).expect("match start");
+    let end = if len == 1 { start } else { offsets.nth(len - 2).expect("match end") };
+    snippet(text, start, end + 1)
 }
 
 /// The two bit positions of a trigram in a filter of `nbits` (a power of two).
@@ -189,11 +184,26 @@ fn tri_hash(a: u8, b: u8, c: u8, nbits: usize) -> [usize; 2] {
 /// a block of a few short statements costs a few hundred bytes of metadata,
 /// a full block keeps a false-positive rate near 1% per trigram.
 fn bloom_of(folded: &[u8]) -> Vec<u64> {
-    let distinct: std::collections::HashSet<u32> = folded.windows(3).map(|w| (w[0] as u32) << 16 | (w[1] as u32) << 8 | w[2] as u32).collect();
+    // Avoid HashSet::collect reserving one entry per byte of a 2 MiB
+    // block. Beyond this threshold even one more distinct trigram already
+    // requires the largest filter, so insert directly into the bitset.
+    let mut distinct = std::collections::HashSet::new();
+    let mut windows = folded.windows(3);
+    for w in &mut windows {
+        distinct.insert((w[0] as u32) << 16 | (w[1] as u32) << 8 | w[2] as u32);
+        if distinct.len() * 10 > BLOOM_BITS / 2 {
+            break;
+        }
+    }
     let nbits = (distinct.len() * 10).next_power_of_two().clamp(512, BLOOM_BITS);
     let mut bits = vec![0u64; nbits / 64];
     for t in distinct {
         for h in tri_hash((t >> 16) as u8, (t >> 8) as u8, t as u8, nbits) {
+            bits[h >> 6] |= 1 << (h & 63);
+        }
+    }
+    for w in windows {
+        for h in tri_hash(w[0], w[1], w[2], nbits) {
             bits[h >> 6] |= 1 << (h & 63);
         }
     }
@@ -509,12 +519,13 @@ impl QueryStore {
             if meta.acls.is_some() {
                 acls = meta.acls.clone();
             }
-            let mut blocks: HashMap<u32, Vec<u8>> = HashMap::new();
+            let mut current = None;
+            let mut raw = Vec::new();
             for r in &meta.rows {
-                if let std::collections::hash_map::Entry::Vacant(v) = blocks.entry(r.block) {
-                    v.insert(Self::read_block(p, &meta, &meta.blocks[r.block as usize])?);
+                if current != Some(r.block) {
+                    raw = Self::read_block(p, &meta, &meta.blocks[r.block as usize])?;
+                    current = Some(r.block);
                 }
-                let raw = &blocks[&r.block];
                 rows.push((r.row.clone(), String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).into_owned()));
             }
         }
@@ -621,7 +632,7 @@ impl QueryStore {
         let t0 = Instant::now();
         anyhow::ensure!(q.to > q.from, "the time range is empty");
         anyhow::ensure!(q.to - q.from <= MAX_RANGE_MS, "the time range is limited to 24 hours");
-        let needle = q.text.as_deref().map(fold_needle).filter(|n| !n.is_empty());
+        let needle = q.text.as_deref().map(|q| fold(q.trim().as_bytes())).filter(|n| !n.is_empty());
         let user = q.user.as_deref().map(|u| u.to_ascii_lowercase());
         let state = q.state.as_deref().map(|s| s.to_ascii_uppercase());
         let app = q.app.as_deref().map(|s| s.to_ascii_lowercase());
@@ -631,18 +642,9 @@ impl QueryStore {
         let bin_ms = q.bin_ms.unwrap_or(DEFAULT_BIN_MS).max((q.to - q.from + 1999) / 2000).max(1);
         let bins = ((q.to - q.from + bin_ms - 1) / bin_ms) as usize;
         let parts = self.parts_for(q.from, q.to);
-        let metas: Vec<(PathBuf, Arc<PartMeta>)> = parts
-            .iter()
-            .filter_map(|p| match self.meta(p) {
-                Ok(m) => Some((p.clone(), m)),
-                Err(e) => {
-                    tracing::warn!("skipping unreadable part {}: {e}", p.display());
-                    None
-                }
-            })
-            // a part holds one engine's statements
-            .filter(|(_, m)| m.rows.first().is_none_or(|r| visible(&r.row.app_id, r.row.attempt_id.as_deref(), m.acls.as_ref())))
-            .collect();
+        // Rank includes stable part and row tie breakers even when a
+        // worker prunes a batch before the global merge.
+        type Rank = (Reverse<i64>, usize, usize);
         let key_of = |r: &Row| -> i64 {
             match sort.as_str() {
                 "duration" => r.duration_ms.unwrap_or(-1),
@@ -656,8 +658,7 @@ impl QueryStore {
         };
         #[derive(Default)]
         struct Acc {
-            /// (sort key, part, row, snippet)
-            hits: Vec<(i64, usize, usize, Option<Snippet>)>,
+            hits: BTreeMap<Rank, Hit>,
             matched: usize,
             in_range: usize,
             scanned: usize,
@@ -669,115 +670,134 @@ impl QueryStore {
             ok: Vec<u32>,
             failed: Vec<u32>,
         }
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8).min(parts.len());
         let results: Vec<anyhow::Result<Acc>> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..threads)
-                .map(|t| {
-                    let (metas, needle, user, state, app, key_of) = (&metas, &needle, &user, &state, &app, &key_of);
-                    sc.spawn(move || -> anyhow::Result<Acc> {
-                        let mut acc = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
-                        let mut users: HashMap<&str, usize> = HashMap::new();
-                        let mut states: HashMap<&str, usize> = HashMap::new();
-                        let mut engines: HashMap<&str, usize> = HashMap::new();
-                        // keep only the best `limit` hits per thread
-                        let push = |acc: &mut Acc, r: &Row, pi: usize, ri: usize, sn: Option<Snippet>| {
-                            acc.matched += 1;
-                            let b = ((r.submitted - q.from) / bin_ms) as usize;
-                            if r.state == "FAILED" {
-                                acc.failed[b] += 1;
+            // Check ACLs on the caller's thread. A rendezvous channel keeps
+            // evicted metadata alive only while a worker is scanning it.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Arc<PartMeta>)>(0);
+            let rx = Arc::new(Mutex::new(rx));
+            let hs: Vec<_> = (0..threads).map(|_| {
+                let rx = rx.clone();
+                let (parts, needle, user, state, app, key_of) = (&parts, &needle, &user, &state, &app, &key_of);
+                sc.spawn(move || -> anyhow::Result<Acc> {
+                    let mut acc = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
+                    let finder = needle.as_ref().map(|n| memchr::memmem::Finder::new(n));
+                    let mut folded = Vec::new();
+                    let mut candidates: Vec<(Rank, Option<Snippet>)> = Vec::new();
+                    loop {
+                        let job = rx.lock().recv();
+                        let Ok((pi, meta)) = job else { break };
+                        let Some(first) = meta.rows.first() else { continue };
+                        let engine = &first.row.app_id;
+                        let engine_match = app.as_ref().is_none_or(|a| engine.to_ascii_lowercase().contains(a));
+                        let mut users = HashMap::<&str, usize>::new();
+                        let mut states = HashMap::<&str, usize>::new();
+                        let mut engine_count = 0;
+                        let mut block = None;
+                        let mut raw = None;
+                        let mut cutoff = if acc.hits.len() == limit { acc.hits.keys().next_back().copied() } else { None };
+                        for (ri, r) in meta.rows.iter().enumerate() {
+                            let x = &r.row;
+                            if x.submitted < q.from || x.submitted >= q.to {
+                                continue;
+                            }
+                            acc.in_range += 1;
+                            if !engine_match {
+                                continue;
+                            }
+                            engine_count += 1;
+                            let who = x.user.as_deref().unwrap_or(&x.spark_user);
+                            *users.entry(who).or_default() += 1;
+                            *states.entry(&x.state).or_default() += 1;
+                            if user.as_ref().is_some_and(|u| !who.eq_ignore_ascii_case(u))
+                                || state.as_ref().is_some_and(|st| &x.state != st)
+                                || q.min_duration_ms.is_some_and(|m| x.duration_ms.unwrap_or(0) < m)
+                                || fp.is_some_and(|f| x.fingerprint != f) {
+                                continue;
+                            }
+                            // Rows are stored in block order. Decode only the
+                            // first time a row in this block passes metadata.
+                            let passage = if let (Some(n), Some(finder)) = (needle, &finder) {
+                                if block != Some(r.block) {
+                                    block = Some(r.block);
+                                    raw = None;
+                                    let b = &meta.blocks[r.block as usize];
+                                    if n.len() >= 3 && !bloom_may_contain(&b.bloom, n) {
+                                        acc.skipped += 1;
+                                    } else {
+                                        let data = Self::read_block(&parts[pi], &meta, b)?;
+                                        acc.bytes += data.len() as u64;
+                                        acc.scanned += 1;
+                                        raw = Some(data);
+                                    }
+                                }
+                                let Some(data) = &raw else { continue };
+                                let text = &data[r.off as usize..(r.off + r.len) as usize];
+                                folded.clear();
+                                folded.extend(folded_bytes(text).map(|(_, b)| b));
+                                let Some(pos) = finder.find(&folded) else { continue };
+                                Some((text, pos, n.len()))
                             } else {
-                                acc.ok[b] += 1;
-                            }
-                            let k = key_of(r);
-                            acc.hits.push((k, pi, ri, sn));
-                            if acc.hits.len() >= limit * 4 + 64 {
-                                acc.hits.select_nth_unstable_by_key(limit, |h| std::cmp::Reverse(h.0));
-                                acc.hits.truncate(limit);
-                            }
-                        };
-                        for (pi, (path, meta)) in metas.iter().enumerate() {
-                            if pi % threads != t {
-                                continue;
-                            }
-                            let mut cand: Vec<usize> = vec![];
-                            for (ri, r) in meta.rows.iter().enumerate() {
-                                let x = &r.row;
-                                if x.submitted < q.from || x.submitted >= q.to {
-                                    continue;
-                                }
-                                acc.in_range += 1;
-                                if let Some(a) = app
-                                    && !x.app_id.to_ascii_lowercase().contains(a.as_str()) {
-                                        continue;
-                                    }
-                                let who = x.user.as_deref().unwrap_or(&x.spark_user);
-                                *users.entry(who).or_default() += 1;
-                                *states.entry(x.state.as_str()).or_default() += 1;
-                                *engines.entry(x.app_id.as_str()).or_default() += 1;
-                                if let Some(u) = user
-                                    && !who.eq_ignore_ascii_case(u) {
-                                        continue;
-                                    }
-                                if let Some(st) = state
-                                    && &x.state != st {
-                                        continue;
-                                    }
-                                if let Some(m) = q.min_duration_ms
-                                    && x.duration_ms.unwrap_or(0) < m {
-                                        continue;
-                                    }
-                                if let Some(f) = fp
-                                    && x.fingerprint != f {
-                                        continue;
-                                    }
-                                cand.push(ri);
-                            }
-                            let Some(n) = needle else {
-                                for ri in cand {
-                                    push(&mut acc, &meta.rows[ri].row, pi, ri, None);
-                                }
-                                continue;
+                                None
                             };
-                            // candidates grouped by block (rows are in block order)
-                            let mut i = 0;
-                            while i < cand.len() {
-                                let bi = meta.rows[cand[i]].block;
-                                let mut j = i;
-                                while j < cand.len() && meta.rows[cand[j]].block == bi {
-                                    j += 1;
-                                }
-                                let rows = &cand[i..j];
-                                i = j;
-                                let b = &meta.blocks[bi as usize];
-                                if n.len() >= 3 && !bloom_may_contain(&b.bloom, n) {
-                                    acc.skipped += 1;
-                                    continue;
-                                }
-                                let raw = Self::read_block(path, meta, b)?;
-                                acc.scanned += 1;
-                                acc.bytes += raw.len() as u64;
-                                let finder = memchr::memmem::Finder::new(n);
-                                for &ri in rows {
-                                    let r = &meta.rows[ri];
-                                    let text = &raw[r.off as usize..(r.off + r.len) as usize];
-                                    let (folded, _) = fold(text, false);
-                                    if let Some(pos) = finder.find(&folded) {
-                                        // map the match back to the original text only for hits
-                                        let (_, map) = fold(text, true);
-                                        let start = map[pos] as usize;
-                                        let end = map[pos + n.len() - 1] as usize + 1;
-                                        push(&mut acc, &r.row, pi, ri, Some(snippet(text, start, end)));
-                                    }
-                                }
+                            acc.matched += 1;
+                            let bin = ((x.submitted - q.from) / bin_ms) as usize;
+                            if x.state == "FAILED" {
+                                acc.failed[bin] += 1;
+                            } else {
+                                acc.ok[bin] += 1;
+                            }
+                            let rank = (Reverse(key_of(x)), pi, ri);
+                            if limit == 0 || cutoff.is_some_and(|worst| rank >= worst) {
+                                continue;
+                            }
+                            candidates.push((rank, passage.map(|(text, pos, len)| matched_snippet(text, pos, len))));
+                            if candidates.len() >= limit * 2 {
+                                let pivot = candidates.select_nth_unstable_by_key(limit, |h| h.0).1.0;
+                                cutoff = Some(pivot);
+                                candidates.truncate(limit);
                             }
                         }
-                        acc.users = users.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                        acc.states = states.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                        acc.engines = engines.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-                        Ok(acc)
-                    })
+                        if engine_count > 0 {
+                            *acc.engines.entry(engine.clone()).or_default() += engine_count;
+                        }
+                        for (k, v) in users {
+                            *acc.users.entry(k.to_owned()).or_default() += v;
+                        }
+                        for (k, v) in states {
+                            *acc.states.entry(k.to_owned()).or_default() += v;
+                        }
+                        if candidates.len() > limit {
+                            candidates.select_nth_unstable_by_key(limit, |h| h.0);
+                            candidates.truncate(limit);
+                        }
+                        for (rank, snippet) in candidates.drain(..) {
+                            if acc.hits.len() == limit {
+                                if acc.hits.keys().next_back().is_some_and(|worst| rank >= *worst) {
+                                    continue;
+                                }
+                                acc.hits.pop_last();
+                            }
+                            acc.hits.insert(rank, Hit { row: hydrate(&meta, &meta.rows[rank.2]), snippet });
+                        }
+                    }
+                    Ok(acc)
                 })
-                .collect();
+            }).collect();
+            drop(rx);
+            for (pi, path) in parts.iter().enumerate() {
+                match self.meta(path) {
+                    Ok(meta) => {
+                        if let Some(r) = meta.rows.first()
+                            && visible(&r.row.app_id, r.row.attempt_id.as_deref(), meta.acls.as_ref())
+                            && tx.send((pi, meta)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => tracing::warn!("skipping unreadable part {}: {e}", path.display()),
+                }
+            }
+            drop(tx);
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("search thread panicked")))).collect()
         });
         let mut all = vec![];
@@ -808,9 +828,8 @@ impl QueryStore {
                 *engines.entry(k).or_default() += v;
             }
         }
-        all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
-        all.truncate(limit);
-        let hits = all.into_iter().map(|(_, pi, ri, sn)| Hit { row: hydrate(&metas[pi].1, &metas[pi].1.rows[ri]), snippet: sn }).collect();
+        all.sort_unstable_by_key(|h| h.0);
+        let hits = all.into_iter().take(limit).map(|(_, hit)| hit).collect();
         let top = |m: HashMap<String, usize>| {
             let mut v: Vec<(String, usize)> = m.into_iter().collect();
             v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1028,12 +1047,12 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
 }
 
 fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result<()> {
-    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.clone())).collect(), Some(engine.acls.clone()))
+    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()))
 }
 
 /// Writes a part: metadata for every row, then the SQL in zstd blocks of
 /// about `BLOCK_BYTES`, each with a Bloom filter of its trigrams.
-fn write_rows(path: &Path, items: Vec<(Row, String)>, acls: Option<AppAcls>) -> anyhow::Result<()> {
+fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, S)>, acls: Option<AppAcls>) -> anyhow::Result<()> {
     let mut rows = vec![];
     let mut blocks: Vec<Block> = vec![];
     let mut data: Vec<u8> = vec![];
@@ -1042,7 +1061,7 @@ fn write_rows(path: &Path, items: Vec<(Row, String)>, acls: Option<AppAcls>) -> 
         if cur.is_empty() {
             return Ok(());
         }
-        let (folded, _) = fold(cur, false);
+        let folded = fold(cur);
         let c = zstd::bulk::compress(cur, 3)?;
         blocks.push(Block { off: data.len() as u64, clen: c.len() as u64, raw: cur.len() as u64, bloom: bloom_of(&folded) });
         data.extend_from_slice(&c);
@@ -1050,6 +1069,7 @@ fn write_rows(path: &Path, items: Vec<(Row, String)>, acls: Option<AppAcls>) -> 
         Ok(())
     };
     for (row, sql) in items {
+        let sql = sql.as_ref();
         if !cur.is_empty() && cur.len() + sql.len() > BLOCK_BYTES {
             flush(&mut cur, &mut blocks, &mut data)?;
         }
@@ -1059,7 +1079,9 @@ fn write_rows(path: &Path, items: Vec<(Row, String)>, acls: Option<AppAcls>) -> 
     }
     flush(&mut cur, &mut blocks, &mut data)?;
     // block offsets are relative to the data section, which follows the header
-    let encoded = zstd::encode_all(&rmp_serde::to_vec(&PartMeta { rows, blocks, acls, data_start: 0, shared_acls: None })?[..], 3)?;
+    let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
+    rmp_serde::encode::write(&mut encoder, &PartMeta { rows, blocks, acls, data_start: 0, shared_acls: None })?;
+    let encoded = encoder.finish()?;
     let tmp = path.with_extension("emq.tmp");
     {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -1092,7 +1114,7 @@ mod tests {
 
     #[test]
     fn fold_collapses_and_maps() {
-        let (f, m) = fold(b"SELECT  a\n\tFROM T", true);
+        let (m, f): (Vec<_>, Vec<_>) = folded_bytes(b"SELECT  a\n\tFROM T").unzip();
         assert_eq!(f, b"select a from t");
         assert_eq!(m[7], 8); // 'a'
         assert_eq!(m[9], 11); // 'f'
@@ -1198,7 +1220,7 @@ mod tests {
         let small = bloom_of(b"select 1 from t");
         assert_eq!(small.len() * 64, 512);
         let text: String = (0..20_000).map(|i| format!("select c{i} from t{i} where x = {i};")).collect();
-        let (folded, _) = fold(text.as_bytes(), false);
+        let folded = fold(text.as_bytes());
         let big = bloom_of(&folded);
         assert!(big.len() * 64 > 512 && big.len() * 64 <= BLOOM_BITS);
         assert!(bloom_may_contain(&big, b"c1234 from t1234"));
@@ -1272,6 +1294,13 @@ mod tests {
         assert!(runs.iter().all(|r| (r.submitted - (t + 2_000_000)).abs() <= 5_000));
         // sorting by cost: run time is 0 here, so all costs are 0 but the sort is accepted
         assert!(qs.search(&Search { sort: Some("cost".into()), ..base.clone() }).is_ok());
+        // Large tied sets keep file order, including across pruning rounds.
+        let tied = qs.search(&Search { sort: Some("cost".into()), limit: Some(3), ..base.clone() }).unwrap();
+        assert_eq!(tied.hits.iter().map(|h| h.row.key.as_str()).collect::<Vec<_>>(), ["s0", "s1", "s2"]);
+        let counts = qs.search(&Search { limit: Some(0), text: Some("sales.orders".into()), ..base.clone() }).unwrap();
+        assert_eq!(counts.matched, 5000);
+        assert!(counts.hits.is_empty());
+        assert_eq!(counts.histogram.ok.iter().sum::<u32>(), 5000);
         // rewrite replaces
         qs.write_engine(&e, &ss[..10]).unwrap();
         let r = qs.search(&base).unwrap();

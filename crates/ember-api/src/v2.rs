@@ -27,7 +27,7 @@ fn bad(m: impl Into<String>) -> V2Error {
     V2Error(StatusCode::BAD_REQUEST, m.into())
 }
 
-pub fn json(v: &Value) -> Response<Body> {
+pub fn json(v: &impl serde::Serialize) -> Response<Body> {
     Response::builder()
         .status(200)
         .header(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))
@@ -144,8 +144,11 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     }
     let ql = query.map(|s| s.to_ascii_lowercase());
     let mut out = vec![];
-    for app in p.listings() {
+    'apps: for app in p.listings() {
         for t in &app.attempts {
+            if out.len() >= limit.max(0) as usize {
+                break 'apps;
+            }
             let a = &t.info;
             // the log is final but has no end event (the driver was killed):
             // known from the listing, before the indexer has seen it
@@ -210,7 +213,6 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
             }));
         }
     }
-    out.truncate(limit.max(0) as usize);
     Ok(json(&Value::Array(out)))
 }
 
@@ -840,7 +842,7 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
         bin_ms: q_i64(q, "binMs")?,
     };
     let r = ix.queries.search_visible(&search, &|app, attempt, acls| scope.can_view_data(app, attempt, acls)).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, format!("search failed: {e}")))?;
-    Ok(json(&serde_json::to_value(&r).unwrap_or(Value::Null)))
+    Ok(json(&r))
 }
 
 /// `GET /v2/queries/{app}/{attempt|_}/{key}[?plan=false]`: one statement

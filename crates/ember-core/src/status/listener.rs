@@ -589,6 +589,9 @@ impl AppStatusListener {
 
     fn write_task(&mut self, task: &LiveTask) {
         self.store.write_task(task.to_wrapper());
+        if self.store.tasks.len() > self.conf.max_total_tasks {
+            self.trim_all_tasks();
+        }
     }
 
     fn write_pool(&mut self, name: &str) {
@@ -733,30 +736,46 @@ impl AppStatusListener {
         }
     }
 
-    /// Over `max_total_tasks`: thin the finished stages, oldest first, to
-    /// 1,000 tasks each (keeping the latest to finish), until the application
-    /// is at 80% of the cap; then, if needed, running stages the same way.
+    /// Prefer a sample of 1,000 rows per stage. When even those samples
+    /// exceed the budget, reclaim the oldest ones before touching live stages.
     fn trim_all_tasks(&mut self) {
-        let target = self.conf.max_total_tasks / 10 * 8;
-        let mut keys: Vec<(i32, i32)> = self.store.stage_tasks.iter().filter(|(_, ids)| ids.len() > 1000).map(|(k, _)| *k).collect();
-        keys.sort_by_key(|k| (self.live_stages.contains_key(k), *k));
-        for key in keys {
-            if self.store.tasks.len() <= target {
-                break;
-            }
-            let mut v: Vec<(i64, i64)> = self.store.tasks_of_stage(key).iter().map(|t| (t.completion_time(), t.task_id)).collect();
-            v.sort();
-            let excess = self.store.tasks.len() - target;
-            let n = (v.len() - 1000).min(excess);
-            for (_, id) in v.iter().take(n) {
-                self.store.delete_task(*id);
-            }
-            self.store.trimmed_tasks += n as u64;
-            if let Some(stage) = self.live_stages.get_mut(&key) {
-                stage.saved_tasks -= n as i64;
+        let target = self.conf.max_total_tasks - self.conf.max_total_tasks / 5;
+        let mut keys: Vec<_> = self.store.stage_tasks.keys().copied().collect();
+        keys.sort_unstable_by_key(|k| (self.live_stages.contains_key(k), *k));
+        for floor in [1000, 0] {
+            for &key in &keys {
+                let excess = self.store.tasks.len().saturating_sub(target);
+                if excess == 0 {
+                    return;
+                }
+                let available = self.store.stage_tasks.get(&key).map_or(0, |ids| ids.len()).saturating_sub(floor);
+                if available == 0 {
+                    continue;
+                }
+                let n = self.remove_oldest_tasks(key, excess.min(available));
+                self.store.trimmed_tasks += n as u64;
+                if let Some(stage) = self.live_stages.get_mut(&key) {
+                    stage.saved_tasks -= n as i64;
+                }
             }
         }
-        self.store.shrink_to_fit();
+    }
+
+    fn remove_oldest_tasks(&mut self, key: (i32, i32), count: usize) -> usize {
+        let Some(ids) = self.store.stage_tasks.get(&key) else { return 0 };
+        let mut tasks: Vec<_> = ids.iter().filter_map(|id| self.store.tasks.get(id))
+            .map(|t| (t.completion_time(), t.task_id)).collect();
+        let n = count.min(tasks.len());
+        if n < tasks.len() {
+            tasks.select_nth_unstable(n);
+        }
+        for &(_, id) in &tasks[..n] {
+            self.store.delete_task(id);
+        }
+        if self.store.stage_tasks.get(&key).is_some_and(|ids| ids.is_empty()) {
+            self.store.stage_tasks.remove(&key);
+        }
+        n
     }
 
     fn cleanup_tasks(&mut self, key: (i32, i32)) {
@@ -764,22 +783,9 @@ impl AppStatusListener {
         let saved = stage.saved_tasks;
         let to_delete = calculate_number_to_remove(saved, self.conf.retained_tasks as i64) as usize;
         if to_delete > 0 {
-            let mut v: Vec<(i64, i64)> = self.store.tasks_of_stage(key).iter().map(|t| (t.completion_time(), t.task_id)).collect();
-            v.sort();
-            let first: Vec<i64> = v.iter().take(to_delete).map(|x| x.1).collect();
-            let n = first.len();
-            for id in &first {
-                self.store.delete_task(*id);
-            }
-            let remaining = to_delete - n;
-            if remaining > 0 {
-                let rest: Vec<i64> = v.iter().skip(n).take(remaining).map(|x| x.1).collect();
-                for id in rest {
-                    self.store.delete_task(id);
-                }
-            }
+            let removed = self.remove_oldest_tasks(key, to_delete);
             if let Some(stage) = self.live_stages.get_mut(&key) {
-                stage.saved_tasks -= (n + remaining) as i64;
+                stage.saved_tasks -= removed as i64;
             }
         }
         if let Some(stage) = self.live_stages.get_mut(&key) {
@@ -1241,7 +1247,7 @@ impl AppStatusListener {
             let c = stage.locality_summary.get(&info.locality).copied().unwrap_or(0) + 1;
             stage.locality_summary.insert(info.locality.clone(), c);
             *stage.active_tasks_per_executor.entry(info.executor_id.clone()).or_default() += 1;
-            for j in stage.jobs.clone() {
+            for &j in &stage.jobs {
                 self.jobs[j].active_tasks += 1;
             }
             stage.saved_tasks += 1;
@@ -1252,9 +1258,6 @@ impl AppStatusListener {
         }
         if need_cleanup {
             self.cleanup_tasks(key);
-        }
-        if self.store.tasks.len() > self.conf.max_total_tasks {
-            self.trim_all_tasks();
         }
         if let Some(i) = self.live_executors.get(&info.executor_id).copied() {
             self.executors[i].active_tasks += 1;
@@ -1692,9 +1695,8 @@ impl AppStatusListener {
                 self.write_executor(i, false);
             }
         }
-        let tasks: Vec<LiveTask> = self.live_tasks.drain().map(|(_, t)| t).collect();
-        for t in &tasks {
-            self.write_task(t);
+        for t in std::mem::take(&mut self.live_tasks).into_values() {
+            self.write_task(&t);
         }
         let rdds: Vec<i32> = self.live_rdds.keys().copied().collect();
         for r in rdds {
@@ -1706,7 +1708,7 @@ impl AppStatusListener {
         }
         let mut sql = std::mem::take(&mut self.sql);
         sql.flush(&mut self.store);
-        self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.statements()));
+        self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.into_statements()));
         self.store.shrink_to_fit();
         self.store
     }
@@ -1773,4 +1775,23 @@ fn event_metrics_from_accums(accums: &[AccumulableInfo]) -> EventTaskMetrics {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn total_task_budget_applies_to_small_stages_and_final_flush() {
+        let conf = StatusConfig { max_total_tasks: 50, ..Default::default() };
+        let mut listener = AppStatusListener::new(conf, Some(1000));
+        for id in 0..200 {
+            let event = format!(r#"{{"Event":"SparkListenerTaskStart","Stage ID":{},"Task Info":{{"Task ID":{id},"Launch Time":1}}}}"#, id / 10);
+            listener.on_event(&crate::events::parse_event(&event).unwrap());
+        }
+        let store = listener.finish();
+        assert!(store.tasks.len() <= 50);
+        assert_eq!(store.tasks.len() as u64 + store.trimmed_tasks, 200);
+        assert_eq!(store.stage_tasks.values().map(|ids| ids.len()).sum::<usize>(), store.tasks.len());
+    }
 }

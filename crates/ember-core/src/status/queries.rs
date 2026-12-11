@@ -452,6 +452,10 @@ impl QueryTracker {
 
     /// Statements in submission order. `ended` marks statements that never
     /// finished in a log that did (the engine died with them in flight).
+    pub(super) fn into_statements(self) -> Vec<Statement> {
+        finalize(self.statements.into_values().collect(), self.app_ended)
+    }
+
     pub fn statements(&self) -> Vec<Statement> {
         finalize(self.statements.values().cloned().collect(), self.app_ended)
     }
@@ -469,10 +473,12 @@ fn finalize(v: Vec<Statement>, ended: bool) -> Vec<Statement> {
         if ended && s.state == "RUNNING" {
             s.state = "INCOMPLETE".into();
         }
-        s.sql = s.sql.trim().to_string();
+        if s.sql.trim().len() != s.sql.len() {
+            s.sql = s.sql.trim().to_string();
+        }
         s.execution_ids.sort_unstable();
     }
-    v.sort_by(|a, b| a.submitted.cmp(&b.submitted).then_with(|| a.key.cmp(&b.key)));
+    v.sort_unstable_by(|a, b| a.submitted.cmp(&b.submitted).then_with(|| a.key.cmp(&b.key)));
     v
 }
 

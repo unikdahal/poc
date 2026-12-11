@@ -169,7 +169,7 @@ export function searchSample(p: QueryParams): QuerySearch {
     p.sort === "duration" ? r.durationMs ?? -1 : p.sort === "input" ? r.inputBytes : p.sort === "cpu" ? r.cpuTimeMs : p.sort === "cost" ? r.costUsd : p.sort === "oldest" ? -r.submitted : r.submitted;
   hits.sort((a, b) => key(b) - key(a));
   const top = (m: Map<string, number>) => [...m.entries()].sort((a, b) => b[1] - a[1]);
-  const binMs = 900_000;
+  const binMs = Math.ceil((p.to - p.from) / 96);
   const nb = Math.ceil((p.to - p.from) / binMs);
   const ok = new Array(nb).fill(0);
   const failed = new Array(nb).fill(0);

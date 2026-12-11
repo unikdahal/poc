@@ -89,11 +89,12 @@ export interface QueryParams {
 /** Statement search is not offered here (older server, indexing off, server down). */
 export class SearchUnavailable extends Error {}
 
-async function call<T>(url: string): Promise<T> {
+async function call<T>(url: string, signal?: AbortSignal): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(withBase(url));
-  } catch {
+    r = await fetch(withBase(url), { signal });
+  } catch (error) {
+    if (signal?.aborted) throw error;
     throw new SearchUnavailable("Ember is not reachable.");
   }
   if (r.ok) return (await r.json()) as T;
@@ -112,8 +113,9 @@ async function devSample<T>(e: unknown, use: (s: typeof import("./sample")) => T
   throw e;
 }
 
-export async function searchQueries(p: QueryParams): Promise<QuerySearch> {
+export async function searchQueries(p: QueryParams, signal?: AbortSignal): Promise<QuerySearch> {
   const qs = new URLSearchParams({ from: String(p.from), to: String(p.to) });
+  qs.set("binMs", String(Math.ceil((p.to - p.from) / 96)));
   if (p.q.trim()) qs.set("q", p.q);
   if (p.user) qs.set("user", p.user);
   if (p.state) qs.set("state", p.state);
@@ -123,7 +125,7 @@ export async function searchQueries(p: QueryParams): Promise<QuerySearch> {
   if (p.sort && p.sort !== "start") qs.set("sort", p.sort);
   if (p.limit != null) qs.set("limit", String(p.limit));
   try {
-    return await call<QuerySearch>(`/v2/queries?${qs}`);
+    return await call<QuerySearch>(`/v2/queries?${qs}`, signal);
   } catch (e) {
     return devSample(e, (s) => s.searchSample(p));
   }
@@ -136,9 +138,9 @@ export function statementPath(r: Pick<QueryRow, "appId" | "attemptId" | "key">) 
 }
 
 /** One statement with its full SQL; `plan` also loads the plan (slower the first time). */
-export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean): Promise<QueryDetail> {
+export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean, signal?: AbortSignal): Promise<QueryDetail> {
   try {
-    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${plan ? "" : "?plan=false"}`);
+    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${plan ? "" : "?plan=false"}`, signal);
   } catch (e) {
     const d = await devSample(e, (s) => s.sampleStatement(r.key, r.appId));
     if (!d) throw new Error("No such statement in the sample data.");

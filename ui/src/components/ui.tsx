@@ -2,9 +2,9 @@ import { useState, type ReactNode } from "react";
 import { onLinkClick, withBase } from "../router";
 import { severityColor } from "../format";
 
-export function Link({ to, children, className = "", title }: { to: string; children: ReactNode; className?: string; title?: string }) {
+export function Link({ to, children, current, className = "", title }: { to: string; current?: boolean; children: ReactNode; className?: string; title?: string }) {
   return (
-    <a href={withBase(to)} onClick={(e) => onLinkClick(e, to)} className={className} title={title}>
+    <a aria-current={current ? "page" : undefined} href={withBase(to)} onClick={(e) => onLinkClick(e, to)} className={className} title={title}>
       {children}
     </a>
   );

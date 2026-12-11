@@ -681,7 +681,7 @@ impl QueryStore {
                 let (parts, needle, user, state, app, key_of) = (&parts, &needle, &user, &state, &app, &key_of);
                 sc.spawn(move || -> anyhow::Result<Acc> {
                     let mut acc = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
-                    let finder = needle.as_ref().map(|n| memchr::memmem::Finder::new(n));
+                    let finder = needle.as_ref().map(memchr::memmem::Finder::new);
                     let mut folded = Vec::new();
                     let mut candidates: Vec<(Rank, Option<Snippet>)> = Vec::new();
                     loop {

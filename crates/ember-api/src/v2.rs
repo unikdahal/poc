@@ -96,6 +96,10 @@ fn status(p: &Arc<HistoryProvider>) -> R {
         "indexFailures": p.index_failures.load(std::sync::atomic::Ordering::Relaxed),
         "liveTails": p.tail_count(),
         "lastScan": *p.last_scan_ms.lock(),
+        "listingToRead": p.listing_total.load(std::sync::atomic::Ordering::Relaxed),
+        "listingRead": p.listing_done.load(std::sync::atomic::Ordering::Relaxed),
+        "listingMaxAgeMs": p.max_age_ms(),
+        "rssBytes": ember_core::util::rss_bytes(),
         "indexing": p.index.is_some(),
         "dataDir": p.index.as_ref().map(|i| i.data_dir.display().to_string()),
     })))
@@ -126,6 +130,11 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let query = q_first(q, "q").filter(|s| !s.trim().is_empty());
     let severity = q_first(q, "severity").filter(|s| !s.is_empty());
     let limit: i64 = q_first(q, "limit").and_then(|v| v.parse().ok()).unwrap_or(500);
+    // ran during [from, to) (epoch ms): started before `to`, ended (or still
+    // running) at or after `from`
+    let from: Option<i64> = q_first(q, "from").and_then(|v| v.parse().ok());
+    let to: Option<i64> = q_first(q, "to").and_then(|v| v.parse().ok());
+    let now = ember_core::util::now_ms();
     let mut rows: HashMap<(String, String), ember_store::catalog::AppRow> = HashMap::new();
     if let Some(ix) = &p.index {
         for r in ix.catalog.search_apps(query, severity, 100_000).unwrap_or_default() {
@@ -140,6 +149,10 @@ fn apps(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
             // the log is final but has no end event (the driver was killed):
             // known from the listing, before the indexer has seen it
             let incomplete = t.ended_without_end_event();
+            let ended = if a.completed && a.end_time > 0 { a.end_time } else if incomplete { a.last_updated } else { now };
+            if to.is_some_and(|to| a.start_time >= to) || from.is_some_and(|from| ended < from) {
+                continue;
+            }
             let key = (app.id.clone(), a.attempt_id.clone().unwrap_or_default());
             let row = rows.get(&key);
             if !scope.can_view_listed(&app.id, &key.1, row.and_then(|r| r.view_acls.as_deref()), &a.spark_user) {

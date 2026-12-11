@@ -30,6 +30,13 @@ pub trait LogStore: Send + Sync {
     fn stat(&self, path: &str) -> io::Result<Entry>;
     /// Stream the object starting at byte `offset`.
     fn open_at(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>>;
+    /// [`Self::open_at`] for an object whose size the caller knows from a
+    /// listing: an object store then reads exactly up to `size`, in bounded
+    /// ranges, without asking for it first.
+    fn open_sized(&self, path: &str, offset: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
+        let _ = size;
+        self.open_at(path, offset)
+    }
     /// Human readable root, as configured (for the UI).
     fn display(&self) -> String;
     /// Local file-system path, if the store is local (used for zip streaming).

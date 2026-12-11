@@ -89,7 +89,7 @@ impl TailState {
             let mut lines = Lines { pos: self.offset_of(&f.path).unwrap_or(0), ..Default::default() };
             match codec_name(f.name()) {
                 None => {
-                    let mut r = BufReader::with_capacity(READ_BUF, reader.store.open_at(&f.path, lines.pos)?);
+                    let mut r = BufReader::with_capacity(READ_BUF, reader.store.open_sized(&f.path, lines.pos, f.len)?);
                     read_lines(&mut self.listener, &mut self.bytes, &mut r, &mut lines);
                 }
                 Some(codec) => {
@@ -97,7 +97,7 @@ impl TailState {
                         self.decoders.insert(k.clone(), Incremental::new(&codec)?);
                     }
                     let dec = self.decoders.get_mut(&k).expect("decoder");
-                    let raw = reader.store.open_at(&f.path, dec.raw)?;
+                    let raw = reader.store.open_sized(&f.path, dec.raw, f.len)?;
                     let mut feed = Feed { out: std::mem::take(&mut dec.carry), pos: 0, raw, dec, eof: false };
                     let buffered = {
                         let mut r = BufReader::with_capacity(READ_BUF, &mut feed);

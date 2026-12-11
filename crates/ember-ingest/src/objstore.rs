@@ -14,6 +14,7 @@
 //! and wins over the mapped Hadoop settings.
 
 use std::collections::HashMap;
+use std::time::Duration;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -212,13 +213,125 @@ fn azure_options(host: &str, h: &dyn Fn(&str) -> Option<String>, o: &mut HashMap
     }
 }
 
+/// Network limits for object storage, so that a connection that never
+/// completes (blocked egress, a proxy that is required but not set) becomes
+/// a logged error and a retry rather than a scan that never ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IoLimits {
+    /// establishing a connection
+    pub connect: Duration,
+    /// one control call (stat), and each read of a response body
+    pub request: Duration,
+    /// each body read or listing page
+    pub io: Duration,
+    /// retries after a temporary failure, with jittered backoff
+    pub retries: usize,
+    /// HTTP(S) proxy, if one must be used explicitly
+    pub proxy: Option<String>,
+}
+
+/// From `ember.io.*`, else the S3A settings a Spark job already has, else
+/// defaults that fail fast enough to notice and slow enough for big listings.
+pub fn io_limits(uri: &str, conf: &Conf) -> IoLimits {
+    let bucket = uri.split_once("://").map(|(_, r)| r.split('/').next().unwrap_or("")).unwrap_or("");
+    let s3a = |k: &str| {
+        [format!("spark.hadoop.fs.s3a.bucket.{bucket}.{k}"), format!("spark.hadoop.fs.s3a.{k}")]
+            .into_iter()
+            .find_map(|key| conf.get(&key).map(str::trim).filter(|v| !v.is_empty()).map(String::from))
+    };
+    let s3 = uri.starts_with("s3");
+    let dur = |ember: &str, hadoop: Option<&str>, default: Duration| {
+        conf.get(ember)
+            .and_then(|v| ember_core::config::parse_duration(v, "s"))
+            // Hadoop's values are plain milliseconds (or carry a unit)
+            .or_else(|| hadoop.filter(|_| s3).and_then(s3a).and_then(|v| ember_core::config::parse_duration(&v, "ms")))
+            .filter(|d| !d.is_zero())
+            .unwrap_or(default)
+    };
+    let proxy = conf.get("ember.io.proxy").map(String::from).or_else(|| {
+        let host = s3a("proxy.host").filter(|_| s3)?;
+        let port = s3a("proxy.port").unwrap_or_else(|| "8080".into());
+        let tls = s3a("proxy.secured").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        Some(format!("{}://{host}:{port}", if tls { "https" } else { "http" }))
+    });
+    IoLimits {
+        connect: dur("ember.io.connectTimeout", Some("connection.establish.timeout"), Duration::from_secs(10)),
+        request: dur("ember.io.timeout", None, Duration::from_secs(60)),
+        io: dur("ember.io.ioTimeout", Some("connection.timeout"), Duration::from_secs(60)),
+        retries: conf
+            .get("ember.io.retries")
+            .and_then(|v| v.trim().parse().ok())
+            .or_else(|| s3a("attempts.maximum").filter(|_| s3).and_then(|v| v.parse().ok()))
+            .unwrap_or(4),
+        proxy,
+    }
+}
+
+/// Where the logs are read from and how, without secrets: the line to
+/// read first when a scan does not finish.
+fn describe(uri: &str, scheme: &str, opts: &HashMap<String, String>, lim: &IoLimits) -> String {
+    let mut parts = vec![format!("{scheme}")];
+    for k in ["endpoint", "region", "bucket", "container", "filesystem", "account_name", "root", "role_arn"] {
+        if let Some(v) = opts.get(k) {
+            parts.push(format!("{k}={v}"));
+        }
+    }
+    if scheme == "s3" {
+        parts.push(if opts.contains_key("enable_virtual_host_style") { "virtual-hosted".into() } else { "path-style".into() });
+        let creds = if opts.contains_key("access_key_id") {
+            "access key from spark.hadoop.fs.s3a.access.key"
+        } else if opts.contains_key("skip_signature") {
+            "anonymous"
+        } else if std::env::var_os("AWS_ACCESS_KEY_ID").is_some() {
+            "access key from AWS_ACCESS_KEY_ID"
+        } else if std::env::var_os("AWS_WEB_IDENTITY_TOKEN_FILE").is_some() {
+            "web identity (IRSA)"
+        } else if std::env::var_os("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some() {
+            "container credentials (EKS Pod Identity)"
+        } else {
+            "the default credential chain"
+        };
+        parts.push(format!("credentials: {creds}"));
+    }
+    let _ = uri;
+    format!(
+        "{}; timeouts: connect {:?}, request {:?}, io {:?}; {} retries{}",
+        parts.join(", "),
+        lim.connect,
+        lim.request,
+        lim.io,
+        lim.retries,
+        lim.proxy.as_deref().map(|p| format!("; proxy {}", p.split('@').next_back().unwrap_or(p))).unwrap_or_default()
+    )
+}
+
 impl ObjectStore {
     pub fn new(uri: &str, conf: &Conf) -> anyhow::Result<ObjectStore> {
         opendal::install_default();
-        let (scheme, opts) = opendal_config(uri, conf)?;
+        let (scheme, mut opts) = opendal_config(uri, conf)?;
+        let lim = io_limits(uri, conf);
+        tracing::info!("log directory {uri}: {}", describe(uri, &scheme, &opts, &lim));
+        if scheme != "hdfs-native" {
+            opts.insert("context.http.connect_timeout".into(), format!("{}ms", lim.connect.as_millis()));
+            opts.insert("context.http.read_timeout".into(), format!("{}ms", lim.io.as_millis()));
+            if let Some(p) = &lim.proxy {
+                opts.insert("context.http.proxy".into(), p.clone());
+            }
+        }
         let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().thread_name("ember-io").build()?);
         let _g = rt.enter();
-        let op = opendal::Operator::via_iter(scheme.as_str(), opts)?;
+        let dir = uri.to_string();
+        let op = opendal::Operator::via_iter(scheme.as_str(), opts)?
+            // each attempt has a deadline; a missed one is a temporary error
+            .layer(opendal::layers::TimeoutLayer::new().with_timeout(lim.request).with_io_timeout(lim.io))
+            .layer(
+                opendal::layers::RetryLayer::new()
+                    .with_jitter()
+                    .with_max_times(lim.retries)
+                    .with_notify(move |e: opendal::layers::RetryEvent<'_>| {
+                        tracing::warn!("{dir}: {:?} failed (retry {} in {:?}): {}", e.op, e.attempt, e.retry_after, e.err);
+                    }),
+            );
         let op = blocking::Operator::new(op)?;
         Ok(ObjectStore { op, display: uri.to_string(), _rt: rt })
     }
@@ -268,8 +381,13 @@ impl LogStore for ObjectStore {
     }
 
     fn open_at(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>> {
+        let size = self.op.stat(path).map_err(io_err)?.content_length();
+        self.open_sized(path, offset, size)
+    }
+
+    fn open_sized(&self, path: &str, offset: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
         let r = self.op.reader(path).map_err(io_err)?;
-        Ok(Box::new(r.into_std_read(offset..).map_err(io_err)?))
+        Ok(Box::new(RangedRead { r, pos: offset, size, buf: opendal::Buffer::new(), next: FIRST_RANGE }))
     }
 
     fn display(&self) -> String {
@@ -286,6 +404,53 @@ impl LogStore for ObjectStore {
         } else {
             self.op.delete(path).map_err(io_err)
         }
+    }
+}
+
+const FIRST_RANGE: u64 = 256 << 10;
+const MAX_RANGE: u64 = 8 << 20;
+
+/// Reads an object in bounded ranged GETs that double from 256 KiB to
+/// 8 MiB: a caller that stops early (the listing reads a log's head until the
+/// environment event) costs one small request, not an open-ended download,
+/// and a full replay still streams in large requests. At most one range is
+/// held in memory.
+struct RangedRead {
+    r: blocking::Reader,
+    pos: u64,
+    /// the object's size as listed: OpenDAL rejects a range read past it
+    size: u64,
+    buf: opendal::Buffer,
+    next: u64,
+}
+
+impl Read for RangedRead {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use bytes::Buf;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if !self.buf.has_remaining() {
+            if self.pos >= self.size {
+                return Ok(0);
+            }
+            let end = (self.pos + self.next).min(self.size);
+            self.buf = match self.r.read(self.pos..end) {
+                Ok(b) => b,
+                Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => return Ok(0),
+                Err(e) => return Err(io_err(e)),
+            };
+            let got = self.buf.remaining() as u64;
+            if got == 0 {
+                return Ok(0);
+            }
+            self.pos += got;
+            self.next = (self.next * 2).min(MAX_RANGE);
+        }
+        let n = out.len().min(self.buf.chunk().len());
+        out[..n].copy_from_slice(&self.buf.chunk()[..n]);
+        self.buf.advance(n);
+        Ok(n)
     }
 }
 

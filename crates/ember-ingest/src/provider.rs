@@ -2,9 +2,10 @@
 //! `ApplicationCache`), plus Ember's additions: replay snapshots, incremental
 //! tailing of running applications, and background indexing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -46,11 +47,29 @@ pub struct LoadedApp {
 /// (size for the last index, modification time, last rolling-file index)
 type LogFingerprint = (u64, i64, Option<u64>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct LogEntry {
     fingerprint: LogFingerprint,
     app_id: Option<String>,
     attempt_id: Option<String>,
 }
+
+/// The listing as saved in `<ember.data.dir>/listing.json`, so a restart
+/// re-reads only the logs that changed (Spark: the listing database under
+/// `spark.history.store.path`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedListing {
+    version: u32,
+    log_dir: String,
+    logs: Vec<(String, LogEntry)>,
+    apps: Vec<AppListing>,
+}
+
+const LISTING_VERSION: u32 = 1;
+/// a log's path, fingerprint and listing (`None`: not an application log)
+type Listed = (String, LogFingerprint, Option<(String, String, AttemptListing)>);
+/// logs parsed between two updates of the visible listing
+const PUBLISH_EVERY: usize = 200;
 
 pub struct HistoryProvider {
     pub conf: Conf,
@@ -88,6 +107,38 @@ pub struct HistoryProvider {
     replays: ember_core::util::Slots,
     /// running attempts: the log fingerprint of the last background refresh
     live_seen: Mutex<HashMap<Key, LogFingerprint>>,
+    /// never read a whole log to list it (`ember.listing.lazy`)
+    listing_lazy: bool,
+    /// only logs modified within this window are listed (`ember.listing.maxAge`; 0: all)
+    max_age_ms: i64,
+    /// only attempts updated within this window are indexed in the background
+    index_max_age_ms: i64,
+    /// parallel log reads while listing (`ember.listing.threads`)
+    listing_threads: usize,
+    /// logs read per scan (`spark.history.fs.update.batchSize`)
+    batch_size: usize,
+    listing_file: Option<PathBuf>,
+    listing_dirty: AtomicBool,
+    last_persist: Mutex<i64>,
+    /// the log directory has been listed once (or a saved listing loaded):
+    /// the server is ready, applications appear as their logs are read
+    pub listing_ready: AtomicBool,
+    /// logs to read in the running scan, and read so far
+    pub listing_total: AtomicUsize,
+    pub listing_done: AtomicUsize,
+    /// attempts somebody opened, and when: only those are followed live
+    viewed: Mutex<HashMap<Key, i64>>,
+    tail_idle_ms: i64,
+    /// attempts dropped from the listing for age while their log still exists:
+    /// their indexed data is kept
+    aged: Mutex<HashSet<Key>>,
+    /// logs left out of the listing for age (path, modification time): the
+    /// cleaner still applies to them
+    aged_logs: Mutex<Vec<(String, i64)>>,
+    /// attempts known to be indexed at this fingerprint
+    indexed_ok: Mutex<HashSet<(Key, LogFingerprint)>>,
+    /// background work waits while the process uses more than this (bytes)
+    high_water: Option<u64>,
 }
 
 impl HistoryProvider {
@@ -101,10 +152,33 @@ impl HistoryProvider {
             .and_then(ember_core::util::parse_bytes)
             .unwrap_or(1024 * 1024);
         let conf_for_budget = conf.clone();
-        // each cold replay already uses every parser thread; more than one
-        // per two cores only adds memory
-        let replays = conf.get_usize("ember.replay.maxConcurrent", (num_threads() / 2).max(1));
-        Arc::new(HistoryProvider {
+        let mem_limit = memory_limit(&conf);
+        // each cold replay already uses every parser thread, and holds one
+        // application's state: in a small container, one at a time
+        let default_replays = match mem_limit {
+            Some(l) if l < (8 << 30) => 1,
+            _ => (num_threads() / 2).max(1),
+        };
+        let replays = conf.get_usize("ember.replay.maxConcurrent", default_replays);
+        let age = |k: &str, d: Duration| -> i64 {
+            match conf.get(k).map(str::trim) {
+                Some("0") | Some("") => 0,
+                _ => conf.get_duration(k, d).as_millis() as i64,
+            }
+        };
+        let max_age_ms = age("ember.listing.maxAge", Duration::from_secs(10 * 86_400));
+        let index_max_age_ms = match conf.get("ember.index.maxAge") {
+            Some(_) => age("ember.index.maxAge", Duration::ZERO),
+            None => max_age_ms,
+        };
+        let data_dir = PathBuf::from(conf.get_or("ember.data.dir", "./ember-data"));
+        // only where a data directory was given (the image sets one)
+        let listing_file = (conf.get("ember.data.dir").is_some() && conf.get_bool("ember.listing.persist", true)).then(|| data_dir.join("listing.json"));
+        let batch_size = match conf.get_usize("spark.history.fs.update.batchSize", usize::MAX) {
+            0 => usize::MAX,
+            n => n,
+        };
+        let me = Arc::new(HistoryProvider {
             status_conf: conf.status(),
             retained_apps: conf.get_usize("spark.history.retainedApplications", 50),
             replay_threads: conf.get_usize("ember.replay.threads", num_threads()),
@@ -132,7 +206,123 @@ impl HistoryProvider {
             cache_budget: cache_budget(&conf_for_budget),
             replays: ember_core::util::Slots::new(replays),
             live_seen: Mutex::new(HashMap::new()),
-        })
+            listing_lazy: conf_for_budget.get_bool("ember.listing.lazy", true),
+            max_age_ms,
+            index_max_age_ms,
+            listing_threads: conf_for_budget.get_usize("ember.listing.threads", 8).max(1),
+            batch_size,
+            listing_file,
+            listing_dirty: AtomicBool::new(false),
+            last_persist: Mutex::new(0),
+            listing_ready: AtomicBool::new(false),
+            listing_total: AtomicUsize::new(0),
+            listing_done: AtomicUsize::new(0),
+            viewed: Mutex::new(HashMap::new()),
+            tail_idle_ms: conf_for_budget.get_duration("ember.tail.idleTimeout", Duration::from_secs(900)).as_millis() as i64,
+            aged: Mutex::new(HashSet::new()),
+            aged_logs: Mutex::new(vec![]),
+            indexed_ok: Mutex::new(HashSet::new()),
+            high_water: conf_for_budget
+                .get("ember.memory.highWaterMb")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|mb| mb << 20)
+                .or(mem_limit.map(|l| l / 10 * 6)),
+        });
+        me.restore();
+        tracing::info!(
+            "listing logs modified in the last {}; {} parser threads, {} cold replay(s) at once, UI cache {} MiB{}",
+            if me.max_age_ms > 0 { ember_core::util::human_duration(me.max_age_ms) } else { "any time (ember.listing.maxAge=0)".into() },
+            me.replay_threads,
+            replays,
+            me.cache_budget >> 20,
+            me.high_water.map(|h| format!(", background work pauses above {} MiB", h >> 20)).unwrap_or_default()
+        );
+        me
+    }
+
+    /// Loads the listing saved by an earlier run, minus logs past the window.
+    fn restore(&self) {
+        let Some(path) = &self.listing_file else { return };
+        let Ok(f) = std::fs::File::open(path) else { return };
+        let t = std::time::Instant::now();
+        let saved: SavedListing = match serde_json::from_reader(std::io::BufReader::new(f)) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("ignoring saved listing {}: {e}", path.display());
+                return;
+            }
+        };
+        if saved.version != LISTING_VERSION || saved.log_dir != self.conf.log_directory() {
+            return;
+        }
+        let cutoff = self.cutoff();
+        let mut logs = self.logs.lock();
+        let mut apps = self.apps.write();
+        for (p, e) in saved.logs {
+            if e.fingerprint.1 <= 0 || e.fingerprint.1 >= cutoff {
+                logs.insert(p, e);
+            }
+        }
+        for mut app in saved.apps {
+            app.attempts.retain(|a| logs.contains_key(&a.log_path));
+            if !app.attempts.is_empty() {
+                apps.insert(app.id.clone(), app);
+            }
+        }
+        let n = apps.len();
+        drop(apps);
+        drop(logs);
+        if n > 0 {
+            self.listing_ready.store(true, Ordering::Relaxed);
+        }
+        tracing::info!("restored {n} applications from {} in {} ms", path.display(), t.elapsed().as_millis());
+    }
+
+    /// Saves the listing: after the first scan, then at most once a minute.
+    fn persist(&self, force: bool) {
+        let Some(path) = &self.listing_file else { return };
+        if !self.listing_dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = ember_core::util::now_ms();
+        {
+            let mut last = self.last_persist.lock();
+            if !force && now - *last < 60_000 {
+                return;
+            }
+            *last = now;
+        }
+        self.listing_dirty.store(false, Ordering::Relaxed);
+        let saved = {
+            let logs = self.logs.lock();
+            let apps = self.apps.read();
+            SavedListing {
+                version: LISTING_VERSION,
+                log_dir: self.conf.log_directory(),
+                logs: logs.iter().map(|(p, e)| (p.clone(), LogEntry { fingerprint: e.fingerprint, app_id: e.app_id.clone(), attempt_id: e.attempt_id.clone() })).collect(),
+                apps: apps.values().cloned().collect(),
+            }
+        };
+        let tmp = path.with_extension("json.tmp");
+        let write = || -> std::io::Result<()> {
+            if let Some(d) = path.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            serde_json::to_writer(&mut w, &saved)?;
+            std::io::Write::flush(&mut w)?;
+            drop(w);
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("could not save the listing to {}: {e}", path.display());
+            self.listing_dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Logs modified before this are not listed.
+    fn cutoff(&self) -> i64 {
+        if self.max_age_ms > 0 { ember_core::util::now_ms() - self.max_age_ms } else { i64::MIN }
     }
 
     /// `checkForLogs`: pick up new and changed logs, drop deleted ones.
@@ -201,10 +391,31 @@ impl HistoryProvider {
                 delete(&mut deleted, path);
             }
         }
-        let left = logs.len().saturating_sub(deleted.len());
+        // logs past ember.listing.maxAge are not listed, but are still logs
+        let mut aged = self.aged_logs.lock().clone();
+        aged.sort_by_key(|(_, m)| *m);
+        for (path, mtime) in &aged {
+            if *mtime < max_time {
+                delete(&mut deleted, path);
+            }
+        }
+        let aged_left: Vec<&String> = aged.iter().map(|(p, _)| p).filter(|p| !deleted.contains(*p)).collect();
+        let mut extra = aged_left.len();
+        let left = (logs.len() + aged.len()).saturating_sub(deleted.len());
         if left > max_num {
             let mut count = left - max_num;
             tracing::info!("cleaner: deleting {count} old event logs to keep {max_num} in total");
+            // the unlisted ones are the oldest
+            for p in aged_left {
+                if count == 0 {
+                    break;
+                }
+                if delete(&mut deleted, p) {
+                    count -= 1;
+                    extra -= 1;
+                }
+            }
+            let _ = extra;
             let mut by_age: Vec<&AppListing> = apps.iter().collect();
             by_age.sort_by_key(|a| a.attempts.iter().map(|t| t.info.last_updated).min().unwrap_or(i64::MAX));
             for app in by_age {
@@ -224,6 +435,7 @@ impl HistoryProvider {
     }
 
     fn scan_inner(&self) {
+        let t0 = std::time::Instant::now();
         let entries = match self.store.list("") {
             Ok(e) => {
                 *self.scan_error.lock() = None;
@@ -235,18 +447,37 @@ impl HistoryProvider {
                 return;
             }
         };
-        let readers: Vec<EventLogReader> = std::thread::scope(|s| {
-            // rolling directories need one more listing each: do those in parallel
-            let chunks = split(entries, num_threads() * 2);
-            let hs: Vec<_> = chunks
-                .into_iter()
-                .map(|c| s.spawn(move || c.iter().filter_map(|e| EventLogReader::from_entry(self.store.clone(), e)).collect::<Vec<_>>()))
-                .collect();
-            hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-        });
-        let mut readers = readers;
+        let cutoff = self.cutoff();
+        let listed_paths: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+        // a plain log older than the window is skipped without any request; a
+        // rolling directory needs a listing of its own to know its age
+        let (entries, mut aged_logs): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.is_dir || e.mtime_ms <= 0 || e.mtime_ms >= cutoff);
+        let mut aged_logs: Vec<(String, i64)> = aged_logs.drain(..).filter(|e| !e.name().starts_with('.')).map(|e| (e.path, e.mtime_ms)).collect();
+        let dirs = entries.iter().filter(|e| e.is_dir).count();
+        let readers: Vec<EventLogReader> = if dirs == 0 {
+            entries.iter().filter_map(|e| EventLogReader::from_entry(self.store.clone(), e)).collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let out = Mutex::new(Vec::with_capacity(entries.len()));
+            std::thread::scope(|s| {
+                for _ in 0..self.listing_threads.min(dirs) {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(e) = entries.get(i) else { break };
+                        if let Some(r) = EventLogReader::from_entry(self.store.clone(), e) {
+                            out.lock().push(r);
+                        }
+                    });
+                }
+            });
+            out.into_inner()
+        };
+        let (mut readers, old): (Vec<EventLogReader>, Vec<EventLogReader>) = readers.into_iter().partition(|r| r.modification_time() <= 0 || r.modification_time() >= cutoff);
+        aged_logs.extend(old.iter().map(|r| (r.root_path().to_string(), r.modification_time())));
+        *self.aged_logs.lock() = aged_logs;
+        // newest first, as Spark does: recent applications appear first
         readers.sort_by_key(|r| std::cmp::Reverse(r.modification_time()));
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut changed = vec![];
         {
             let logs = self.logs.lock();
@@ -259,31 +490,97 @@ impl HistoryProvider {
                 }
             }
         }
-        // parse listings in parallel
-        type Listed = (String, LogFingerprint, Option<(String, String, AttemptListing)>);
-        let results: Vec<Listed> = std::thread::scope(|s| {
-            let chunks: Vec<Vec<EventLogReader>> = split(changed, num_threads());
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
-                    ember_core::util::deep_thread("ember-listing")
-                        .spawn_scoped(s, move || {
-                            chunk
-                                .into_iter()
-                                .map(|r| {
-                                    let l = eventlog::read_listing(&r, self.end_chunk, self.fast_in_progress);
-                                    (r.root_path().to_string(), r.fingerprint(), l)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("listing thread")
-                })
-                .collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        let first = !self.listing_ready.swap(true, Ordering::Relaxed);
+        let deferred = changed.len().saturating_sub(self.batch_size);
+        changed.truncate(self.batch_size);
+        let total = changed.len();
+        self.listing_total.store(total, Ordering::Relaxed);
+        self.listing_done.store(0, Ordering::Relaxed);
+        let loud = total >= PUBLISH_EVERY || first;
+        if loud {
+            tracing::info!(
+                "listed {} in {} ms: {} logs in the window, {} to read{}",
+                self.store.display(),
+                t0.elapsed().as_millis(),
+                seen.len(),
+                total,
+                if deferred > 0 { format!(" ({deferred} more next scan: spark.history.fs.update.batchSize)") } else { String::new() }
+            );
+        }
+        // read in batches, publishing each so the UI fills in as it goes
+        let mut last_log = std::time::Instant::now();
+        let mut rest = changed;
+        while !rest.is_empty() {
+            let batch: Vec<EventLogReader> = rest.drain(..rest.len().min(PUBLISH_EVERY)).collect();
+            let results = self.read_listings(batch);
+            self.publish(results);
+            let done = self.listing_done.load(Ordering::Relaxed);
+            if loud && (last_log.elapsed() >= Duration::from_secs(5) || rest.is_empty()) {
+                last_log = std::time::Instant::now();
+                tracing::info!(
+                    "listing: read {done}/{total} logs, {} applications, {:.0} s{}",
+                    self.app_count(),
+                    t0.elapsed().as_secs_f64(),
+                    ember_core::util::rss_bytes().map(|b| format!(", rss {} MiB", b >> 20)).unwrap_or_default()
+                );
+            }
+        }
+        // logs that disappeared, or aged out of the window
+        let mut logs = self.logs.lock();
+        let mut apps = self.apps.write();
+        let gone: Vec<String> = logs.keys().filter(|p| !seen.contains(*p)).cloned().collect();
+        let mut aged = self.aged.lock();
+        aged.clear();
+        for p in gone {
+            self.listing_dirty.store(true, Ordering::Relaxed);
+            if let Some(e) = logs.remove(&p)
+                && let Some(id) = e.app_id
+            {
+                if listed_paths.contains(&p) {
+                    aged.insert((id.clone(), e.attempt_id.clone()));
+                }
+                if let Some(app) = apps.get_mut(&id) {
+                    app.attempts.retain(|a| a.log_path != p);
+                    if app.attempts.is_empty() {
+                        apps.remove(&id);
+                    }
+                }
+                self.cache.lock().retain(|(k, _)| !(k.0 == id && k.1 == e.attempt_id));
+            }
+        }
+        drop(aged);
+        drop(apps);
+        drop(logs);
+        *self.last_scan_ms.lock() = ember_core::util::now_ms();
+        self.persist(first);
+        self.after_scan();
+    }
+
+    /// `read_listing` for each log, on `ember.listing.threads` threads.
+    fn read_listings(&self, batch: Vec<EventLogReader>) -> Vec<Listed> {
+        let next = AtomicUsize::new(0);
+        let out = Mutex::new(Vec::with_capacity(batch.len()));
+        std::thread::scope(|s| {
+            for _ in 0..self.listing_threads.min(batch.len()) {
+                ember_core::util::deep_thread("ember-listing")
+                    .spawn_scoped(s, || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(r) = batch.get(i) else { break };
+                        let l = eventlog::read_listing(r, self.end_chunk, self.fast_in_progress, self.listing_lazy);
+                        out.lock().push((r.root_path().to_string(), r.fingerprint(), l));
+                        self.listing_done.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .expect("listing thread");
+            }
         });
+        out.into_inner()
+    }
+
+    fn publish(&self, results: Vec<Listed>) {
         let mut logs = self.logs.lock();
         let mut apps = self.apps.write();
         for (path, fp, listing) in results {
+            self.listing_dirty.store(true, Ordering::Relaxed);
             match listing {
                 Some((id, name, attempt)) => {
                     let attempt_id = attempt.info.attempt_id.clone();
@@ -301,39 +598,58 @@ impl HistoryProvider {
                 }
             }
         }
-        // logs that disappeared
-        let gone: Vec<String> = logs.keys().filter(|p| !seen.contains(*p)).cloned().collect();
-        for p in gone {
-            if let Some(e) = logs.remove(&p)
-                && let Some(id) = e.app_id {
-                    if let Some(app) = apps.get_mut(&id) {
-                        app.attempts.retain(|a| a.log_path != p);
-                        if app.attempts.is_empty() {
-                            apps.remove(&id);
-                        }
-                    }
-                    self.cache.lock().retain(|(k, _)| !(k.0 == id && k.1 == e.attempt_id));
-                }
-        }
-        drop(apps);
-        drop(logs);
-        *self.last_scan_ms.lock() = ember_core::util::now_ms();
-        self.after_scan();
     }
 
-    /// Ember: keep running apps' tails current and queue finished apps for
-    /// indexing.
+    /// After a replay: an attempt listed without reading its end (a lazy
+    /// listing) gets its real end time and completion from the replay.
+    fn refine(&self, app_id: &str, attempt: &AttemptListing, store: &AppStore) -> Option<AttemptListing> {
+        if attempt.end_known {
+            return None;
+        }
+        let infos = &store.app_info.as_ref()?.attempts;
+        let info = infos.iter().find(|i| i.attempt_id == attempt.info.attempt_id).or(infos.first())?;
+        let mut apps = self.apps.write();
+        let app = apps.get_mut(app_id)?;
+        let a = app.attempts.iter_mut().find(|a| a.log_path == attempt.log_path && a.fingerprint == attempt.fingerprint)?;
+        a.info.completed = info.completed;
+        a.info.end_time = info.end_time;
+        a.info.duration = info.duration;
+        a.end_known = true;
+        let refined = a.clone();
+        self.listing_dirty.store(true, Ordering::Relaxed);
+        Some(refined)
+    }
+
+    /// Ember: keep the running apps somebody is looking at current, and
+    /// queue finished apps for indexing, newest first. Nothing here replays a
+    /// log nobody asked for except the background indexer, one at a time.
     fn after_scan(&self) {
         let apps: Vec<AppListing> = self.apps.read().values().cloned().collect();
-        let live: std::collections::HashSet<Key> =
-            apps.iter().flat_map(|a| a.attempts.iter().map(move |t| (a.id.clone(), t.info.attempt_id.clone()))).collect();
-        self.tails.lock().retain(|k, _| live.contains(k));
+        let live: HashSet<Key> = apps.iter().flat_map(|a| a.attempts.iter().map(move |t| (a.id.clone(), t.info.attempt_id.clone()))).collect();
+        let now = ember_core::util::now_ms();
+        // live state is kept only for attempts opened recently
+        let viewed: HashSet<Key> = {
+            let mut v = self.viewed.lock();
+            v.retain(|k, t| live.contains(k) && now - *t < self.tail_idle_ms);
+            v.keys().cloned().collect()
+        };
+        {
+            let mut tails = self.tails.lock();
+            let before = tails.len();
+            tails.retain(|k, _| viewed.contains(k));
+            if tails.len() < before {
+                tracing::info!("stopped following {} running application(s) nobody has opened for {}", before - tails.len(), ember_core::util::human_duration(self.tail_idle_ms));
+            }
+        }
+        self.persist(false);
         let Some(ix) = self.index.clone() else { return };
         // attempts whose logs disappeared since the last scan (an empty listing
-        // is treated as a storage hiccup, not as every log being deleted)
+        // is treated as a storage hiccup, not as every log being deleted);
+        // attempts that only aged out of the window keep their indexed data
         if !live.is_empty() {
+            let aged = self.aged.lock().clone();
             let mut known = self.known.lock();
-            for k in known.difference(&live) {
+            for k in known.difference(&live).filter(|k| !aged.contains(*k)) {
                 ix.forget(&k.0, k.1.as_deref());
             }
             *known = live.clone();
@@ -341,7 +657,6 @@ impl HistoryProvider {
         // statement retention, at most once an hour
         {
             let mut last = self.last_retention.lock();
-            let now = ember_core::util::now_ms();
             if now - *last > 3_600_000 {
                 *last = now;
                 if let Err(e) = ix.queries.apply_retention(ix.query_retention_days, now) {
@@ -353,23 +668,41 @@ impl HistoryProvider {
                 }
             }
         }
-        let mut q = self.queue.lock();
-        for app in &apps {
-            for a in &app.attempts {
-                let key = (app.id.clone(), a.info.attempt_id.clone());
-                if a.finished() && !ix.is_indexed(&app.id, a) && !q.iter().any(|(k, _)| *k == key) {
-                    q.push_back((key, None));
+        // finished attempts not indexed yet, within ember.index.maxAge, newest first
+        let index_cutoff = if self.index_max_age_ms > 0 { now - self.index_max_age_ms } else { i64::MIN };
+        let mut todo: Vec<(i64, Key)> = vec![];
+        {
+            let mut ok = self.indexed_ok.lock();
+            ok.retain(|(k, _)| live.contains(k));
+            for app in &apps {
+                for a in app.attempts.iter().filter(|a| a.finished() && a.info.last_updated >= index_cutoff) {
+                    let key: Key = (app.id.clone(), a.info.attempt_id.clone());
+                    if ok.contains(&(key.clone(), a.fingerprint)) {
+                        continue;
+                    }
+                    if ix.is_indexed(&app.id, a) {
+                        ok.insert((key, a.fingerprint));
+                    } else {
+                        todo.push((a.info.last_updated, key));
+                    }
                 }
             }
         }
-        drop(q);
-        // running apps whose log changed: refresh the live state, index it
-        // (catalog row, statements) and serve that view to requests
-        self.live_seen.lock().retain(|k, _| live.contains(k));
+        todo.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        {
+            let mut q = self.queue.lock();
+            // requests' hand-offs (with a store) stay in front
+            let queued: HashSet<Key> = q.iter().filter(|(_, h)| h.is_some()).map(|(k, _)| k.clone()).collect();
+            q.retain(|(_, h)| h.is_some());
+            q.extend(todo.into_iter().filter(|(_, k)| !queued.contains(k)).map(|(_, k)| (k, None)));
+        }
+        // running apps that somebody is looking at and whose log changed:
+        // refresh the live state, index it and serve that view to requests
+        self.live_seen.lock().retain(|k, _| viewed.contains(k));
         for app in &apps {
             for a in app.attempts.iter().filter(|a| !a.finished()) {
                 let key: Key = (app.id.clone(), a.info.attempt_id.clone());
-                if self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
+                if !viewed.contains(&key) || self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
                     continue;
                 }
                 let lock = self.loading.lock().entry(key.clone()).or_default().clone();
@@ -385,6 +718,31 @@ impl HistoryProvider {
                 self.cache_put(key, self.loaded(app, a, store, source, events, t));
             }
         }
+    }
+
+    /// Background work waits while the process is above the high-water
+    /// mark, first shrinking the UI cache. Returns false if it gave up.
+    fn wait_for_memory(&self) -> bool {
+        let Some(high) = self.high_water else { return true };
+        let mut warned = false;
+        for _ in 0..600 {
+            let Some(rss) = ember_core::util::rss_bytes() else { return true };
+            if rss < high {
+                return true;
+            }
+            // drop the least recently used half of the cache (the newest stays)
+            {
+                let mut cache = self.cache.lock();
+                let n = cache.len() / 2;
+                cache.drain(..n);
+            }
+            if !warned {
+                tracing::info!("background indexing paused: rss {} MiB is above {} MiB", rss >> 20, high >> 20);
+                warned = true;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        false
     }
 
     fn loaded(&self, app: &AppListing, a: &AttemptListing, store: Arc<AppStore>, source: Source, events: u64, t: std::time::Instant) -> Arc<LoadedApp> {
@@ -434,12 +792,21 @@ impl HistoryProvider {
             // for the same app waits for this replay instead of starting another
             let store = match hint {
                 Some(s) => Some(s),
-                None => self.load_for_index(&app, &a),
+                None => {
+                    if !self.wait_for_memory() {
+                        // still too full: try again after the next scan
+                        self.queue.lock().push_back((key, None));
+                        break;
+                    }
+                    self.load_for_index(&app, &a)
+                }
             };
             let Some(store) = store else { continue };
+            let a = self.refine(&app.id, &a, &store).unwrap_or(a);
             match ix.index(&app.id, &app.name, &a, &store) {
                 Ok(_) => {
                     self.indexed_total.fetch_add(1, Ordering::Relaxed);
+                    self.indexed_ok.lock().insert((key, a.fingerprint));
                 }
                 Err(e) => {
                     self.index_failures.fetch_add(1, Ordering::Relaxed);
@@ -507,6 +874,7 @@ impl HistoryProvider {
         let app = self.app_listing(app_id)?;
         let attempt = app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == attempt_id)?.clone();
         let key = (app_id.to_string(), attempt_id.map(|s| s.to_string()));
+        self.viewed.lock().insert(key.clone(), ember_core::util::now_ms());
         if let Some(hit) = self.cached(&key, &attempt) {
             return Some(hit);
         }
@@ -521,6 +889,7 @@ impl HistoryProvider {
         let (store, source, events) = self.load_store(app_id, &attempt, false)?;
         let store = Arc::new(store);
         tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
+        let attempt = self.refine(app_id, &attempt, &store).unwrap_or(attempt);
         if attempt.finished() && source != Source::Snapshot
             && let Some(ix) = &self.index
                 && !ix.is_indexed(app_id, &attempt) {
@@ -676,33 +1045,37 @@ impl HistoryProvider {
         self.conf.log_directory()
     }
 
+    /// `ember.listing.maxAge` in ms (0: no limit).
+    pub fn max_age_ms(&self) -> i64 {
+        self.max_age_ms
+    }
+
     pub fn app_count(&self) -> usize {
         self.apps.read().len()
     }
 
 }
 
-fn split<T>(v: Vec<T>, n: usize) -> Vec<Vec<T>> {
-    let mut out: Vec<Vec<T>> = (0..n.max(1)).map(|_| vec![]).collect();
-    let len = out.len();
-    for (i, x) in v.into_iter().enumerate() {
-        out[i % len].push(x);
-    }
-    out
-}
-
+/// Parser threads: the container's CPUs (see [`ember_core::util::container_cpus`]).
 pub fn num_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    ember_core::util::container_cpus()
 }
 
-/// The UI cache's memory budget: `ember.cache.maxMemoryMb`, else 40% of the
-/// container's memory limit (Kubernetes), else 2 GiB.
+/// The memory this process should stay within: `ember.memory.limitMb`, else
+/// the container's limit (Kubernetes `limits.memory`).
+fn memory_limit(conf: &Conf) -> Option<u64> {
+    conf.get("ember.memory.limitMb").and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20).or_else(ember_core::util::container_memory_limit)
+}
+
+/// The UI cache's memory budget: `ember.cache.maxMemoryMb`, else 25% of the
+/// memory limit, else 2 GiB. The rest is for replays in progress (each holds
+/// one application's state) and the indexer.
 fn cache_budget(conf: &Conf) -> usize {
     if let Some(mb) = conf.get("ember.cache.maxMemoryMb").and_then(|v| v.trim().parse::<usize>().ok()) {
         return mb << 20;
     }
-    match ember_core::util::container_memory_limit() {
-        Some(limit) => (limit as f64 * 0.4) as usize,
+    match memory_limit(conf) {
+        Some(limit) => (limit / 4) as usize,
         None => 2 << 30,
     }
 }

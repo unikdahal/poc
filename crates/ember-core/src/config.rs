@@ -152,6 +152,15 @@ impl Conf {
             retained_dead_executors: self.get_usize("spark.ui.retainedDeadExecutors", 100),
             retained_executions: self.get_usize("spark.sql.ui.retainedExecutions", 1000),
             max_graph_root_nodes: self.get_usize("spark.ui.dagGraph.retainedRootRDDs", i32::MAX as usize),
+            max_total_tasks: self.get("ember.ui.maxTotalTasks").and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| {
+                // ~1.1 KB a task: a third of the memory limit for one application
+                let limit = self
+                    .get("ember.memory.limitMb")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|mb| mb << 20)
+                    .or_else(crate::util::container_memory_limit);
+                limit.map(|l| (l / 3 / 1100) as usize).unwrap_or(usize::MAX)
+            }),
             streaming: crate::status::streaming::StreamingConf {
                 retained_queries: self.get_usize("spark.sql.streaming.ui.retainedQueries", 100),
                 retained_progress: self.get_usize("spark.sql.streaming.ui.retainedProgressUpdates", 100),
@@ -178,6 +187,10 @@ pub struct StatusConfig {
     pub retained_executions: usize,
     pub max_graph_root_nodes: usize,
     pub streaming: crate::status::streaming::StreamingConf,
+    /// Ember: tasks kept across the whole application (`ember.ui.maxTotalTasks`).
+    /// `spark.ui.retainedTasks` bounds each stage; this bounds an application
+    /// with thousands of large stages, whose tasks would not fit in memory.
+    pub max_total_tasks: usize,
 }
 
 impl Default for StatusConfig {
@@ -190,6 +203,7 @@ impl Default for StatusConfig {
             retained_executions: 1000,
             max_graph_root_nodes: i32::MAX as usize,
             streaming: Default::default(),
+            max_total_tasks: usize::MAX,
         }
     }
 }

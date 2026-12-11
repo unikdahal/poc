@@ -733,6 +733,31 @@ impl AppStatusListener {
         }
     }
 
+    /// Over `max_total_tasks`: thin the finished stages, oldest first, to
+    /// 1,000 tasks each (keeping the latest to finish), until the application
+    /// is at 80% of the cap; then, if needed, running stages the same way.
+    fn trim_all_tasks(&mut self) {
+        let target = self.conf.max_total_tasks / 10 * 8;
+        let mut keys: Vec<(i32, i32)> = self.store.stage_tasks.iter().filter(|(_, ids)| ids.len() > 1000).map(|(k, _)| *k).collect();
+        keys.sort_by_key(|k| (self.live_stages.contains_key(k), *k));
+        for key in keys {
+            if self.store.tasks.len() <= target {
+                break;
+            }
+            let mut v: Vec<(i64, i64)> = self.store.tasks_of_stage(key).iter().map(|t| (t.completion_time(), t.task_id)).collect();
+            v.sort();
+            let excess = self.store.tasks.len() - target;
+            let n = (v.len() - 1000).min(excess);
+            for (_, id) in v.iter().take(n) {
+                self.store.delete_task(*id);
+            }
+            self.store.trimmed_tasks += n as u64;
+            if let Some(stage) = self.live_stages.get_mut(&key) {
+                stage.saved_tasks -= n as i64;
+            }
+        }
+    }
+
     fn cleanup_tasks(&mut self, key: (i32, i32)) {
         let Some(stage) = self.live_stages.get(&key) else { return };
         let saved = stage.saved_tasks;
@@ -1226,6 +1251,9 @@ impl AppStatusListener {
         }
         if need_cleanup {
             self.cleanup_tasks(key);
+        }
+        if self.store.tasks.len() > self.conf.max_total_tasks {
+            self.trim_all_tasks();
         }
         if let Some(i) = self.live_executors.get(&info.executor_id).copied() {
             self.executors[i].active_tasks += 1;

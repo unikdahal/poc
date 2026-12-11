@@ -210,7 +210,7 @@ impl EventLogReader {
     }
 
     pub fn open_decoded(&self, f: &LogFile) -> std::io::Result<Box<dyn Read + Send>> {
-        codec::open(codec_name(f.name()).as_deref(), self.store.open_at(&f.path, 0)?)
+        codec::open(codec_name(f.name()).as_deref(), self.store.open_sized(&f.path, 0, f.len)?)
     }
 
     /// Calls `f` for every line of the (decompressed) event log files.
@@ -244,7 +244,7 @@ impl EventLogReader {
 
 // ---------------------------------------------------------------- listing
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AttemptListing {
     pub info: ApplicationAttemptInfo,
     pub log_path: String,
@@ -257,6 +257,16 @@ pub struct AttemptListing {
     /// attempt as incomplete forever, and so does `/api/v1`; Ember treats it
     /// as finished internally (no live tail, snapshot, indexed).
     pub final_log: bool,
+    /// The end time and completion come from the log's end event. `false`:
+    /// the listing did not read far enough to find it (a compressed log, or
+    /// a final log whose last chunk lacks it), so they are taken from the
+    /// file's name and modification time until the log is replayed.
+    #[serde(default = "yes")]
+    pub end_known: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl AttemptListing {
@@ -271,7 +281,7 @@ impl AttemptListing {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppListing {
     pub id: String,
     pub name: String,
@@ -338,7 +348,13 @@ impl ListingState {
 
 /// `doMergeApplicationListing`: read just enough of the log to build its
 /// listing entry (app start/env update from the head, app end from the tail).
-pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: bool) -> Option<(String, String, AttemptListing)> {
+/// With `lazy`, listing never reads a whole log: its head (to the environment
+/// event) and, for an uncompressed final log, its last `end_chunk` bytes,
+/// whatever its size. Spark also decodes the whole of a compressed log and
+/// re-parses a log whose last chunk lacks the end event. A compressed final
+/// log is listed as completed at its modification time (`end_known: false`)
+/// until it is replayed or indexed, which fills in the end event's values.
+pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: bool, lazy: bool) -> Option<(String, String, AttemptListing)> {
     let now = crate::util::now_ms();
     let mtime = reader.modification_time();
     let mut st = ListingState {
@@ -362,12 +378,21 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
         !(should_halt && st.id.is_some() && st.got_env)
     });
     let look_for_end = should_halt && (completed_file || !fast_in_progress);
+    let mut end_known = true;
     if look_for_end && st.id.is_some() && !st.completed {
         let mut whole_last = false;
-        if let Some(last) = files.last() {
+        let last = files.last();
+        if lazy && last.is_some_and(|f| codec_name(f.name()).is_some()) {
+            // a compressed log cannot be read from an offset: its end comes
+            // from the file's name and modification time until it is replayed
+            end_known = false;
+        } else if let Some(last) = last {
             whole_last = scan_tail(reader, last, end_chunk, |line| st.apply(line, now, mtime));
         }
-        if !st.completed {
+        // the end event is the log's last line: not in the last chunk means
+        // the driver died without one. Spark re-parses the whole log to be
+        // sure; lazily, the last chunk is taken as the answer.
+        if !st.completed && end_known && !(lazy && !whole_last) {
             // end event not in the tail chunk: re-parse the log, as Spark does,
             // except a last file the tail scan already read whole (a
             // compressed one is decoded from its start anyway)
@@ -381,6 +406,13 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
         }
     }
     let id = st.id?;
+    if !end_known && completed_file && !st.completed {
+        // the usual case: a final log does end with the end event
+        st.completed = true;
+        st.end = mtime;
+        st.last_updated = mtime;
+        st.duration = if st.start >= 0 { (mtime - st.start).max(0) } else { 0 };
+    }
     let listing = AttemptListing {
         info: ApplicationAttemptInfo {
             attempt_id: st.attempt_id,
@@ -397,6 +429,7 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
         last_index: reader.last_index(),
         fingerprint: reader.fingerprint(),
         final_log: completed_file,
+        end_known: end_known || !completed_file,
     };
     Some((id, st.name, listing))
 }
@@ -408,7 +441,7 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
 fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl FnMut(&str)) -> bool {
     if codec_name(f.name()).is_none() {
         let target = f.len.saturating_sub(chunk);
-        if let Ok(file) = reader.store.open_at(&f.path, target) {
+        if let Ok(file) = reader.store.open_sized(&f.path, target, f.len) {
             let mut r = BufReader::new(file);
             let mut first = target > 0;
             let mut line = String::new();
@@ -541,7 +574,7 @@ mod listing_tests {
         let reader = EventLogReader::open(store, "app-crashed.zstd").unwrap();
         bytes.store(0, Ordering::Relaxed);
         opens.store(0, Ordering::Relaxed);
-        let (id, _, a) = read_listing(&reader, 1 << 20, true).unwrap();
+        let (id, _, a) = read_listing(&reader, 1 << 20, true, false).unwrap();
         assert_eq!(id, "app-fixture-skew");
         assert!(!a.info.completed && a.final_log);
         // the head pass (up to the environment) and one full decode by the

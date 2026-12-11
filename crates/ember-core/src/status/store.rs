@@ -43,6 +43,11 @@ pub struct AppStore {
     /// Structured Streaming runs by run id
     #[serde(default)]
     pub streaming: BTreeMap<String, crate::status::streaming::StreamingQuery>,
+    /// Ember: task rows dropped to stay within `ember.ui.maxTotalTasks`
+    /// (stage and job totals are unaffected; only per-task rows and the
+    /// task-metric quantiles of the oldest stages are)
+    #[serde(default)]
+    pub trimmed_tasks: u64,
 }
 
 impl AppStore {

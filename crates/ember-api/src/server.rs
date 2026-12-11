@@ -147,8 +147,10 @@ fn healthz(s: &Server) -> Response<Body> {
 /// application list is complete. A scan that could not list the directory
 /// still counts (the UI then says why the list is empty) but is reported.
 fn readyz(s: &Server) -> Response<Body> {
-    if s.p.scans_done.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-        return plain(StatusCode::SERVICE_UNAVAILABLE, "first scan of the log directory has not finished\n".into());
+    // as Spark's history server: ready once the log directory is listed;
+    // applications appear as their logs are read
+    if !s.p.listing_ready.load(std::sync::atomic::Ordering::Relaxed) {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "the log directory has not been listed yet\n".into());
     }
     match s.p.scan_error.lock().clone() {
         Some(e) => plain(StatusCode::OK, format!("ready; last scan could not list the log directory: {e}\n")),

@@ -366,3 +366,13 @@ nav > div:first-child .nav-heading { margin-top: 14px; }
   .result-tabs { gap: 14px; padding: 0 10px; }
   .result-tools, .result-footer { padding: 10px; }
 }
+
+@media (max-width: 700px) {
+  .result-table { min-width: 0; }
+  .result-table tr > :is(:nth-child(3), :nth-child(4), :nth-child(6), :nth-child(7), :nth-child(8)) { display: none; }
+  .result-table th:first-child { width: 97px !important; }
+  .result-table th:nth-child(5) { width: 70px !important; }
+  .result-table th, .result-table [aria-selected] td, .result-table [aria-selected] td:first-child { padding-inline: 6px; }
+  .result-badge { padding-inline: 4px; font-size: 11px; }
+  .duration-cell i { display: none; }
+}

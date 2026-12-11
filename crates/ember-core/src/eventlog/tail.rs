@@ -10,6 +10,7 @@
 //! compressed ones (whose in-progress files are a series of independent
 //! frames) are decoded from the start and the consumed prefix is skipped.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 
 use super::codec::Incremental;
@@ -26,17 +27,17 @@ fn norm(p: &str) -> String {
 pub struct TailState {
     /// decoding position of each compressed file, so a refresh reads only
     /// what was appended
-    decoders: std::collections::HashMap<String, Incremental>,
+    decoders: HashMap<String, Incremental>,
     /// whether statements were handed off to the indexer; from then on
     /// this tail's statements are written as appended batches
     handed_off: bool,
     listener: AppStatusListener,
     /// file path -> decoded bytes consumed up to the last complete line
-    consumed: Vec<(String, u64)>,
+    consumed: HashMap<String, u64>,
     /// a trailing line without its newline yet, re-read next time
     partial: Option<String>,
     /// earlier files of a rolling log that are complete
-    done: Vec<String>,
+    done: HashSet<String>,
     root: String,
     first_file: String,
     pub events: u64,
@@ -49,9 +50,9 @@ impl TailState {
             decoders: Default::default(),
             handed_off: false,
             listener: AppStatusListener::new(conf, Some(last_updated)),
-            consumed: vec![],
+            consumed: HashMap::new(),
             partial: None,
-            done: vec![],
+            done: HashSet::new(),
             root: reader.root_path().to_string(),
             first_file: reader.event_files().first().map(|f| f.path.clone()).unwrap_or_default(),
             events: 0,
@@ -64,14 +65,14 @@ impl TailState {
     /// The `.inprogress` -> final rename keeps the state usable.
     pub fn compatible(&self, reader: &EventLogReader) -> bool {
         let files = reader.event_files();
-        norm(reader.root_path()) == norm(&self.root)
-            && files.first().map(|f| norm(&f.path)) == Some(norm(&self.first_file))
-            && self.consumed.iter().all(|(p, _)| files.iter().any(|f| norm(&f.path) == *p))
-    }
-
-    fn offset_of(&self, path: &str) -> Option<u64> {
-        let k = norm(path);
-        self.consumed.iter().find(|(p, _)| *p == k).map(|x| x.1)
+        if norm(reader.root_path()) != norm(&self.root)
+            || files.first().map(|f| norm(&f.path)) != Some(norm(&self.first_file)) {
+            return false;
+        }
+        // Normalize each rolling filename once instead of rescanning the
+        // complete listing for every previously consumed segment.
+        let paths: HashSet<_> = files.iter().map(|file| norm(&file.path)).collect();
+        self.consumed.keys().all(|path| paths.contains(path))
     }
 
     /// Reads whatever was appended since the last call. Returns the number of
@@ -86,7 +87,7 @@ impl TailState {
             if !is_last && self.done.contains(&k) {
                 continue;
             }
-            let mut lines = Lines { pos: self.offset_of(&f.path).unwrap_or(0), ..Default::default() };
+            let mut lines = Lines { pos: self.consumed.get(&k).copied().unwrap_or(0), ..Default::default() };
             match codec_name(f.name()) {
                 None => {
                     let mut r = BufReader::with_capacity(READ_BUF, reader.store.open_sized(&f.path, lines.pos, f.len)?);
@@ -117,7 +118,7 @@ impl TailState {
             if let Some(e) = lines.err {
                 // the file is not finished with: neither done nor its partial
                 // line replaced
-                self.set_consumed(k, lines.pos);
+                self.consumed.insert(k, lines.pos);
                 self.events += applied;
                 return Err(e);
             }
@@ -134,23 +135,16 @@ impl TailState {
                     }
                     lines.pos += t.len() as u64;
                 }
-                self.done.push(k.clone());
+                self.done.insert(k.clone());
                 // a finished rolling file is never read again
                 self.decoders.remove(&k);
             } else {
                 self.partial = trailing;
             }
-            self.set_consumed(k, lines.pos);
+            self.consumed.insert(k, lines.pos);
         }
         self.events += applied;
         Ok(applied)
-    }
-
-    fn set_consumed(&mut self, k: String, pos: u64) {
-        match self.consumed.iter_mut().find(|(p, _)| *p == k) {
-            Some(e) => e.1 = pos,
-            None => self.consumed.push((k, pos)),
-        }
     }
 
     /// The store a full replay would produce right now.
@@ -215,7 +209,7 @@ impl TailState {
     }
 
     pub fn consumed_bytes(&self) -> u64 {
-        self.consumed.iter().map(|x| x.1).sum()
+        self.consumed.values().sum()
     }
 }
 

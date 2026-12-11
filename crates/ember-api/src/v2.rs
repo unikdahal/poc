@@ -396,12 +396,13 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
 fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     let stage: Option<i32> = q_first(q, "stage").and_then(|s| s.parse().ok());
     let attempt: Option<i32> = q_first(q, "attempt").and_then(|s| s.parse().ok());
-    let mut tasks: Vec<_> = st
-        .tasks
-        .values()
-        .filter(|t| stage.is_none_or(|s| s == t.stage_id) && attempt.is_none_or(|a| a == t.stage_attempt_id))
-        .collect();
-    tasks.sort_by_key(|t| (t.launch_time, t.task_id));
+    let mut tasks: Vec<_> = match (stage, attempt) {
+        (Some(s), Some(a)) => st.tasks_of_stage((s, a)),
+        _ => st.tasks.values()
+            .filter(|t| stage.is_none_or(|s| s == t.stage_id) && attempt.is_none_or(|a| a == t.stage_attempt_id))
+            .collect(),
+    };
+    tasks.sort_unstable_by_key(|t| (t.launch_time, t.task_id));
     let (start, end) = cost::app_window(st);
     let t0 = tasks.first().map(|t| t.launch_time.min(start)).unwrap_or(start);
     let mut execs: Vec<String> = st.executors.keys().cloned().collect();
@@ -414,23 +415,6 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     let stage_idx: HashMap<(i32, i32), i32> = stages.iter().enumerate().map(|(i, k)| (*k, i as i32)).collect();
     let statuses = ["SUCCESS", "FAILED", "KILLED", "RUNNING"];
     let n = tasks.len();
-    let mut ids = Vec::with_capacity(n * 8);
-    let mut s0 = Vec::with_capacity(n * 8);
-    let mut du = Vec::with_capacity(n * 4);
-    let mut ln = Vec::with_capacity(n * 4);
-    let mut sg = Vec::with_capacity(n * 4);
-    let mut ss = Vec::with_capacity(n * 4);
-    let now = end.max(start);
-    for t in &tasks {
-        let running = t.status == "RUNNING";
-        let d = if running { now - t.launch_time } else { t.duration };
-        ids.extend_from_slice(&(t.task_id as f64).to_le_bytes());
-        s0.extend_from_slice(&((t.launch_time - t0) as f64).to_le_bytes());
-        du.extend_from_slice(&(d.max(0) as f32).to_le_bytes());
-        ln.extend_from_slice(&lane.get(t.executor_id.as_str()).copied().unwrap_or(-1).to_le_bytes());
-        sg.extend_from_slice(&stage_idx.get(&(t.stage_id, t.stage_attempt_id)).copied().unwrap_or(-1).to_le_bytes());
-        ss.extend_from_slice(&(statuses.iter().position(|s| *s == t.status).unwrap_or(3) as i32).to_le_bytes());
-    }
     let header = json!({
         "n": n,
         "t0": t0,
@@ -446,12 +430,26 @@ fn timeline(st: &AppStore, q: &Query) -> Response<Body> {
     while !(8 + h.len()).is_multiple_of(8) {
         h.push(b' ');
     }
-    let mut out = Vec::with_capacity(8 + h.len() + n * 28);
+    // Write the six columns directly into the final 32-byte-per-task
+    // payload. No second copy of the timeline or growth on the last column.
+    let offset = 8 + h.len();
+    let mut out = Vec::with_capacity(offset + n * 32);
     out.extend_from_slice(b"EMB2");
     out.extend_from_slice(&(h.len() as u32).to_le_bytes());
     out.extend_from_slice(&h);
-    for part in [ids, s0, du, ln, sg, ss] {
-        out.extend_from_slice(&part);
+    out.resize(offset + n * 32, 0);
+    let data = &mut out[offset..];
+    for (i, t) in tasks.into_iter().enumerate() {
+        let d = if t.status == "RUNNING" { end.max(start) - t.launch_time } else { t.duration };
+        let executor = lane.get(t.executor_id.as_str()).copied().unwrap_or(-1);
+        let stage = stage_idx.get(&(t.stage_id, t.stage_attempt_id)).copied().unwrap_or(-1);
+        let status = statuses.iter().position(|s| *s == t.status).unwrap_or(3) as i32;
+        data[8 * i..][..8].copy_from_slice(&(t.task_id as f64).to_le_bytes());
+        data[8 * n + 8 * i..][..8].copy_from_slice(&((t.launch_time - t0) as f64).to_le_bytes());
+        data[16 * n + 4 * i..][..4].copy_from_slice(&(d.max(0) as f32).to_le_bytes());
+        data[20 * n + 4 * i..][..4].copy_from_slice(&executor.to_le_bytes());
+        data[24 * n + 4 * i..][..4].copy_from_slice(&stage.to_le_bytes());
+        data[28 * n + 4 * i..][..4].copy_from_slice(&status.to_le_bytes());
     }
     Response::builder()
         .status(200)
@@ -497,7 +495,15 @@ fn app_sql_slot(st: &AppStore, q: &Query) -> R {
     let mut failed_count = 0usize;
     let mut slow_count = 0usize;
     let mut slot_durs: Vec<i64> = Vec::new();
-    let mut rows: Vec<(bool, i64, i64, Value)> = Vec::new();
+    // Sort lightweight keys, materializing descriptions and JSON
+    // only for the requested rows.
+    let mut rows = Vec::new();
+    let mut matched = 0;
+    let compare = |a: &(bool, i64, i64, usize), b: &(bool, i64, i64, usize)| match sort {
+        "duration" => b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)),
+        "oldest" => a.1.cmp(&b.1),
+        _ => b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)),
+    };
 
     for e in st.sql_executions.values() {
         let status = e.execution_status();
@@ -507,10 +513,9 @@ fn app_sql_slot(st: &AppStore, q: &Query) -> R {
         }
         in_slot += 1;
 
-        let end = e.completion_time.unwrap_or_else(|| if is_run { now } else { e.submission_time });
+        let end = e.completion_time.unwrap_or(if is_run { now } else { e.submission_time });
         let dur = (end - e.submission_time).max(0);
         let failed_jobs = e.jobs.entries.iter().filter(|(_, s)| matches!(s, ember_core::status::model::JobStatus::Failed)).count();
-        let running_jobs = e.jobs.entries.iter().filter(|(_, s)| matches!(s, ember_core::status::model::JobStatus::Running)).count();
         let is_fail = status == "FAILED" || failed_jobs > 0;
 
         if is_run {
@@ -540,47 +545,39 @@ fn app_sql_slot(st: &AppStore, q: &Query) -> R {
             }
         }
 
-        // UTF-8 safe truncation to keep live payloads compact
-        let desc: String = if desc_raw.len() > 512 {
-            let mut end_idx = 512;
-            while end_idx > 0 && !desc_raw.is_char_boundary(end_idx) {
-                end_idx -= 1;
-            }
-            format!("{}…", &desc_raw[..end_idx])
-        } else {
-            desc_raw.to_string()
-        };
-
-        rows.push((
-            is_run,
-            e.execution_id,
-            dur,
-            json!({
-                "id": e.execution_id,
-                "status": status,
-                "description": desc,
-                "submissionTime": e.submission_time,
-                "duration": dur,
-                "runningJobs": running_jobs,
-                "failedJobs": failed_jobs,
-                "totalJobs": e.jobs.entries.len(),
-            }),
-        ));
+        matched += 1;
+        rows.push((is_run, e.execution_id, dur, failed_jobs));
+        if rows.len() == 2 * limit {
+            rows.select_nth_unstable_by(limit, compare);
+            rows.truncate(limit);
+        }
     }
 
-    slot_durs.sort_unstable();
-    let p50 = (!slot_durs.is_empty()).then(|| slot_durs[slot_durs.len() / 2]);
-    let p95 = (!slot_durs.is_empty()).then(|| slot_durs[(slot_durs.len() * 95 / 100).min(slot_durs.len() - 1)]);
-
-    match sort {
-        "duration" => rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1))),
-        "oldest" => rows.sort_by(|a, b| a.1.cmp(&b.1)),
-        _ => rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))),
-    }
-
-    let matched = rows.len();
+    let n = slot_durs.len();
+    let p50 = (n > 0).then(|| *slot_durs.select_nth_unstable(n / 2).1);
+    let p95 = (n > 0).then(|| *slot_durs.select_nth_unstable(n * 95 / 100).1);
+    rows.sort_unstable_by(compare);
     let truncated = matched > limit;
-    let items: Vec<Value> = rows.into_iter().take(limit).map(|(_, _, _, v)| v).collect();
+    let items: Vec<Value> = rows.into_iter().take(limit).map(|(_, id, dur, failed_jobs)| {
+        let e = &st.sql_executions[&id];
+        let desc = e.description.as_deref().unwrap_or_default();
+        let desc = if desc.len() > 512 {
+            format!("{}…", &desc[..desc.floor_char_boundary(512)])
+        } else {
+            desc.to_owned()
+        };
+        let running_jobs = e.jobs.entries.iter().filter(|(_, s)| matches!(s, ember_core::status::model::JobStatus::Running)).count();
+        json!({
+            "id": id,
+            "status": e.execution_status(),
+            "description": desc,
+            "submissionTime": e.submission_time,
+            "duration": dur,
+            "runningJobs": running_jobs,
+            "failedJobs": failed_jobs,
+            "totalJobs": e.jobs.entries.len(),
+        })
+    }).collect();
 
     Ok(json(&json!({
         "from": from,

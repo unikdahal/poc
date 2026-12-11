@@ -124,9 +124,9 @@ function WindowHistogram({
       </div>
       <svg
         ref={ref}
-        viewBox={`0 0 ${W} ${H + 16}`}
+        viewBox={`0 0 ${W} ${H + 1}`}
         preserveAspectRatio="none"
-        className="w-full h-[72px] cursor-crosshair touch-pan-y"
+        className="w-full h-[55px] cursor-crosshair touch-pan-y"
         role="img"
         aria-label="Statements per time bucket; drag to zoom into a narrower slot"
         onPointerDown={(e) => {
@@ -171,25 +171,10 @@ function WindowHistogram({
           );
         })}
         <line x1={0} x2={W} y1={H + 0.5} y2={H + 0.5} stroke="var(--color-steel-3)" />
-        {ticks.map((f) => {
-          const t = from + f * span;
-          const anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
-          return (
-            <text
-              key={f}
-              x={f === 0 ? 2 : f === 1 ? W - 2 : f * W}
-              y={H + 13}
-              textAnchor={anchor}
-              fontSize={10.5}
-              fill="var(--color-mist)"
-              fontFamily="inherit"
-              style={{ fontVariantNumeric: "tabular-nums" }}
-            >
-              {hhmm(t)}
-            </text>
-          );
-        })}
       </svg>
+      <div className="flex justify-between text-mist text-[10.5px] mt-0.5">
+        {ticks.map((f) => <span key={f}>{hhmm(from + f * span)}</span>)}
+      </div>
     </div>
   );
 }
@@ -430,7 +415,7 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
     }}>
       <table className="result-table" aria-label="Queries" aria-rowcount={rows.length + 1}>
         <thead><tr>
-          <th style={{ width: 110 }}>Status</th><th>Statement</th><th style={{ width: "12%" }}>User</th>
+          <th style={{ width: 123 }}>Status</th><th>Statement</th><th style={{ width: "12%" }}>User</th>
           <th style={{ width: 102 }}>Submitted</th><th className="right" style={{ width: 126 }}>Duration</th>
           <th className="right" style={{ width: 105 }}>Read</th><th style={{ width: 130 }}>Engine</th>
           <th style={{ width: 44 }} aria-label="Profile" />

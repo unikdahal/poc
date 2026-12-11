@@ -1,3 +1,4 @@
+import { SearchInput } from "./SearchInput";
 import { useMemo, useState } from "react";
 import { api, type CometReport } from "../api";
 import { count, ms } from "../format";
@@ -246,10 +247,10 @@ export function CometTab({
                 Grouped from <span className="code text-[12px]">COMET:</span> annotations (expression IDs normalized)
               </p>
             </div>
-            <input
+            <SearchInput
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onCommit={setSearch}
               placeholder="Filter reasons or operators…"
               className="w-56 px-2.5 py-1 text-[12.5px] rounded-md border border-steel-2 bg-steel-0 text-ink placeholder:text-faint"
             />

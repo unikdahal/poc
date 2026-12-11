@@ -56,6 +56,17 @@ with sync_playwright() as playwright:
     browser = playwright.chromium.launch()
     page = browser.new_page(viewport={"width": 1440, "height": 900})
     errors = []
+    searches = []
+    details = []
+
+    def track(request):
+        url = urlparse(request.url)
+        if url.path == PREFIX + "/v2/queries":
+            searches.append(parse_qs(url.query))
+        elif url.path.startswith(PREFIX + "/v2/queries/"):
+            details.append(url.path)
+
+    page.on("request", track)
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     page.route("**/*", serve)
     page.goto(f"https://ember.test{PREFIX}/")
@@ -66,16 +77,33 @@ with sync_playwright() as playwright:
     page.evaluate("document.fonts.ready")
     page.screenshot(path="workspace.png")
     page.keyboard.press("j")
+    page.keyboard.press("j")
+    page.keyboard.press("j")
     page.get_by_label("Selected statement").wait_for()
+    page.get_by_role("button", name="Copy SQL", exact=True).wait_for()
+    assert len(details) == 1 and details[0].endswith("/statement-2"), details
     page.keyboard.press("Escape")
     page.get_by_label("Selected statement").wait_for(state="hidden")
     page.get_by_label("Compact rows").click()
     page.locator(".result-scroll").evaluate("e => e.scrollTop = e.scrollHeight")
     page.locator('tr[aria-rowindex="5001"]').wait_for()
     page.keyboard.press("/")
-    page.keyboard.type("orders")
+    searches.clear()
+    page.keyboard.type("orders", delay=85)
+    assert page.get_by_label("Search SQL text").input_value() == "orders"
+    assert not searches, searches
     page.wait_for_url("**/*q=orders*")
+    page.locator('[aria-label="Query results"][aria-busy="false"]').wait_for()
+    assert [q.get("q") for q in searches] == [["orders"]], searches
     assert urlparse(page.url).path == PREFIX + "/"
+    page.get_by_label("Search SQL text").fill("uncommitted")
+    page.get_by_role("button", name="Clear filters").click()
+    page.wait_for_url("**/?win=21600000")
+    page.get_by_label("Search SQL text").fill("sales")
+    page.keyboard.press("Enter")
+    page.wait_for_url("**/*q=sales*")
+    page.wait_for_timeout(500)
+    assert [q.get("q") for q in searches] == [["orders"], None, ["sales"]], searches
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path="mobile.png", full_page=True)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

@@ -1,3 +1,4 @@
+import { SearchInput } from "../components/SearchInput";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { api, appBase, type AppSqlSlotRow, type Diagnostics, type Finding, type PlanGraph, type StreamingQuery, type TimelineData } from "../api";
 import { bytes, categoryName, count, heat, ms, pct, usd, when } from "../format";
@@ -648,7 +649,7 @@ function QueriesTab({
   onStage: (s: string) => void;
 }) {
   const [sel, setSel] = useState<number | null>(focus);
-  const [typed, setTyped] = useState("");
+  const [editing, setEditing] = useState(false);
   const [qFilter, setQFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<QueryStatusFilter>("all");
   const [qSort, setQSort] = useState<QuerySortMode>("live");
@@ -658,11 +659,6 @@ function QueriesTab({
   // Strict <= 24h time window (server-side filtered via /v2/apps/{id}/sql)
   const [windowState, setWindowState] = useState<TimeWindow>(() => makePresetWindow(6 * 60 * 60_000));
   const [anchorMs, setAnchorMs] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    const t = setTimeout(() => setQFilter(typed), 200);
-    return () => clearTimeout(t);
-  }, [typed]);
 
   useEffect(() => {
     setVisibleLimit(150);
@@ -688,7 +684,7 @@ function QueriesTab({
         limit: 500,
       }),
     [id, attempt, effectiveRange.from, effectiveRange.to, statusFilter, qFilter, qSort, windowState.presetMs, running],
-    pollMs,
+    editing ? undefined : pollMs,
   );
 
   // Sync anchor to engine's latest activity timestamp on initial load for completed engines
@@ -715,6 +711,7 @@ function QueriesTab({
     () => (sel == null ? Promise.resolve(null) : api.plan(id, attempt, sel)),
     [id, attempt, sel],
     selectedRow?.status === "RUNNING" ? pollMs : undefined,
+    160,
   );
 
   const planStages = useMemo(() => {
@@ -807,10 +804,10 @@ function QueriesTab({
         {listOpen && (
           <div className="card p-2.5 flex flex-col max-h-[82vh]">
             <div className="mb-2">
-              <input
+              <SearchInput
                 type="text"
-                value={typed}
-                onChange={(e) => setTyped(e.target.value)}
+                remote value={qFilter}
+                onCommit={setQFilter} onPendingChange={setEditing}
                 placeholder={`Filter ${count(d.inSlot)} queries in slot…`}
                 className="w-full px-2.5 py-1.5 text-[12px] rounded-lg border border-steel-2 bg-steel-1 text-ink placeholder:text-faint"
               />
@@ -884,7 +881,7 @@ function QueriesTab({
 
         <div className="min-w-0">
           {graph.error && <ErrorNote error={graph.error} />}
-          {graph.data ? (
+          {graph.data && graph.data.executionId === sel ? (
             <>
               <div className="card px-4 py-3 mb-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1072,10 +1069,10 @@ function StagesTab({ id, attempt, focus, pollMs }: { id: string; attempt: string
           ))}
         </div>
         <div className="flex items-center gap-2">
-          <input
+          <SearchInput
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onCommit={setSearch}
             placeholder="Filter by stage ID or description…"
             className="w-64 px-2.5 py-1 text-[12.5px] rounded-md border border-steel-2 bg-steel-0 text-ink placeholder:text-faint"
           />
@@ -1546,10 +1543,10 @@ function ExecutorsTab({ id, attempt, pollMs }: { id: string; attempt: string | n
             </button>
           ))}
         </div>
-        <input
+        <SearchInput
           type="text"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onCommit={setSearch}
           placeholder="Filter by ID, host, or removal reason…"
           className="w-64 px-2.5 py-1 text-[12.5px] rounded-md border border-steel-2 bg-steel-0 text-ink placeholder:text-faint"
         />

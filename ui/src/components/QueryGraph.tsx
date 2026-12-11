@@ -1,3 +1,4 @@
+import { SearchInput } from "./SearchInput";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import ELK from "elkjs/lib/elk.bundled.js";
 import type { PlanGraph, PlanNode } from "../api";
@@ -580,12 +581,13 @@ export function QueryGraph({
         {/* Right controls: search, layout direction, zoom, inspector toggle */}
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="relative flex items-center">
-            <input
+            <SearchInput
+              key={graph.executionId}
               ref={searchRef}
               type="text"
               value={search}
-              onChange={(e) => {
-                setSearch(e.target.value);
+              onCommit={(text) => {
+                setSearch(text);
                 setSearchIdx(0);
               }}
               onKeyDown={(e) => {

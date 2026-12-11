@@ -1,3 +1,4 @@
+import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getStatement, SearchUnavailable, searchQueries, statementPath, type QueryDetail, type QueryRow, type QuerySearch } from "../queries";
 import { bytes, count, errorParts, ms, tableName, usd } from "../format";
@@ -213,10 +214,15 @@ function Detail({
   const [full, setFull] = useState<QueryDetail | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    getStatement(row, false, controller.signal).then(setFull, () => {
-      if (!controller.signal.aborted) setLoadError(true);
-    });
-    return () => controller.abort();
+    const timer = window.setTimeout(() => {
+      getStatement(row, false, controller.signal).then(setFull, () => {
+        if (!controller.signal.aborted) setLoadError(true);
+      });
+    }, 160);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [row.appId, row.attemptId, row.key]);
   const sql = full?.sql ?? row.sqlHead;
   const stats: [string, string][] = [
@@ -481,7 +487,8 @@ export function QueryHistoryPage({ search }: { search: string }) {
   const p0 = new URLSearchParams(search);
   const [windowState, setWindowState] = useState<TimeWindow>(() => initWindow(p0));
   const [q, setQ] = useState(p0.get("q") ?? "");
-  const [typed, setTyped] = useState(p0.get("q") ?? "");
+  const [editing, setEditing] = useState(false);
+  const [reset, setReset] = useState(0);
   const [user, setUser] = useState(p0.get("user") ?? "");
   const [app, setApp] = useState(p0.get("app") ?? "");
   const [state, setState] = useState(p0.get("state") ?? "");
@@ -511,15 +518,9 @@ export function QueryHistoryPage({ search }: { search: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowState, tick]);
 
-  // debounce typing
-  useEffect(() => {
-    const t = setTimeout(() => setQ(typed), 220);
-    return () => clearTimeout(t);
-  }, [typed]);
-
   // Live auto-refresh every 5s when anchored to a rolling window (pauses when tab is hidden)
   useEffect(() => {
-    if (!liveTail || busy || windowState.presetMs == null) return;
+    if (!liveTail || busy || editing || windowState.presetMs == null) return;
     const id = setInterval(() => {
       if (typeof document === "undefined" || !document.hidden) setTick((n) => n + 1);
     }, 5000);
@@ -531,22 +532,31 @@ export function QueryHistoryPage({ search }: { search: string }) {
       clearInterval(id);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
     };
-  }, [liveTail, windowState.presetMs, busy]);
+  }, [liveTail, windowState.presetMs, busy, editing]);
 
+  // Coalesce successive filter toggles. Text has already settled in the input.
+  const filters = JSON.stringify([user, app, state, minDur, sort, fp, limit, windowState]);
+  const lastRequest = useRef({ filters, q });
   // Fetch statement stream + histogram in one request
   useEffect(() => {
     const controller = new AbortController();
     setBusy(true);
-    searchQueries({ from, to, q, user, app, state, minDurationMs: minDur, sort, fp, limit }, controller.signal)
-      .then((r) => {
-        if (controller.signal.aborted) return;
-        setRes(r);
-        setSel((old) => old && (r.hits.find((h) => identity(h) === identity(old)) ?? null));
-        setErr(null);
-        setLastUpdated(Date.now());
-      })
-      .catch((e) => !controller.signal.aborted && setErr(e instanceof Error ? e : new Error(String(e))))
-      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+    const fetchRows = () => {
+      lastRequest.current = { filters, q };
+      searchQueries({ from, to, q, user, app, state, minDurationMs: minDur, sort, fp, limit }, controller.signal)
+        .then((r) => {
+          if (controller.signal.aborted) return;
+          setRes(r);
+          setSel((old) => old && (r.hits.find((h) => identity(h) === identity(old)) ?? null));
+          setErr(null);
+          setLastUpdated(Date.now());
+        })
+        .catch((e) => !controller.signal.aborted && setErr(e instanceof Error ? e : new Error(String(e))))
+        .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+    };
+    const delay = filters !== lastRequest.current.filters && q === lastRequest.current.q;
+    const timer = delay ? window.setTimeout(fetchRows, 180) : undefined;
+    if (!delay) fetchRows();
     const u = new URLSearchParams({
       ...(windowState.presetMs != null ? { win: String(windowState.presetMs) } : { from: String(Math.round(from)), to: String(Math.round(to)) }),
       ...(q && { q }),
@@ -559,9 +569,10 @@ export function QueryHistoryPage({ search }: { search: string }) {
     });
     history.replaceState(null, "", `${location.pathname}?${u}`);
     return () => {
+      window.clearTimeout(timer);
       controller.abort();
     };
-  }, [from, to, q, user, app, state, minDur, sort, fp, windowState.presetMs, tick, limit]);
+  }, [filters, from, to, q, user, app, state, minDur, sort, fp, windowState.presetMs, tick, limit]);
 
   // keyboard: / to search, j/k to move, Enter to open profile, Esc to close
   const inputRef = useRef<HTMLInputElement>(null);
@@ -602,9 +613,9 @@ export function QueryHistoryPage({ search }: { search: string }) {
     return { p50, p95, totalSpill };
   }, [res]);
 
-  const filtered = Boolean(typed || user || app || state || fp || minDur);
+  const filtered = Boolean(editing || q || user || app || state || fp || minDur);
   const clear = () => {
-    setQ(""); setTyped(""); setUser(""); setApp(""); setState(""); setFp(""); setMinDur(0); setSel(null);
+    setQ(""); setReset((n) => n + 1); setEditing(false); setUser(""); setApp(""); setState(""); setFp(""); setMinDur(0); setSel(null);
   };
   const tabs = [
     ["", "All queries"], ["RUNNING", "Running"], ["FAILED", "Failed"], ["FINISHED", "Succeeded"],
@@ -667,7 +678,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
         </div>
         <div className="result-tools">
           <label className="sql-search"><Icon name="search" size={16} />
-            <input ref={inputRef} value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="Search SQL, table or keyword" aria-label="Search SQL text" />
+            <SearchInput key={reset} ref={inputRef} remote value={q} onCommit={setQ} onPendingChange={setEditing} placeholder="Search SQL, table or keyword" aria-label="Search SQL text" />
             <kbd>/</kbd>
           </label>
           <select aria-label="Engine" value={app} onChange={(e) => setApp(e.target.value)}>

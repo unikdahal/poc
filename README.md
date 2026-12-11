@@ -48,6 +48,9 @@ cargo build --release
 
 Without `ui/dist` the binary still builds and serves the classic Spark UI.
 
+To run it on your machine (Docker or from source), develop it, or run the
+tests, see [docs/local.md](docs/local.md).
+
 On Kubernetes, use the image (`docker build .`) and the Helm chart in
 `deploy/helm/ember`. [docs/kubernetes.md](docs/kubernetes.md) covers
 storage identity, proxies, access control and sizing.

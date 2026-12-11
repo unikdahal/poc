@@ -1,9 +1,9 @@
+import { comparisonPath, selectStatements, toggleStatement, useSelection } from "../comparison";
 import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getStatement, SearchUnavailable, searchQueries, statementPath, type QueryDetail, type QueryRow, type QuerySearch } from "../queries";
 import { bytes, count, errorParts, ms, tableName, usd } from "../format";
 import { navigate } from "../router";
-import { appBase } from "../api";
 import { Icon } from "../components/Icon";
 import { CopyButton, Link } from "../components/ui";
 import { SqlHighlight } from "../components/SqlHighlight";
@@ -218,7 +218,7 @@ function Detail({
       getStatement(row, false, controller.signal).then(setFull, () => {
         if (!controller.signal.aborted) setLoadError(true);
       });
-    }, 160);
+    }, 450);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
@@ -285,12 +285,6 @@ function Detail({
           className="px-3.5 py-1.5 rounded-lg bg-ink text-steel-0 text-[12.5px] font-medium hover:opacity-90 transition-opacity"
         >
           Open Query Profile & DAG →
-        </button>
-        <button
-          onClick={() => navigate(`/history/${appBase(row.appId, row.attemptId)}/SQL/`)}
-          className="px-3 py-1.5 rounded-lg border border-steel-2 bg-steel-1 hover:border-steel-3 text-[12.5px] text-ink"
-        >
-          Open Engine SQL
         </button>
       </div>
 
@@ -391,6 +385,7 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
   compact: boolean;
   onEngine: (id: string) => void;
 }) {
+  const picked = useSelection();
   const viewport = useRef<HTMLDivElement>(null);
   const [bounds, setBounds] = useState({ top: 0, height: 640 });
   const height = compact ? 36 : 54;
@@ -403,7 +398,7 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  const index = selectedId ? rows.findIndex((r) => identity(r) === selectedId) : -1;
+  const index = useMemo(() => selected ? rows.indexOf(selected) : -1, [selected, rows]);
   useEffect(() => {
     const el = viewport.current!;
     if (index < 0) return;
@@ -421,7 +416,7 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
     }}>
       <table className="result-table" aria-label="Queries" aria-rowcount={rows.length + 1}>
         <thead><tr>
-          <th style={{ width: 123 }}>Status</th><th>Statement</th><th style={{ width: "12%" }}>User</th>
+          <th style={{ width: 148 }}>Status</th><th>Statement</th><th style={{ width: "12%" }}>User</th>
           <th style={{ width: 102 }}>Submitted</th><th className="right" style={{ width: 126 }}>Duration</th>
           <th className="right" style={{ width: 105 }}>Read</th><th style={{ width: 130 }}>Engine</th>
           <th style={{ width: 44 }} aria-label="Profile" />
@@ -436,7 +431,11 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
             return (
               <tr key={id} aria-rowindex={start + i + 2} aria-selected={active} style={{ height }}
                 onClick={() => onSelect(active ? null : row)} onDoubleClick={() => navigate(`/queries/${id}`)}>
-                <td><span className="result-badge" data-state={row.state}>
+                <td><input type="checkbox" className="compare-pick" title="Select for SQL compare"
+                  aria-label={`Compare ${row.appId} ${row.key}`} checked={picked.includes(id)}
+                  disabled={picked.length === 2 && !picked.includes(id)}
+                  onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleStatement(id)} /><span className="result-badge" data-state={row.state}>
                   <Icon name={row.state === "FINISHED" ? "check" : row.state === "RUNNING" ? "running" : "failed"} size={13} />
                   {STATE_LABEL[row.state] ?? row.state}
                 </span></td>
@@ -484,6 +483,7 @@ function exportRows(rows: QueryRow[], from: number) {
 }
 
 export function QueryHistoryPage({ search }: { search: string }) {
+  const picked = useSelection();
   const p0 = new URLSearchParams(search);
   const [windowState, setWindowState] = useState<TimeWindow>(() => initWindow(p0));
   const [q, setQ] = useState(p0.get("q") ?? "");
@@ -495,7 +495,6 @@ export function QueryHistoryPage({ search }: { search: string }) {
   const [minDur, setMinDur] = useState(Number(p0.get("min") ?? 0));
   const [sort, setSort] = useState(p0.get("sort") ?? "start");
   const [fp, setFp] = useState(p0.get("fp") ?? "");
-  const [liveTail, setLiveTail] = useState(() => initWindow(p0).presetMs != null);
   const [tick, setTick] = useState(0);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [res, setRes] = useState<QuerySearch | null>(null);
@@ -518,21 +517,6 @@ export function QueryHistoryPage({ search }: { search: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [windowState, tick]);
 
-  // Live auto-refresh every 5s when anchored to a rolling window (pauses when tab is hidden)
-  useEffect(() => {
-    if (!liveTail || busy || editing || windowState.presetMs == null) return;
-    const id = setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) setTick((n) => n + 1);
-    }, 5000);
-    const onVis = () => {
-      if (typeof document !== "undefined" && !document.hidden) setTick((n) => n + 1);
-    };
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
-    return () => {
-      clearInterval(id);
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [liveTail, windowState.presetMs, busy, editing]);
 
   // Coalesce successive filter toggles. Text has already settled in the input.
   const filters = JSON.stringify([user, app, state, minDur, sort, fp, limit, windowState]);
@@ -555,7 +539,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
         .finally(() => { if (!controller.signal.aborted) setBusy(false); });
     };
     const delay = filters !== lastRequest.current.filters && q === lastRequest.current.q;
-    const timer = delay ? window.setTimeout(fetchRows, 180) : undefined;
+    const timer = delay ? window.setTimeout(fetchRows, 600) : undefined;
     if (!delay) fetchRows();
     const u = new URLSearchParams({
       ...(windowState.presetMs != null ? { win: String(windowState.presetMs) } : { from: String(Math.round(from)), to: String(Math.round(to)) }),
@@ -592,7 +576,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
         navigate(`/queries/${statementPath(sel)}`);
       } else if ((e.key === "j" || e.key === "k") && res?.hits.length) {
         e.preventDefault();
-        const i = sel ? res.hits.findIndex((h) => identity(h) === identity(sel)) : -1;
+        const i = sel ? res.hits.indexOf(sel) : -1;
         const n = e.key === "j" ? Math.min(res.hits.length - 1, i + 1) : Math.max(0, i - 1);
         setSel(res.hits[n]);
       }
@@ -630,13 +614,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
         <h1>Query history</h1>
         <div className="flex items-center gap-2">
           {lastUpdated && <span className="last-refresh">Updated {clock(lastUpdated)}</span>}
-          {windowState.presetMs != null && (
-            <button className="control live" aria-pressed={liveTail} onClick={() => setLiveTail(!liveTail)}
-              title={liveTail ? "Pause automatic refresh" : "Resume automatic refresh"}>
-              <Icon name={liveTail ? "pause" : "play"} size={14} />{liveTail ? "Live · 5s" : "Paused"}
-            </button>
-          )}
-          <button className="control" title="Refresh queries" aria-label="Refresh queries" disabled={busy} onClick={() => setTick((n) => n + 1)}>
+          <button className="control" title="Refresh queries" aria-label="Refresh queries" disabled={busy || editing} onClick={() => setTick((n) => n + 1)}>
             <Icon name="refresh" size={15} />
           </button>
           <button className="control export" title="Export loaded rows with SQL previews" disabled={!res?.hits.length} onClick={() => res && exportRows(res.hits, from)}>
@@ -650,7 +628,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
             <Icon name="activity" />Activity <span className="text-mist text-xs">{showChart ? "−" : "+"}</span>
           </button>
           <TimeWindowPicker value={{ from, to, presetMs: windowState.presetMs }} onChange={(next) => {
-            setWindowState(next); setLiveTail(next.presetMs != null);
+            setWindowState(next);
           }} />
         </div>
         {showChart && <div className="activity-body">
@@ -660,7 +638,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
           </div>
           <WindowHistogram from={res?.from ?? from} to={res?.to ?? to} hist={res?.histogram ?? null} onZoom={(a, b) => {
             const c = clampWindow(Math.round(a), Math.round(b));
-            setWindowState({ from: c.from, to: c.to, presetMs: null }); setLiveTail(false);
+            setWindowState({ from: c.from, to: c.to, presetMs: null });
           }} />
         </div>}
       </section>
@@ -728,6 +706,11 @@ export function QueryHistoryPage({ search }: { search: string }) {
           </select></label>
         </footer>}
       </section>
+      {picked.length > 0 && <aside className="compare-dock" aria-label="Selected for comparison">
+        <span>{picked.length === 1 ? "Baseline selected · pick one more" : "2 statements selected"}</span>
+        {picked.length === 2 && <Link className="control" to={comparisonPath(picked[0], picked[1])}>Compare SQL →</Link>}
+        <button className="hover:underline" onClick={() => selectStatements([])}>Clear</button>
+      </aside>}
       {sel && <Detail key={identity(sel)} row={sel} onClose={() => setSel(null)} onFilterEngine={(v) => { setApp(v); setSel(null); }} onFilterFp={(v) => { setFp(v); setSel(null); }} />}
     </div>
   );

@@ -36,6 +36,7 @@ pub struct LoadedApp {
     pub bytes: usize,
     /// the diagnosis of this store, computed on first request
     pub report: std::sync::OnceLock<serde_json::Value>,
+    pub previous_run: std::sync::OnceLock<serde_json::Value>,
     pub source: Source,
     pub attempt: AttemptListing,
     pub app_id: String,
@@ -755,6 +756,7 @@ impl HistoryProvider {
         Arc::new(LoadedApp {
             bytes: store.approx_bytes(),
             report: Default::default(),
+            previous_run: Default::default(),
             store,
             source,
             attempt: a.clone(),

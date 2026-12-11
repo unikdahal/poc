@@ -18,18 +18,13 @@ const CATEGORY_STYLE: Record<string, string> = {
 export function CometTab({
   id,
   attempt,
-  running,
-  onQuery,
 }: {
   id: string;
   attempt: string | null;
-  running: boolean;
-  onQuery: (executionId: number) => void;
 }) {
   const { data, error } = useLoad<CometReport>(
     () => api.comet(id, attempt),
     [id, attempt],
-    running ? 10_000 : undefined,
   );
   const [catFilter, setCatFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
@@ -316,14 +311,12 @@ export function CometTab({
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[12px]">
                   <span className="text-mist">Affected SQL:</span>
                   {r.executions.slice(0, 8).map((eid) => (
-                    <button
+                    <span
                       key={eid}
-                      type="button"
-                      onClick={() => onQuery(eid)}
-                      className="px-2 py-0.5 rounded bg-[var(--color-tint-cool)] text-cool hover:underline num font-medium"
+                      className="px-2 py-0.5 rounded bg-[var(--color-tint-cool)] text-mist num font-medium"
                     >
-                      Query {eid}
-                    </button>
+                      Execution {eid}
+                    </span>
                   ))}
                   {r.executions.length > 8 && (
                     <span className="text-mist">+{r.executions.length - 8} more</span>
@@ -365,14 +358,12 @@ export function CometTab({
                     <td className="r">
                       <div className="inline-flex flex-wrap justify-end gap-1">
                         {op.executions.slice(0, 3).map((eid) => (
-                          <button
+                          <span
                             key={eid}
-                            type="button"
-                            onClick={() => onQuery(eid)}
-                            className="text-cool hover:underline num text-[12px]"
+                            className="text-mist num text-[12px]"
                           >
                             #{eid}
-                          </button>
+                          </span>
                         ))}
                         {op.executions.length > 3 && (
                           <span className="text-mist text-[11.5px]">+{op.executions.length - 3}</span>
@@ -392,7 +383,7 @@ export function CometTab({
         <section>
           <h2 className="text-[16px] font-semibold mb-1">SQL executions</h2>
           <p className="text-[12.5px] text-mist mb-3">
-            Sorted by fallback count and Columnar↔Row transitions. Click any row to open its DAG.
+            Sorted by fallback count and Columnar↔Row transitions.
           </p>
           <div className="overflow-x-auto rounded-lg border border-steel-2 bg-steel-0">
             <table className="grid-table text-[13px] w-full">
@@ -404,7 +395,6 @@ export function CometTab({
                   <th>Native coverage</th>
                   <th className="r">Transitions</th>
                   <th className="r">Fallbacks</th>
-                  <th className="r">Plan</th>
                 </tr>
               </thead>
               <tbody>
@@ -445,15 +435,6 @@ export function CometTab({
                       ) : (
                         <span className="text-mist">0</span>
                       )}
-                    </td>
-                    <td className="r">
-                      <button
-                        type="button"
-                        onClick={() => onQuery(ex.executionId)}
-                        className="text-cool hover:underline text-[12.5px] font-medium"
-                      >
-                        View DAG →
-                      </button>
                     </td>
                   </tr>
                 ))}

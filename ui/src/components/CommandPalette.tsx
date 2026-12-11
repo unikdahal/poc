@@ -51,8 +51,7 @@ export function CommandPalette({
       { id: "nav-queries", group: "Navigation", title: "Query History", subtitle: "Browse all SQL statements across engines", badge: "g q", run: go("/") },
       { id: "nav-engines", group: "Navigation", title: "Engines & Runs", subtitle: "All Spark applications, costs, and findings", badge: "g e", run: go("/engines") },
       { id: "nav-tables", group: "Navigation", title: "Tables", subtitle: "Lakehouse lineage and table run history", badge: "g t", run: go("/tables") },
-      { id: "nav-pipelines", group: "Navigation", title: "Pipelines", subtitle: "Explore recurring workloads", badge: "g p", run: go("/pipelines") },
-      { id: "nav-compare", group: "Navigation", title: "Compare Runs", subtitle: "Diff configs, metrics, plans, and stages", badge: "g c", run: go("/compare") },
+      { id: "nav-compare", group: "Navigation", title: "SQL compare", subtitle: "Compare statements and Comet coverage", badge: "g c", run: go("/compare") },
       { id: "nav-sql", group: "Navigation", title: "SQL Analytics Console", subtitle: "Query the Parquet warehouse with DataFusion", badge: "g s", run: go("/query") },
 
     ];
@@ -79,7 +78,7 @@ export function CommandPalette({
       title: r.name,
       subtitle: `${r.id} · ${r.user} · ${when(r.startTime)}`,
       badge: !r.completed && !r.incomplete ? "LIVE" : ms(r.duration),
-      run: go(`/history/${appBase(r.id, r.attemptId)}/SQL/`),
+      run: go(`/history/${appBase(r.id, r.attemptId)}/overview/`),
     }));
 
     const all = [...navItems, ...engineItems, ...themeItems];

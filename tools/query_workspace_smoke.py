@@ -47,7 +47,16 @@ def serve(route):
             "histogram": {"binMs": int(q["binMs"][0]), "ok": ok, "failed": failed},
         })
     elif path.startswith("/v2/queries/"):
-        route.fulfill(json={"sql": SQL[0]})
+        i = int(path.split("-")[-1])
+        detail = row(i, 1790000000000)
+        detail.update(sql=SQL[i % len(SQL)], shuffleWriteBytes=0, comet=dict(
+            executionId=i, detected=True, explainFallbackEnabled=True,
+            summary=dict(nativeOps=1 + i, jvmOps=3 - i, totalOps=4, transitionOps=1,
+                         nativeOpPct=25 * (1 + i), nativeTimePct=None),
+            jvmOperators=[dict(operator="Project", count=3 - i, timeMs=322)],
+            reasons=[dict(reason="Unsupported expression", category="Expression", operators=["Project"])] if i else [],
+        ))
+        route.fulfill(json=detail)
     else:
         route.fulfill(json=[])
 
@@ -58,9 +67,12 @@ with sync_playwright() as playwright:
     errors = []
     searches = []
     details = []
+    requests = []
 
     def track(request):
         url = urlparse(request.url)
+        if "/v2/" in url.path:
+            requests.append(url.path)
         if url.path == PREFIX + "/v2/queries":
             searches.append(parse_qs(url.query))
         elif url.path.startswith(PREFIX + "/v2/queries/"):
@@ -92,6 +104,8 @@ with sync_playwright() as playwright:
     page.keyboard.type("orders", delay=85)
     assert page.get_by_label("Search SQL text").input_value() == "orders"
     assert not searches, searches
+    page.wait_for_timeout(700)
+    assert not searches, searches
     page.wait_for_url("**/*q=orders*")
     page.locator('[aria-label="Query results"][aria-busy="false"]').wait_for()
     assert [q.get("q") for q in searches] == [["orders"]], searches
@@ -102,11 +116,37 @@ with sync_playwright() as playwright:
     page.get_by_label("Search SQL text").fill("sales")
     page.keyboard.press("Enter")
     page.wait_for_url("**/*q=sales*")
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(1400)
     assert [q.get("q") for q in searches] == [["orders"], None, ["sales"]], searches
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path="mobile.png", full_page=True)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert page.locator(".sql-preview").first.evaluate("e => e.clientWidth > 130")
+    page.set_viewport_size({"width": 1440, "height": 900})
+    requests.clear()
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_timeout(5400)
+    assert not requests, requests
+    page.get_by_label("Refresh queries").click()
+    page.locator('[aria-label="Query results"][aria-busy="false"]').wait_for()
+    assert requests == [PREFIX + "/v2/queries"], requests
+    details.clear()
+    page.locator(".compare-pick").nth(0).check()
+    page.locator(".compare-pick").nth(1).check()
+    page.get_by_role("link", name="Compare SQL →").click()
+    page.get_by_text("+25.0 pp", exact=True).wait_for()
+    page.get_by_text("New · Expression").wait_for()
+    assert len(details) == 2, details
+    page.get_by_role("button", name="Swap").click()
+    page.get_by_text("-25.0 pp", exact=True).wait_for()
+    page.get_by_text("Only in baseline · Expression").wait_for()
+    assert len(details) == 2, details
+    page.locator('a[href$="/engines"]').first.click()
+    page.locator("#q").wait_for()
+    page.wait_for_timeout(600)
+    requests.clear()
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_timeout(10500)
+    assert not requests, requests
     assert not errors, errors
     browser.close()

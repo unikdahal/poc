@@ -224,8 +224,8 @@ CI (`.github/workflows/ci.yml`) also:
 - builds the image natively for amd64 and arm64;
 - runs each image as a cluster would before publishing it.
 
-A `v*` tag publishes the image to Docker Hub as `unikdahal/ember` (see
-[docs/kubernetes.md](docs/kubernetes.md#publishing-a-release)).
+Each push to `shs-rs-v2` that passes publishes the image to Docker Hub as
+`unikdahal/ember` (see [docs/kubernetes.md](docs/kubernetes.md#publishing)).
 
 **Query history.** Tested on real Spark 3.5.8 logs written by
 `tools/gen_kyuubi.py`: three long-lived engines running statements from

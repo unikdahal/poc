@@ -3,8 +3,8 @@ name: ci
 on:
   push:
     branches: [shs-rs-v2]
-    tags: ["v*"]
   pull_request:
+  # "Run workflow" in the Actions tab: test and publish the branch as it is
   workflow_dispatch:
 
 permissions:
@@ -49,8 +49,10 @@ jobs:
               | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.30.0
           done
 
-  # Builds the image natively for each architecture and tests it; on a v*
-  # tag, pushes both to Docker Hub under one multi-arch tag.
+  # Builds the image natively for each architecture and tests it. A push to
+  # shs-rs-v2 (or a manual run) that passes then publishes both to Docker
+  # Hub under one multi-arch name: <version in Cargo.toml>, latest and
+  # sha-<commit>. Pull requests never publish.
   #
   # Needs, for publishing only:
   #   secret   DOCKERHUB_TOKEN     a Docker Hub access token (Read & Write)
@@ -69,7 +71,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}/ember
-      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/shs-rs-v2' }}
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -144,18 +146,19 @@ jobs:
           retention-days: 1
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/shs-rs-v2'
     needs: image
     runs-on: ubuntu-latest
     env:
       IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME || github.repository_owner }}/ember
     steps:
       - uses: actions/checkout@v4
-      - name: The tag matches the crate and chart versions
+      - name: The version, the same in Cargo.toml and the chart
+        id: version
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          grep -q "^version = \"$v\"" Cargo.toml || { echo "::error::Cargo.toml is not version $v"; exit 1; }
-          grep -q "^appVersion: \"$v\"" deploy/helm/ember/Chart.yaml || { echo "::error::Chart appVersion is not $v"; exit 1; }
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -q "^appVersion: \"$v\"" deploy/helm/ember/Chart.yaml || { echo "::error::Chart appVersion is not $v (Cargo.toml)"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: /tmp/digests
@@ -170,13 +173,13 @@ jobs:
         id: meta
         with:
           images: ${{ env.IMAGE }}
-          # 0.2.0, 0.2, and latest for a release tag
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=latest
+            type=sha,prefix=sha-
       - name: Join the architectures under the release tags
         working-directory: /tmp/digests
         run: |
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf "$IMAGE@sha256:%s " *)
-      - run: docker buildx imagetools inspect "$IMAGE:${{ steps.meta.outputs.version }}"
+      - run: docker buildx imagetools inspect "$IMAGE:${{ steps.version.outputs.version }}"

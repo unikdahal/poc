@@ -22,18 +22,21 @@ how to size it.
 ## Install
 
 The chart uses the public image `docker.io/unikdahal/ember`, for amd64 and
-arm64. Its tags are `0.2.0`, `0.2` and `latest`.
+arm64. Its tags are:
 
-### Publishing a release
+- `0.2.0`, the version in `Cargo.toml`;
+- `latest`;
+- `sha-<commit>`, a fixed tag to pin.
 
-CI builds and tests the image on every push. A version tag publishes it:
+### Publishing
 
-```bash
-git tag v0.2.0 && git push origin v0.2.0
-```
+Every push to `shs-rs-v2` whose tests pass publishes the image. So does
+"Run workflow" on the ci workflow in the Actions tab. The version tag is
+replaced by each publish until the version changes. To pin an exact build,
+deploy its `sha-<commit>` tag.
 
-The tag must match the version in `Cargo.toml` and the chart's
-`appVersion`; CI checks this. Publishing needs a `DOCKERHUB_TOKEN`
+Bump the version in `Cargo.toml` and in the chart's `version` and
+`appVersion` together; CI checks they agree. Publishing needs a `DOCKERHUB_TOKEN`
 repository secret: a Docker Hub access token with Read & Write scope. If the
 Docker Hub account name differs from the GitHub owner, also set a
 `DOCKERHUB_USERNAME` repository variable. Each architecture is built on its

@@ -75,7 +75,7 @@ export function RunsPage() {
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to]);
-  const days = useLoad(api.runDays , []);
+  const days = useLoad(api.runDays, []);
   const marks = useMemo(() => new Set((days.data ?? []).map((d) => d.day)), [days.data]);
   useEffect(() => writeUrl(q, range), [q, range]);
 

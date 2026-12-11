@@ -1,7 +1,7 @@
 import { SearchInput } from "../components/SearchInput";
 import { useMemo, useState } from "react";
 import { api, appBase } from "../api";
-import { count, heat, ms, usd, when } from "../format";
+import { count, ms, usd, when } from "../format";
 import { useLoad } from "../hooks";
 import { navigate } from "../router";
 import { Empty, ErrorNote, Link, Loading, SeverityMark, Stat } from "../components/ui";

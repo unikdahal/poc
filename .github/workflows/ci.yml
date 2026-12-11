@@ -28,6 +28,8 @@ jobs:
           toolchain: "1.97"
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked -- -D warnings
 
@@ -59,6 +61,7 @@ jobs:
   #   variable DOCKERHUB_USERNAME  the Docker Hub namespace (default: the
   #                                GitHub owner)
   image:
+    if: github.ref != 'refs/heads/ci/ember-overhaul-7e33d53'
     needs: [test, chart]
     strategy:
       fail-fast: true

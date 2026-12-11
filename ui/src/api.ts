@@ -155,31 +155,6 @@ export interface PlanNode {
   table: string | null;
 }
 
-export interface AppSqlSlotRow {
-  id: number;
-  status: string;
-  description: string;
-  submissionTime: number;
-  duration: number;
-  runningJobs: number;
-  failedJobs: number;
-  totalJobs: number;
-}
-
-export interface AppSqlSlot {
-  from: number;
-  to: number;
-  anchorMs: number;
-  totalExecutions: number;
-  inSlot: number;
-  matched: number;
-  truncated: boolean;
-  counts: { running: number; failed: number; slow: number };
-  p50Ms: number | null;
-  p95Ms: number | null;
-  rows: AppSqlSlotRow[];
-}
-
 export interface PlanGraph {
   executionId: number;
   description: string | null;
@@ -321,27 +296,10 @@ export const api = {
   /** Local days (midnight, epoch ms) on which applications started, with counts. */
   runDays: () => get<{ day: number; runs: number }[]>(`/v2/app-days?tzOffsetMin=${new Date().getTimezoneOffset()}`),
   summary: (id: string, a?: string | null) => get<Summary>(`/v2/apps/${appBase(id, a)}/summary`),
-  diagnostics: (id: string, a?: string | null) => get<Diagnostics>(`/v2/apps/${appBase(id, a)}/diagnostics`),
+  diagnostics: (id: string, a?: string | null) => get<Diagnostics>(`/v2/apps/${appBase(id, a)}/diagnostics?previous=false`),
   utilization: (id: string, a?: string | null) => get<UtilSeries>(`/v2/apps/${appBase(id, a)}/utilization`),
   streaming: (id: string, a?: string | null) => get<{ queries: StreamingQuery[] }>(`/v2/apps/${appBase(id, a)}/streaming`),
   comet: (id: string, a?: string | null) => get<CometReport>(`/v2/apps/${appBase(id, a)}/comet`),
-  appSqlSlot: (
-    id: string,
-    a: string | null | undefined,
-    opts: { from?: number; to?: number; status?: string; q?: string; sort?: string; limit?: number } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.from != null) qs.set("from", String(Math.round(opts.from)));
-    if (opts.to != null) qs.set("to", String(Math.round(opts.to)));
-    if (opts.status && opts.status !== "all") qs.set("status", opts.status);
-    if (opts.q?.trim()) qs.set("q", opts.q.trim());
-    if (opts.sort) qs.set("sort", opts.sort);
-    if (opts.limit != null) qs.set("limit", String(opts.limit));
-    const s = qs.toString();
-    return get<AppSqlSlot>(`/v2/apps/${appBase(id, a)}/sql${s ? `?${s}` : ""}`);
-  },
-  plan: (id: string, a: string | null | undefined, exec: number) =>
-    get<PlanGraph>(`/v2/apps/${appBase(id, a)}/sql/${exec}/graph`),
   stageTasks: (id: string, a: string | null | undefined, s: number, sa: number) =>
     get<{ tasks: { taskId: number; index: number; executorId: string; durationMs: number; shuffleReadBytes: number | null; inputBytes: number | null; spillBytes: number | null; gcMs: number | null }[] }>(
       `/v2/apps/${appBase(id, a)}/stages/${s}/${sa}/skew`,
@@ -383,23 +341,6 @@ export const api = {
     get<{ table: string; runs: { appId: string; attemptId: string; name: string; startTime: number; durationMs: number | null; status: string; costUsd: number; severity: Severity; uses: { mode: string; executionId: number }[] }[] }>(
       `/v2/tables/${encodeURIComponent(t)}/runs`,
     ),
-  pipelines: () => get<{ fingerprint: string; runs: number; totalCostUsd: number; lastRun: number }[]>("/v2/pipelines"),
-  trends: (fp: string, days: number) =>
-    get<{ runs: { appId: string; attemptId: string; name: string; startTime: number; durationMs: number | null; costUsd: number; inputBytes: number; shuffleBytes: number; spillBytes: number; failedTasks: number; severity: Severity; status: string }[] }>(
-      `/v2/pipelines/${encodeURIComponent(fp)}/trends?days=${days}`,
-    ),
-  diff: (base: string, target: string) =>
-    get<{
-      base: { appId: string; name: string; startTime: number };
-      target: { appId: string; name: string; startTime: number };
-      diff: {
-        config_diff: { key: string; base: string | null; target: string | null }[];
-        metric_deltas: MetricDelta[];
-        plan_diff: { base_execution_id: number; target_execution_id: number; description: string; base_joins: string[]; target_joins: string[]; join_strategy_changes: string[]; operators_added: string[]; operators_removed: string[] }[];
-        stage_regressions: { key: string; base_stage_id: number; target_stage_id: number; base_duration_ms: number; target_duration_ms: number; duration_delta_ms: number }[];
-        notes: string[];
-      };
-    }>(`/v2/diff?base=${encodeURIComponent(base)}&target=${encodeURIComponent(target)}`),
   sqlSchema: () => get<{ table: string; columns: { name: string; type: string }[] }[]>("/v2/sql/schema"),
   sql: async (sql: string, limit = 1000) => {
     const r = await fetch(withBase("/v2/sql"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql, limit }) });

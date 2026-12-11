@@ -33,19 +33,8 @@ impl SparkPlanGraph {
     }
 
     /// `allNodes`: clusters are listed after their children.
-    pub fn all_nodes(&self) -> Vec<&PlanNode> {
-        let mut out = vec![];
-        for n in &self.nodes {
-            if let Some(children) = &n.cluster {
-                for c in children {
-                    out.push(c);
-                }
-                out.push(n);
-            } else {
-                out.push(n);
-            }
-        }
-        out
+    pub fn all_nodes(&self) -> impl Iterator<Item = &PlanNode> {
+        self.nodes.iter().flat_map(|n| n.cluster.iter().flatten().chain(std::iter::once(n)))
     }
 
     /// `SparkPlanGraph.makeDotFile`
@@ -852,9 +841,8 @@ pub fn execution_json(e: &SqlExecutionUiData, graph: Option<&SparkPlanGraph>, de
 }
 
 fn printable_nodes(g: &SparkPlanGraph, values: &HashMap<i64, String>) -> Vec<Value> {
-    let all = g.all_nodes();
     let mut wscg: HashMap<i64, Option<i64>> = HashMap::new();
-    for n in &all {
+    for n in &g.nodes {
         if n.name.trim().starts_with("WholeStageCodegen")
             && let Some(children) = &n.cluster {
                 let name = n.name.trim();
@@ -865,8 +853,7 @@ fn printable_nodes(g: &SparkPlanGraph, values: &HashMap<i64, String>) -> Vec<Val
                 }
             }
     }
-    let mut nodes: Vec<(i64, Value)> = all
-        .iter()
+    let mut nodes: Vec<(i64, Value)> = g.all_nodes()
         .map(|n| {
             let metrics: Vec<Value> = n
                 .metrics

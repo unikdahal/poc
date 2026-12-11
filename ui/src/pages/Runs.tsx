@@ -67,7 +67,6 @@ export function RunsPage() {
   const [q, setQ] = useState(() => new URLSearchParams(location.search).get("q") ?? "");
   const [severity, setSeverity] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [compareIds, setCompareIds] = useState<string[]>([]);
   const [range, setRange] = useState<Range>(() => {
     const u = new URLSearchParams(location.search);
     return { from: num(u.get("from")), to: num(u.get("to")) };
@@ -75,9 +74,8 @@ export function RunsPage() {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "startTime", desc: true });
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const [editing, setEditing] = useState(false);
-  const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to], editing ? undefined : 10_000);
-  const days = useLoad(api.runDays, [], 60_000);
+  const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to]);
+  const days = useLoad(api.runDays , []);
   const marks = useMemo(() => new Set((days.data ?? []).map((d) => d.day)), [days.data]);
   useEffect(() => writeUrl(q, range), [q, range]);
 
@@ -96,7 +94,6 @@ export function RunsPage() {
   }, []);
 
   const allRows = runs.data ?? [];
-  const liveEngines = useMemo(() => allRows.filter((r) => !r.completed && !r.incomplete), [allRows]);
 
   const counts = useMemo(() => {
     let running = 0;
@@ -135,14 +132,6 @@ export function RunsPage() {
 
   const maxDur = useMemo(() => Math.max(1, ...rows.map((r) => r.duration ?? 0)), [rows]);
 
-  const toggleCompare = (id: string) => {
-    setCompareIds((prev) => {
-      if (prev.includes(id)) return prev.filter((x) => x !== id);
-      if (prev.length >= 2) return [prev[1], id];
-      return [...prev, id];
-    });
-  };
-
   const th = (key: SortKey, label: string, right = false) => (
     <th className={right ? "r" : ""} aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"}>
       <button onClick={() => setSort((s) => ({ key, desc: s.key === key ? !s.desc : true }))} className="hover:text-ink">
@@ -170,10 +159,11 @@ export function RunsPage() {
             ref={searchRef}
             id="q"
             value={q}
-            remote onCommit={setQ} onPendingChange={setEditing}
+            remote onCommit={setQ}
             placeholder="Search engine, user, tag, table… (/)"
             className="w-64 sm:w-72 h-[34px] bg-steel-0 border border-steel-3 rounded-md px-3 text-[13px] placeholder:text-mist/70 focus:border-cool"
           />
+          <button className="control" disabled={runs.loading || days.loading} onClick={() => { runs.reload(); days.reload(); }}>Refresh</button>
           <DateRangePicker value={range} onChange={setRange} marks={marks} />
           <select
             aria-label="Filter by severity"
@@ -189,125 +179,12 @@ export function RunsPage() {
         </div>
       </header>
 
-      {/* Pinned Live Engines Control Plane (for long-running shared engines) */}
-      {liveEngines.length > 0 && statusFilter !== "failed" && (
-        <section aria-label="Active long-running engines" className="mb-6">
-          <div className="flex items-center justify-between mb-2.5">
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-run animate-pulse" />
-              <h2 className="text-[14px] font-semibold tracking-tight">
-                Live Engines ({liveEngines.length})
-              </h2>
-              <span className="text-[12px] text-mist hidden sm:inline">
-                Refreshes every 10 seconds
-              </span>
-            </div>
-          </div>
-          <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3.5">
-            {liveEngines.slice(0, 6).map((eng) => {
-              const base = appBase(eng.id, eng.attemptId);
-              const uptime = Math.max(eng.duration ?? 0, Date.now() - eng.startTime);
-              return (
-                <div
-                  key={`${eng.id}/${eng.attemptId ?? ""}`}
-                  className="card p-4 border-l-4 border-l-[var(--color-run)] flex flex-col justify-between gap-3 hover:border-steel-3 transition-colors"
-                >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/history/${base}/SQL/`)}
-                            className="font-semibold text-[15px] hover:underline truncate text-left"
-                          >
-                            {eng.name}
-                          </button>
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[var(--color-tint-cool)] text-run text-[10px] font-semibold shrink-0">
-                            <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />
-                            LIVE
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-[11.5px] text-mist mt-0.5">
-                          <span className="code truncate">{eng.id}</span>
-                          <CopyButton text={eng.id} label="Copy" copiedLabel="Copied" className="py-0 px-1 text-[10px]" />
-                        </div>
-                      </div>
-                      {eng.severity && eng.severity !== "NONE" && <SeverityMark severity={eng.severity} label />}
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 mt-3 pt-3 border-t border-steel-2 text-[12px]">
-                      <div>
-                        <div className="text-[11px] text-mist">Uptime</div>
-                        <div className="num font-semibold text-ink">{ms(uptime)}</div>
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-mist">Data read</div>
-                        <div className="num font-semibold text-ink">
-                          {eng.inputBytes != null ? bytes(eng.inputBytes) : "—"}
-                        </div>
-                        {eng.spillBytes ? (
-                          <div className="text-[10.5px] text-fail num">{bytes(eng.spillBytes)} spill</div>
-                        ) : null}
-                      </div>
-                      <div>
-                        <div className="text-[11px] text-mist">Tasks / Cost</div>
-                        <div className="num font-semibold text-ink">
-                          {eng.tasks != null ? count(eng.tasks) : "—"}
-                          {eng.costUsd != null && eng.costUsd > 0 ? ` · ${usd(eng.costUsd)}` : ""}
-                        </div>
-                        {eng.failedTasks ? (
-                          <div className="text-[10.5px] text-fail num">{count(eng.failedTasks)} failed</div>
-                        ) : (
-                          <div className="text-[10.5px] text-mist">{eng.user}</div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-steel-2/80 text-[12px]">
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/history/${base}/SQL/`)}
-                      className="px-2.5 py-1 rounded-md bg-ink text-steel-0 font-medium hover:opacity-90"
-                    >
-                      Live SQL →
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/?app=${encodeURIComponent(eng.id)}`)}
-                      className="px-2.5 py-1 rounded-md border border-steel-2 bg-steel-1 hover:border-steel-3 text-ink"
-                    >
-                      Query Stream
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/history/${base}/executors/`)}
-                      className="px-2 py-1 rounded-md text-mist hover:text-ink hover:bg-steel-1"
-                    >
-                      Executors
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/history/${base}/diagnosis/`)}
-                      className="px-2 py-1 rounded-md text-mist hover:text-ink hover:bg-steel-1 ml-auto"
-                    >
-                      Health
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
       {/* KPI Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
         <Stat
           label="Engines"
           value={count(allRows.length)}
-          sub={counts.running > 0 ? `${counts.running} live right now` : "all completed"}
+          sub={counts.running > 0 ? `${counts.running} running` : "all completed"}
           tone={counts.running > 0 ? "ok" : "default"}
         />
         <Stat
@@ -336,7 +213,7 @@ export function RunsPage() {
           {(
             [
               ["all", `All (${allRows.length})`],
-              ["running", `Live (${counts.running})`],
+              ["running", `Running (${counts.running})`],
               ["failed", `Failed (${counts.failed})`],
               ["flagged", `With findings (${counts.flagged})`],
             ] as [StatusFilter, string][]
@@ -355,15 +232,6 @@ export function RunsPage() {
             </button>
           ))}
         </div>
-        {compareIds.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setCompareIds([])}
-            className="text-mist hover:text-ink text-[12px]"
-          >
-            Clear selection ({compareIds.length}/2)
-          </button>
-        )}
       </div>
 
       {runs.error && <ErrorNote error={runs.error} />}
@@ -382,7 +250,6 @@ export function RunsPage() {
           <table className="grid-table">
             <thead>
               <tr>
-                <th className="w-8" aria-label="Select to compare" />
                 <th aria-label="Severity" className="w-6" />
                 {th("name", "Engine")}
                 <th>User</th>
@@ -400,8 +267,6 @@ export function RunsPage() {
                   key={`${r.id}/${r.attemptId ?? ""}`}
                   r={r}
                   maxDur={maxDur}
-                  checked={compareIds.includes(r.id)}
-                  onToggleCompare={() => toggleCompare(r.id)}
                 />
               ))}
             </tbody>
@@ -409,37 +274,6 @@ export function RunsPage() {
         </div>
       )}
 
-      {/* Floating Compare Dock */}
-      {compareIds.length > 0 && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-4 py-2.5 rounded-full border border-steel-3 bg-steel-0 shadow-xl text-[13px]">
-          <span className="text-mist">
-            {compareIds.length === 1 ? "Select 1 more engine to compare" : "2 engines selected for diff"}
-          </span>
-          <span className="code text-[11.5px] text-ink hidden sm:inline">
-            {compareIds.join(" vs ")}
-          </span>
-          <button
-            type="button"
-            disabled={compareIds.length < 2}
-            onClick={() =>
-              navigate(
-                `/compare?base=${encodeURIComponent(compareIds[0])}&target=${encodeURIComponent(compareIds[1])}`,
-              )
-            }
-            className="px-3.5 py-1 rounded-full bg-ink text-steel-0 font-medium disabled:opacity-40"
-          >
-            Compare engines →
-          </button>
-          <button
-            type="button"
-            onClick={() => setCompareIds([])}
-            className="text-mist hover:text-ink px-1"
-            title="Clear selection"
-          >
-            ×
-          </button>
-        </div>
-      )}
     </div>
   );
 }
@@ -447,34 +281,21 @@ export function RunsPage() {
 function RunLine({
   r,
   maxDur,
-  checked,
-  onToggleCompare,
 }: {
   r: RunRow;
   maxDur: number;
-  checked: boolean;
-  onToggleCompare: () => void;
 }) {
   const base = appBase(r.id, r.attemptId);
-  const to = `/history/${base}/SQL/`;
+  const to = `/history/${base}/overview/`;
   const isRunning = !r.completed && !r.incomplete;
   const isFailed = r.completed && r.status === "FAILED";
   const durPct = Math.max(4, Math.min(100, ((r.duration ?? 0) / maxDur) * 100));
 
   return (
     <tr
-      className={`cursor-pointer ${checked ? "bg-[var(--color-tint-cool)]/50" : ""}`}
+      className="cursor-pointer"
       onClick={(e) => (e.metaKey || e.ctrlKey ? window.open(withBase(to)) : navigate(to))}
     >
-      <td onClick={(e) => e.stopPropagation()}>
-        <input
-          type="checkbox"
-          checked={checked}
-          onChange={onToggleCompare}
-          aria-label={`Select ${r.name} to compare`}
-          className="rounded border-steel-3 cursor-pointer accent-[var(--color-cool)]"
-        />
-      </td>
       <td>
         <SeverityMark severity={r.indexed ? r.severity : null} />
       </td>
@@ -563,18 +384,11 @@ function RunLine({
         <div className="inline-flex items-center gap-1 text-[11.5px]">
           <button
             type="button"
-            onClick={() => navigate(`/history/${base}/SQL/`)}
-            className="px-2 py-0.5 rounded border border-steel-2 bg-steel-1 hover:border-steel-3 text-ink font-medium"
-          >
-            SQL
-          </button>
-          <button
-            type="button"
             onClick={() => navigate(`/?app=${encodeURIComponent(r.id)}`)}
             className="px-2 py-0.5 rounded border border-steel-2 bg-steel-0 hover:border-steel-3 text-mist hover:text-ink"
-            title="View this engine in Live Query Stream"
+            title="View this engine in query history"
           >
-            Stream
+            History
           </button>
         </div>
       </td>

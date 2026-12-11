@@ -1,4 +1,4 @@
-import type { PlanGraph } from "./api";
+import type { PlanGraph, CometReport } from "./api";
 import { withBase } from "./router";
 
 // Statement search: the /v2/queries API.
@@ -42,7 +42,10 @@ export interface QueryRow {
   snippet?: { before: string; match: string; after: string } | null;
 }
 
+export type NativeProfile = Pick<CometReport, "detected" | "explainFallbackEnabled" | "summary" | "jvmOperators" | "reasons"> & { executionId: number };
+
 export interface QueryDetail extends QueryRow {
+  comet?: NativeProfile;
   sql: string;
   /** the plan of the statement's longest SQL execution, when the engine's log is still there */
   plan: PlanGraph | null;
@@ -138,9 +141,9 @@ export function statementPath(r: Pick<QueryRow, "appId" | "attemptId" | "key">) 
 }
 
 /** One statement with its full SQL; `plan` also loads the plan (slower the first time). */
-export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean, signal?: AbortSignal): Promise<QueryDetail> {
+export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean | "summary", signal?: AbortSignal): Promise<QueryDetail> {
   try {
-    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${plan ? "" : "?plan=false"}`, signal);
+    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${plan === true ? "" : `?plan=${plan}`}`, signal);
   } catch (e) {
     const d = await devSample(e, (s) => s.sampleStatement(r.key, r.appId));
     if (!d) throw new Error("No such statement in the sample data.");
@@ -149,9 +152,9 @@ export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "ke
 }
 
 /** Runs of the same query nearest in time to `around`, oldest first. */
-export async function getRuns(fp: string, around: number, limit = 60): Promise<QueryRow[]> {
+export async function getRuns(fp: string, around: number, limit = 60, signal?: AbortSignal): Promise<QueryRow[]> {
   try {
-    return (await call<{ runs: QueryRow[] }>(`/v2/query-runs/${enc(fp)}?around=${around}&limit=${limit}`)).runs;
+    return (await call<{ runs: QueryRow[] }>(`/v2/query-runs/${enc(fp)}?around=${around}&limit=${limit}`, signal)).runs;
   } catch (e) {
     return devSample(e, (s) => s.sampleRuns(fp, around, limit));
   }

@@ -68,7 +68,7 @@ pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) ->
         ["diff"] => run_diff(p, q),
         ["cost-profiles"] => cost_profiles(p),
         ["queries"] => queries_search(p, q, scope),
-        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan") != Some("false"), scope),
+        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan"), scope),
         ["query-runs", fp] => query_runs(p, &decode(fp), q, scope),
         _ => Err(nf(format!("no such resource: /v2{path}"))),
     };
@@ -258,7 +258,7 @@ fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str],
     let completed = ui.attempt.info.completed;
     let mut resp = match rest {
         ["summary"] | [] => summary(p, &ui),
-        ["diagnostics"] | ["report"] => diagnostics(p, &ui, scope),
+        ["diagnostics"] | ["report"] => diagnostics(p, &ui, scope, q_first(q, "previous") != Some("false")),
         // Structured Streaming runs, newest first, with their retained progress
         ["streaming"] => {
             let mut runs: Vec<&ember_core::status::streaming::StreamingQuery> = st.streaming.values().collect();
@@ -327,19 +327,16 @@ fn summary(p: &Arc<HistoryProvider>, ui: &LoadedApp) -> R {
 
 /// The diagnosis is computed once per loaded store (a running app's store is
 /// replaced when its log changes) and kept with it.
-fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope) -> R {
+fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope, previous: bool) -> R {
     let ix = index(p)?;
-    let v = match ui.report.get() {
-        Some(v) => v,
-        None => {
-            let v = diagnose(p, ix, ui);
-            ui.report.get_or_init(|| v)
-        }
-    };
-    // the report is cached for everyone; the previous run it compares with
-    // may belong to someone this viewer cannot see. Its ACLs were stored
-    // with the report, so the decision holds after that run's log is gone.
-    let mut v = v.clone();
+    let report = ui.report.get_or_init(|| diagnose(ix, ui));
+    if !previous {
+        return Ok(json(report));
+    }
+    // Legacy clients can request a second application replay. Keep its
+    // result separate and apply the previous run's ACL per viewer.
+    let mut v = report.clone();
+    v["previousRun"] = ui.previous_run.get_or_init(|| previous_run(p, ix, ui)).clone();
     if let Some(prev) = v.get_mut("previousRun").and_then(Value::as_object_mut) {
         let acls = prev.remove("_acls").and_then(|a| a.as_str().and_then(ember_core::acl::AppAcls::from_json));
         let id = prev.get("appId").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -351,8 +348,7 @@ fn diagnostics(p: &Arc<HistoryProvider>, ui: &LoadedApp, scope: &Scope) -> R {
     Ok(json(&v))
 }
 
-fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
-    let report = ix.analyze(&ui.store);
+fn previous_run(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
     // config changes against the previous run of the same pipeline, if indexed
     let mut previous = Value::Null;
     let fp = ember_store::catalog::pipeline_fingerprint(&ui.app_name);
@@ -362,13 +358,18 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
             // loaded without entering the UI cache: viewing one run must not
             // evict others
             if let Some(base) = p.store_for_diff(&prev.app_id, att) {
-                let d = diff::diff(&base, &ui.store, &report.cost.profile, &p.conf.redactor());
+                let d = diff::diff(&base, &ui.store, &ix.profile_for(&ember_ingest::indexer::tags_of(&ui.store)), &p.conf.redactor());
                 // `_acls`: who may see that run, from its catalog row, kept
                 // with the cached report and removed before it is served
                 previous = json!({"appId": prev.app_id, "attemptId": prev.attempt_id, "configChanges": d.config_diff, "metricDeltas": d.metric_deltas,
                                   "_acls": prev.view_acls});
             }
         }
+    previous
+}
+
+fn diagnose(ix: &ember_ingest::indexer::Indexer, ui: &LoadedApp) -> Value {
+    let report = ix.analyze(&ui.store);
     json!({
         "appId": ui.app_id,
         "attemptId": ui.attempt.info.attempt_id,
@@ -377,7 +378,7 @@ fn diagnose(p: &Arc<HistoryProvider>, ix: &ember_ingest::indexer::Indexer, ui: &
         "utilization": report.utilization,
         "totals": report.totals,
         "tables": report.tables.iter().map(|(k, v)| json!({"executionId": k, "read": v.read, "written": v.written})).collect::<Vec<_>>(),
-        "previousRun": previous,
+        "previousRun": null,
         "notes": [
             "Recommendations are starting points derived from the event log; the log shows symptoms, not their cause.",
             "GC time is reported as a measurement only.",
@@ -606,8 +607,8 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
     let exec = st.sql_executions.get(&eid).ok_or_else(|| nf(format!("unknown sql execution {eid}")))?;
     let g = st.sql_graphs.get(&eid).ok_or_else(|| nf("no plan graph for this execution"))?;
     let v = plan::PlanView::new(exec, g);
-    let strings = exec.metric_values.clone().unwrap_or_default();
-    let totals = exec.metric_totals.clone().unwrap_or_default();
+    let strings = exec.metric_values.as_ref();
+    let totals = exec.metric_totals.as_ref();
     let node_json = |n: &ember_core::status::sql::PlanNode, cluster: Option<i64>| {
         let mut time_ms = 0f64;
         let mut spill = 0i64;
@@ -618,7 +619,7 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
             .metrics
             .iter()
             .map(|m| {
-                let total = totals.get(&m.accumulator_id).copied();
+                let total = totals.and_then(|values| values.get(&m.accumulator_id)).copied();
                 let t = total.unwrap_or(0);
                 match m.metric_type.as_str() {
                     "timing" => time_ms += t as f64,
@@ -635,7 +636,7 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
                 if name == "number of output rows" {
                     rows += t;
                 }
-                if let Some(s) = strings.get(&m.accumulator_id) {
+                if let Some(s) = strings.and_then(|values| values.get(&m.accumulator_id)) {
                     for c in STAGE_REF.captures_iter(s) {
                         let k = format!("{}.{}", &c[1], &c[2]);
                         if !stages.contains(&k) {
@@ -643,7 +644,7 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
                         }
                     }
                 }
-                json!({"name": m.name, "type": m.metric_type, "value": strings.get(&m.accumulator_id), "total": total})
+                json!({"name": m.name, "type": m.metric_type, "value": strings.and_then(|values| values.get(&m.accumulator_id)), "total": total})
             })
             .collect();
         let tables = if plan::is_scan(&n.name) { plan::scan_table(n) } else { plan::write_table(n) };
@@ -846,7 +847,7 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
 /// with its full SQL and, when the engine's log is still there, the plan of
 /// its longest SQL execution (skipped with `plan=false`: loading a plan can
 /// mean replaying the engine's log).
-fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, with_plan: bool, scope: &Scope) -> R {
+fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, mode: Option<&str>, scope: &Scope) -> R {
     let ix = index(p)?;
     let attempt = (attempt != "_").then_some(attempt);
     let (row, sql) = ix
@@ -862,6 +863,7 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, w
     let mut v = serde_json::to_value(&row).unwrap_or(Value::Null);
     v["sql"] = Value::String(sql);
     let (mut plan, mut note) = (Value::Null, Value::Null);
+    let with_plan = mode != Some("false");
     match with_plan.then(|| p.get_app(app, attempt)).flatten() {
         Some(ui) => {
             let st = &ui.store;
@@ -873,9 +875,22 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, w
                 .filter_map(|e| st.sql_executions.get(e).map(|x| (*e, x.completion_time.unwrap_or(x.submission_time) - x.submission_time)))
                 .max_by_key(|(_, d)| *d)
                 .map(|(e, _)| e);
-            match longest.map(|e| sql_graph_value(st, e)) {
-                Some(Ok(g)) => plan = g,
-                Some(Err(_)) | None => note = json!("No query plan was recorded for this statement."),
+            if let Some(eid) = longest.filter(|e| st.sql_graphs.contains_key(e)) {
+                let report = comet::analyze_execution(st, eid);
+                v["comet"] = json!({
+                    "executionId": eid,
+                    "detected": report.detected,
+                    "explainFallbackEnabled": report.explain_fallback_enabled,
+                    "summary": report.summary,
+                    "jvmOperators": report.jvm_operators,
+                    "reasons": report.reasons,
+                });
+                // Comparison needs operator aggregates, never the full DAG.
+                if mode != Some("summary") {
+                    plan = sql_graph_value(st, eid)?;
+                }
+            } else {
+                note = json!("No query plan was recorded for this statement.");
             }
         }
         None if with_plan => note = json!("The engine's event log is no longer in the log directory, so its plan is not available. The statement itself is kept for the query-history retention period."),
@@ -892,8 +907,8 @@ fn query_runs(p: &Arc<HistoryProvider>, fp: &str, q: &Query, scope: &Scope) -> R
     let ix = index(p)?;
     let around = q_i64(q, "around")?.unwrap_or_else(ember_core::util::now_ms);
     let limit = q_first(q, "limit").and_then(|s| s.parse().ok()).unwrap_or(60usize).clamp(1, 500);
-    let mut runs = ix.queries.runs(fp, around, limit).map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    runs.retain(|r| scope.can_view_data(&r.app_id, r.attempt_id.as_deref(), r.acls.as_deref()));
+    let runs = ix.queries.runs_visible(fp, around, limit, &|app, attempt, acl| scope.can_view_data(app, attempt, acl))
+        .map_err(|e| V2Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(json(&json!({ "fingerprint": fp, "runs": runs })))
 }
 

@@ -298,8 +298,8 @@ With software rendering (llvmpipe), 500,000 synthetic tasks
 
 ## The UI
 
-**Query history** opens on the last six hours and refreshes every five
-seconds while visible. Pause live updates to investigate a result. Drag on
+**Query history** opens on the last six hours. Queries and engines refresh manually.
+Remote text search waits 1.2 seconds after typing stops. Enter submits immediately. Drag on
 the chart to zoom, or pick a fixed window of up to 24 hours. The chart
 counts all matching statements. The latency percentiles and CSV export
 cover the loaded rows, from 200 to 5,000. CSV includes SQL previews. The
@@ -312,19 +312,26 @@ find engines and pages, and `?` for the shortcut guide.
 **Engines** lists runs with severity, cost and findings. Search matches
 names, users, tags and the tables a run touched.
 
-Each engine opens on **SQL Queries**. Use **Overview** for application
-details, **Health** for diagnostics, and **Jobs** for the task timeline.
+Each engine opens on **Overview**. Use **Health** for diagnostics, and **Jobs** for the task timeline.
 **Stages** shows task-duration distributions. **Comet** and **Streaming**
 appear when the log includes those workloads. The other tabs cover
 executors, cost, and the Spark environment.
 
-Other pages cover pipelines (trends across runs), tables (lineage), run
-comparison and the SQL console. Spark's original UI stays available at
+**SQL compare** uses the first checked statement as a baseline and the
+second as a candidate. Selections survive filter changes. From a profile,
+**Find matching runs** looks up the nearest visible statements with the
+same normalized SQL across engines. Comparisons use the longest execution
+for Comet diagnostics and statement totals for workload metrics.
+Native coverage counts Comet operators divided by native plus JVM operators.
+Transitions appear separately. Timers can overlap, and a JVM operator
+does not establish a fallback cause. Enable `spark.comet.explainFallback.enabled`
+when collecting logs for explicit reasons.
+
+Other pages cover table lineage and the SQL console. Spark's original UI stays available at
 `/classic`. Spark UI links such as `/history/<app>/jobs/` open the matching
 view.
 
 ![Task timeline](docs/timeline.png)
-![Run comparison](docs/compare.png)
 
 ## /v2 API
 

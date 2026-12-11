@@ -12,8 +12,7 @@ const NAV: { to: string; label: string; key: string; icon: Glyph; match: (p: str
   { to: "/", label: "Queries", key: "q", icon: "queries", match: (p) => p === "/" || p === "/index.html" || p.startsWith("/queries/") },
   { to: "/engines", label: "Engines", key: "e", icon: "engines", match: (p) => p.startsWith("/engines") || p.startsWith("/history/") },
   { to: "/tables", label: "Tables", key: "t", icon: "tables", match: (p) => p.startsWith("/tables") },
-  { to: "/pipelines", label: "Pipelines", key: "p", icon: "pipelines", match: (p) => p.startsWith("/pipelines") },
-  { to: "/compare", label: "Compare", key: "c", icon: "compare", match: (p) => p.startsWith("/compare") },
+  { to: "/compare", label: "SQL compare", key: "c", icon: "compare", match: (p) => p.startsWith("/compare") },
   { to: "/query", label: "SQL console", key: "s", icon: "sql", match: (p) => p.startsWith("/query") },
 ];
 
@@ -25,8 +24,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
       { keys: ["g", "q"], label: "Go to Query history" },
       { keys: ["g", "e"], label: "Go to Engines" },
       { keys: ["g", "t"], label: "Go to Tables" },
-      { keys: ["g", "p"], label: "Go to Pipelines" },
-      { keys: ["g", "c"], label: "Go to Compare Engines" },
+      { keys: ["g", "c"], label: "Go to SQL compare" },
       { keys: ["g", "s"], label: "Go to SQL Console" },
     ],
   },
@@ -162,7 +160,7 @@ function ThemeSwitch({ pref, onChange }: { pref: ThemePref; onChange: (p: ThemeP
 const FULL_BLEED = (p: string) => p === "/" || p === "/index.html";
 
 export function Shell({ path, children }: { path: string; children: ReactNode }) {
-  const status = useLoad(api.status, [], 5000);
+  const status = useLoad(api.status, []);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pref, setPref] = useState<ThemePref>(themePref());
@@ -234,7 +232,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
         <nav aria-label="Main">
           {NAV.map((n, i) => (
             <div key={n.key}>
-              {(i === 0 || i === 4) && <div className="nav-heading">{i === 0 ? "Workspace" : "Tools"}</div>}
+              {(i === 0 || i === 3) && <div className="nav-heading">{i === 0 ? "Workspace" : "Tools"}</div>}
               <Link to={n.to} current={n === current} className="nav-link" title={n.label}>
                 <Icon name={n.icon} size={18} /><span>{n.label}</span>
               </Link>

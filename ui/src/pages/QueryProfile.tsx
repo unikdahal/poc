@@ -1,7 +1,9 @@
+import { comparisonPath, selectStatements } from "../comparison";
+import { NativeSection } from "../components/NativeCoverage";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { appBase } from "../api";
 import { bytes, count, ms, tableName, usd } from "../format";
-import { getRuns, getStatement, type QueryDetail, type QueryRow } from "../queries";
+import { getRuns, getStatement, statementPath, type QueryDetail, type QueryRow } from "../queries";
 import { navigate } from "../router";
 import { CopyButton, Link } from "../components/ui";
 import { SqlHighlight } from "../components/SqlHighlight";
@@ -33,6 +35,11 @@ function buildMarkdownSummary(q: QueryDetail, ranked: { n: { name: string; heat:
         .join(" → ")}`,
     );
   }
+  if (q.comet) {
+    const { summary: s, reasons } = q.comet;
+    lines.push(`- **Comet** · ${s.nativeOps} native / ${s.jvmOps} JVM / ${s.transitionOps} transitions`);
+    for (const r of reasons.slice(0, 5)) lines.push(`  - ${r.category} · ${r.reason}`);
+  }
   if (q.error) {
     lines.push(`- **Error**: \`${q.error.split("\n")[0].slice(0, 240)}\``);
   }
@@ -56,24 +63,31 @@ export function QueryProfilePage({ path }: { path: string }) {
   const ref = parseRoute(path);
   const [q, setQ] = useState<QueryDetail | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [lookup, setLookup] = useState(false);
+  const [lookupMessage, setLookupMessage] = useState("");
   const [similar, setSimilar] = useState<QueryRow[]>([]);
   const [focusNode, setFocusNode] = useState<{ id: number; seq: number } | null>(null);
   useEffect(() => {
-    let live = true;
-    setQ(null);
-    setErr(null);
-    getStatement(ref, true)
-      .then((d) => {
-        if (!live) return;
-        setQ(d);
-        return getRuns(d.fingerprint, d.submitted, 60).then((r) => live && setSimilar(r));
-      })
-      .catch((e) => live && setErr(String(e?.message ?? e)));
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const c = new AbortController();
+    getStatement(ref, true, c.signal)
+      .then((d) => { if (!c.signal.aborted) setQ(d); })
+      .catch((e) => { if (!c.signal.aborted) setErr(String(e?.message ?? e)); });
+    return () => c.abort();
   }, [path]);
+
+  useEffect(() => {
+    if (!lookup || !q) return;
+    const c = new AbortController();
+    setLookupMessage("Looking up matching SQL…");
+    getRuns(q.fingerprint, q.submitted, 60, c.signal).then((rows) => {
+      if (c.signal.aborted) return;
+      setSimilar(rows);
+      setLookupMessage(rows.some((r) => statementPath(r) !== statementPath(q)) ? "" : "No other matching runs found.");
+    }).catch((e) => {
+      if (!c.signal.aborted) { setLookupMessage(e.message); setLookup(false); }
+    });
+    return () => c.abort();
+  }, [lookup, q]);
 
   const ranked = useMemo(() => {
     const ns = (q?.plan?.nodes ?? []).filter((n) => !n.isCluster && n.heat.timeMs > 0);
@@ -107,7 +121,7 @@ export function QueryProfilePage({ path }: { path: string }) {
     { k: "CPU time", v: ms(q.cpuTimeMs) },
     { k: "Compute cost", v: q.costUsd > 0 ? usd(q.costUsd) : "–" },
   ];
-  const simDur = similar.map((s) => s.durationMs ?? 0).sort((a, b) => a - b);
+  const simDur = similar.flatMap((s) => s.durationMs == null ? [] : [s.durationMs]).sort((a, b) => a - b);
   const medSim = simDur[Math.floor(simDur.length / 2)] ?? 1;
   const maxSim = Math.max(1, Math.min(simDur[simDur.length - 1] ?? 1, 3 * medSim), q.durationMs ?? 0);
   const shareUrl = typeof window !== "undefined" ? window.location.href : path;
@@ -147,6 +161,7 @@ export function QueryProfilePage({ path }: { path: string }) {
           >
             24h runs
           </button>
+          <button className="control" onClick={() => { selectStatements([statementPath(q)]); navigate("/"); }}>Use as baseline</button>
           <CopyButton text={q.sql} label="Copy SQL" copiedLabel="Copied SQL" className="px-2.5 py-1.5 text-[12px]" />
           <CopyButton text={markdownSummary} label="Copy Markdown" copiedLabel="Copied summary" className="px-2.5 py-1.5 text-[12px]" />
           <CopyButton text={shareUrl} label="Copy link" copiedLabel="Link copied" className="px-2.5 py-1.5 text-[12px]" />
@@ -198,6 +213,28 @@ export function QueryProfilePage({ path }: { path: string }) {
         </section>
       </div>
 
+      {q.fingerprint && <section className="card p-4 mb-5 text-[13px]">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="font-semibold">Same normalized SQL</h2>
+          {!lookup && <button className="control" onClick={() => setLookup(true)}>Find matching runs</button>}
+          {lookupMessage && <span className="text-mist">{lookupMessage}</span>}
+          {similar.some((r) => statementPath(r) !== statementPath(q)) &&
+            <select className="control min-w-0 max-w-full" aria-label="Compare with another run" defaultValue="" onChange={(e) => {
+              if (e.target.value) navigate(comparisonPath(e.target.value, statementPath(q)));
+            }}>
+              <option disabled value="">Choose a baseline…</option>
+              {similar.filter((r) => statementPath(r) !== statementPath(q)).reverse().map((r) =>
+                <option key={statementPath(r)} value={statementPath(r)}>{new Date(r.submitted).toLocaleString()} · {ms(r.durationMs)} · {r.appId} · {r.key}</option>)}
+            </select>}
+        </div>
+      </section>}
+      {q.comet && <NativeSection data={q.comet} focus={(operator) => {
+        const node = q.plan?.nodes.filter((n) => n.name === operator && !n.isCluster).sort((a, b) => b.heat.timeMs - a.heat.timeMs)[0];
+        if (node) {
+          setFocusNode((prev) => ({ id: node.id, seq: (prev?.seq ?? 0) + 1 }));
+          document.getElementById("execution-plan")?.scrollIntoView({ block: "start" });
+        }
+      }} />}
       {q.error && <ErrorBox message={q.error} title="Why it failed" className="mb-6" />}
 
       <div className="space-y-6 mb-8">
@@ -248,7 +285,7 @@ export function QueryProfilePage({ path }: { path: string }) {
             )}
           </section>
         )}
-        <section aria-label="Query plan">
+        <section id="execution-plan" aria-label="Query plan">
           <h2 className="text-[15px] font-semibold mb-3">Execution plan</h2>
           {q.plan ? (
             <Suspense fallback={<div className="text-mist">Loading the plan…</div>}>
@@ -265,16 +302,16 @@ export function QueryProfilePage({ path }: { path: string }) {
       </div>
 
       {similar.length > 1 && (
-        <section aria-label="Earlier runs of this query" className="card p-4">
-          <h2 className="text-[15px] font-semibold mb-1">Earlier runs of this query</h2>
+        <section aria-label="Matching runs of this query" className="card p-4">
+          <h2 className="text-[15px] font-semibold mb-1">Matching runs of this query</h2>
           <p className="text-[12.5px] text-mist mb-3">Same normalized SQL, oldest on the left. This run is blue — click any bar to open that run.</p>
           <svg viewBox={`0 0 ${similar.length * 16} 90`} overflow="visible" className="w-full h-[90px]" preserveAspectRatio="none" role="img" aria-label="Durations of earlier runs">
             {similar.map((s, i) => {
               const h = Math.max(2, Math.min(1, (s.durationMs ?? 0) / maxSim) * 84);
-              const me = s.key === q.key;
+              const me = statementPath(s) === statementPath(q);
               return (
                 <rect
-                  key={s.key}
+                  key={statementPath(s)}
                   x={i * 16 + 3}
                   y={88 - h}
                   width={10}
@@ -294,8 +331,8 @@ export function QueryProfilePage({ path }: { path: string }) {
             })}
           </svg>
           <div className="text-[12px] text-mist mt-1.5 num">
-            This run took <span className="text-ink font-medium">{ms(q.durationMs)}</span> · median of {similar.length} runs is{" "}
-            <span className="text-ink font-medium">{ms(medSim)}</span>.
+            This run took <span className="text-ink font-medium">{ms(q.durationMs)}</span> · median of {simDur.length} timed runs is{" "}
+            <span className="text-ink font-medium">{simDur.length ? ms(medSim) : "–"}</span>.
           </div>
         </section>
       )}

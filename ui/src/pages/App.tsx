@@ -1,6 +1,6 @@
 import { SearchInput } from "../components/SearchInput";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { api, appBase, type AppSqlSlotRow, type Diagnostics, type Finding, type PlanGraph, type StreamingQuery, type TimelineData } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { api, appBase, type Diagnostics, type Finding, type StreamingQuery, type TimelineData } from "../api";
 import { bytes, categoryName, count, heat, ms, pct, usd, when } from "../format";
 import { useLoad } from "../hooks";
 import { navigate, withBase } from "../router";
@@ -8,26 +8,21 @@ import { BurnStrip } from "../components/BurnStrip";
 import { CometTab } from "../components/CometTab";
 import { Timeline } from "../components/Timeline";
 import { CopyButton, Empty, ErrorNote, Link, Loading, SeverityMark, Stat, Tabs } from "../components/ui";
-import { SqlHighlight } from "../components/SqlHighlight";
-import { clampWindow, makePresetWindow, TimeWindowPicker, type TimeWindow } from "../components/TimeWindowPicker";
 import { EnvironmentTab, JobsTable, OverviewTab } from "./AppSpark";
 
-// elkjs is large: load the plan view only when a query is opened
-const QueryGraph = lazy(() => import("../components/QueryGraph").then((m) => ({ default: m.QueryGraph })));
-
-type Tab = "overview" | "jobs" | "diagnosis" | "queries" | "comet" | "streaming" | "stages" | "executors" | "environment" | "cost";
+type Tab = "overview" | "jobs" | "diagnosis" | "comet" | "streaming" | "stages" | "executors" | "environment" | "cost";
 
 // Spark UI tab paths map onto Ember's views so existing links keep working.
 const FROM_PATH: Record<string, Tab> = {
-  "": "queries",
+  "": "overview",
   overview: "overview",
   diagnosis: "diagnosis",
   jobs: "jobs",
   timeline: "jobs",
   environment: "environment",
-  SQL: "queries",
-  sql: "queries",
-  queries: "queries",
+  SQL: "overview",
+  sql: "overview",
+  queries: "overview",
   comet: "comet",
   Comet: "comet",
   // Spark's Structured Streaming tab
@@ -41,7 +36,6 @@ const TO_PATH: Record<Tab, string> = {
   overview: "overview",
   jobs: "jobs",
   diagnosis: "diagnosis",
-  queries: "SQL",
   comet: "comet",
   streaming: "StreamingQuery",
   stages: "stages",
@@ -60,7 +54,7 @@ export function parseAppPath(path: string): { id: string; attempt: string | null
     rest = rest.slice(1);
   }
   if (rest[0] === "storage") return { id, attempt, tab: "overview", classic: rest.join("/") };
-  return { id, attempt, tab: FROM_PATH[rest[0] ?? ""] ?? "queries" };
+  return { id, attempt, tab: FROM_PATH[rest[0] ?? ""] ?? "overview" };
 }
 
 export function AppPage({ path }: { path: string }) {
@@ -68,27 +62,18 @@ export function AppPage({ path }: { path: string }) {
   useEffect(() => {
     if (classic) window.location.replace(withBase(`/classic/history/${appBase(id, attempt)}/${classic}/`));
   }, [classic, id, attempt]);
-  const [liveRate, setLiveRate] = useState<number>(10_000);
-  const [summaryPoll, setSummaryPoll] = useState<number | undefined>(undefined);
-  const summary = useLoad(() => api.summary(id, attempt), [id, attempt], summaryPoll);
+  const summary = useLoad(() => api.summary(id, attempt), [id, attempt]);
+  const showStats = tab === "overview" || tab === "diagnosis";
+  const needsReport = showStats || tab === "cost";
+  const diag = useLoad(() => needsReport ? api.diagnostics(id, attempt) : Promise.resolve(null), [id, attempt, needsReport]);
+  const util = useLoad(() => showStats ? api.utilization(id, attempt) : Promise.resolve(null), [id, attempt, showStats]);
   const running = Boolean(summary.data && !summary.data.attempt.completed && !summary.data.incomplete);
-  const activePoll = running && liveRate > 0 ? liveRate : undefined;
-  useEffect(() => {
-    setSummaryPoll(activePoll);
-  }, [activePoll]);
-  const diag = useLoad(() => api.diagnostics(id, attempt), [id, attempt], activePoll);
-  const util = useLoad(() => api.utilization(id, attempt), [id, attempt], activePoll);
   const [focusStage, setFocusStage] = useState<string | null>(null);
-  const [focusQuery, setFocusQuery] = useState<number | null>(null);
 
   const setTab = (t: Tab) => navigate(`/history/${appBase(id, attempt)}/${TO_PATH[t] ? TO_PATH[t] + "/" : ""}`, true);
   const openStage = (s: string) => {
     setFocusStage(s);
     setTab("stages");
-  };
-  const openQuery = (q: number) => {
-    setFocusQuery(q);
-    setTab("queries");
   };
 
   if (summary.error) return <ErrorNote error={summary.error} />;
@@ -111,37 +96,15 @@ export function AppPage({ path }: { path: string }) {
             {s.attempt.attempt_id && <span>/ attempt {s.attempt.attempt_id}</span>}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {running && (
-              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 text-[11.5px]">
-                <span className={`w-1.5 h-1.5 rounded-full ${liveRate > 0 ? "bg-emerald-500 animate-pulse" : "bg-mist"}`} />
-                <select
-                  aria-label="Live auto-refresh interval"
-                  value={liveRate}
-                  onChange={(e) => setLiveRate(Number(e.target.value))}
-                  className="bg-transparent text-emerald-700 dark:text-emerald-300 font-medium focus:outline-none cursor-pointer"
-                >
-                  <option value={5000}>Live · 5s</option>
-                  <option value={10000}>Live · 10s</option>
-                  <option value={30000}>Live · 30s</option>
-                  <option value={0}>Live paused</option>
-                </select>
-              </div>
-            )}
             <Link
               to={`/?app=${encodeURIComponent(s.id)}`}
               className="px-2.5 py-1 rounded-md border border-steel-2 bg-steel-0 hover:border-steel-3 text-[12px] text-ink font-medium transition-colors"
               title="Search full SQL query stream for this engine"
             >
-              Query Stream →
+              Query history →
             </Link>
+            <button className="control" onClick={() => location.reload()}>Refresh</button>
             <CopyButton text={s.id} label="Copy ID" copiedLabel="Copied ID" />
-            <Link
-              to={`/compare?target=${encodeURIComponent(s.id)}`}
-              className="px-2.5 py-1 rounded-md border border-steel-2 bg-steel-0 hover:border-steel-3 text-[12px] text-mist hover:text-ink transition-colors"
-            >
-              Compare
-            </Link>
-
           </div>
         </div>
 
@@ -179,11 +142,11 @@ export function AppPage({ path }: { path: string }) {
         </div>
       </header>
 
-      <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-5">
+      {showStats && d && <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-5">
         <Stat
           label={running ? "Engine uptime" : "Duration"}
           value={ms(running ? Math.max(t.duration_ms ?? 0, Date.now() - s.attempt.start_time) : (t.duration_ms ?? s.window.end - s.window.start))}
-          sub={running ? `live · ${s.counts.executors} executors` : `loaded via ${s.source}`}
+          sub={running ? `running · ${s.counts.executors} executors` : `loaded via ${s.source}`}
           tone={running ? "ok" : "default"}
         />
         <Stat
@@ -214,9 +177,9 @@ export function AppPage({ path }: { path: string }) {
           sub={t.spill_bytes ? `${bytes(t.spill_bytes)} spilled` : t.shuffle_read_bytes ? `${bytes(t.shuffle_read_bytes)} shuf` : "no disk spill"}
           tone={t.spill_bytes ? "warn" : "default"}
         />
-      </section>
+      </section>}
 
-      {util.data && util.data.series.length > 1 && (
+      {showStats && util.data && util.data.series.length > 1 && (
         <details className="card px-4 py-2.5 mb-5" open={tab === "overview" || tab === "diagnosis"}>
           <summary className="cursor-pointer flex items-center justify-between text-[12.5px] font-medium text-ink select-none">
             <span>Cluster Core Utilization ({pct(1 - (util.data.summary.idle_fraction ?? 0))} busy · {ms(util.data.summary.app_end_ms - util.data.summary.app_start_ms)} span)</span>
@@ -237,7 +200,6 @@ export function AppPage({ path }: { path: string }) {
         value={tab}
         onChange={setTab}
         tabs={[
-          { id: "queries", label: "SQL Queries", badge: s.counts.sqlExecutions || undefined },
           { id: "overview", label: "Overview" },
           { id: "diagnosis", label: "Health", badge: findings.length || undefined },
           { id: "stages", label: "Stages", badge: s.counts.stages },
@@ -250,16 +212,15 @@ export function AppPage({ path }: { path: string }) {
         ]}
       />
       <div className="pt-6">
-        {tab === "diagnosis" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <DiagnosisTab d={d} onStage={openStage} onQuery={openQuery} /> : <Loading what="diagnosis" />)}
+        {tab === "diagnosis" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <DiagnosisTab d={d} onStage={openStage} /> : <Loading what="diagnosis" />)}
         {tab === "overview" && <OverviewTab id={id} attempt={attempt} onStage={openStage} onJobs={() => setTab("jobs")} />}
         {tab === "jobs" && <JobsTable id={id} attempt={attempt} onStage={openStage} timeline={<TimelineTab id={id} attempt={attempt} onStage={openStage} />} />}
         {tab === "environment" && <EnvironmentTab id={id} attempt={attempt} />}
-        {tab === "queries" && <QueriesTab id={id} attempt={attempt} focus={focusQuery} running={running} pollMs={activePoll} onStage={openStage} />}
-        {tab === "comet" && <CometTab id={id} attempt={attempt} running={running} onQuery={openQuery} />}
-        {tab === "streaming" && <StreamingTab id={id} attempt={attempt} running={running} />}
-        {tab === "stages" && <StagesTab id={id} attempt={attempt} focus={focusStage} pollMs={activePoll} />}
-        {tab === "executors" && <ExecutorsTab id={id} attempt={attempt} pollMs={activePoll} />}
-        {tab === "cost" && d && <CostTab d={d} />}
+        {tab === "comet" && <CometTab id={id} attempt={attempt} />}
+        {tab === "streaming" && <StreamingTab id={id} attempt={attempt} />}
+        {tab === "stages" && <StagesTab id={id} attempt={attempt} focus={focusStage} />}
+        {tab === "executors" && <ExecutorsTab id={id} attempt={attempt} />}
+        {tab === "cost" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <CostTab d={d} /> : <Loading what="cost" />)}
       </div>
     </div>
   );
@@ -310,7 +271,7 @@ function Evidence({ f }: { f: Finding }) {
   );
 }
 
-function DiagnosisTab({ d, onStage, onQuery }: { d: Diagnostics; onStage: (s: string) => void; onQuery: (q: number) => void }) {
+function DiagnosisTab({ d, onStage }: { d: Diagnostics; onStage: (s: string) => void }) {
   const [sevFilter, setSevFilter] = useState<string>("all");
   const tables = d.tables.filter((t) => t.read.length || t.written.length);
   const read = [...new Set(tables.flatMap((t) => t.read))];
@@ -395,14 +356,6 @@ function DiagnosisTab({ d, onStage, onQuery }: { d: Diagnostics; onStage: (s: st
                         Open stage {f.stage_id} →
                       </button>
                     )}
-                    {f.sql_execution_id != null && (
-                      <button
-                        className="px-2.5 py-1 rounded-md bg-[var(--color-tint-cool)] text-cool font-medium hover:underline"
-                        onClick={() => onQuery(f.sql_execution_id!)}
-                      >
-                        Open query {f.sql_execution_id} DAG →
-                      </button>
-                    )}
                     <details className="text-mist ml-auto">
                       <summary className="cursor-pointer hover:text-ink text-[12px]">Raw evidence JSON</summary>
                       <div className="mt-2">
@@ -422,51 +375,6 @@ function DiagnosisTab({ d, onStage, onQuery }: { d: Diagnostics; onStage: (s: st
       </div>
 
       <aside className="space-y-4 text-[13px]">
-        {d.previousRun && (
-          <section className="card p-4">
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <h2 className="font-semibold text-[14px]">Since previous run</h2>
-              <Link
-                to={`/compare?base=${encodeURIComponent(d.previousRun.appId)}&target=${encodeURIComponent(d.appId)}`}
-                className="text-cool hover:underline text-[12px] font-medium"
-              >
-                Full diff →
-              </Link>
-            </div>
-            <p className="text-mist text-[12px] code truncate mb-2.5" title={d.previousRun.appId}>
-              vs {d.previousRun.appId}
-            </p>
-            <div className="flex flex-wrap gap-1.5 mb-2">
-              {d.previousRun.metricDeltas
-                .filter((m) => ["duration_ms", "cost_usd", "input_bytes", "spill_bytes"].includes(m.metric) && m.delta_pct != null && Math.abs(m.delta_pct) >= 5)
-                .map((m) => (
-                  <span
-                    key={m.metric}
-                    className={`px-2 py-0.5 rounded-md num text-[12px] font-medium ${
-                      m.delta > 0
-                        ? "bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)]"
-                        : "bg-[var(--color-tint-ok)] text-[var(--color-ink-ok)]"
-                    }`}
-                  >
-                    {m.metric.replace(/_(ms|usd|bytes)$/, "").replace("_", " ")} {m.delta > 0 ? "+" : ""}
-                    {m.delta_pct!.toFixed(0)}%
-                  </span>
-                ))}
-            </div>
-            {d.previousRun.configChanges.length > 0 ? (
-              <ul className="mt-2 space-y-1 text-[11.5px]">
-                {d.previousRun.configChanges.slice(0, 10).map((c) => (
-                  <li key={c.key} className="code break-all bg-steel-1 rounded px-2 py-1">
-                    {c.key}: <span className="text-mist">{c.base ?? "unset"}</span> → {c.target ?? "unset"}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-mist text-[12px]">No configuration changes.</p>
-            )}
-          </section>
-        )}
-
         {(read.length > 0 || written.length > 0) && (
           <section className="card p-4">
             <h2 className="font-semibold text-[14px] mb-2">Table lineage</h2>
@@ -520,449 +428,6 @@ function TimelineTab({ id, attempt, onStage }: { id: string; attempt: string | n
   return <Timeline data={tl.data} onTask={(s) => onStage(`${s.stageId}.${s.attemptId}`)} />;
 }
 
-// ------------------------------------------------------------------- queries
-
-type QueryStatusFilter = "all" | "running" | "failed" | "slow";
-type QuerySortMode = "live" | "duration" | "oldest";
-
-function QueryActivityStrip({
-  rows,
-  from,
-  to,
-  selectedId,
-  onSelect,
-}: {
-  rows: AppSqlSlotRow[];
-  from: number;
-  to: number;
-  selectedId: number | null;
-  onSelect: (id: number) => void;
-}) {
-  const [hovered, setHovered] = useState<AppSqlSlotRow | null>(null);
-  if (rows.length === 0) return null;
-  const W = 1000;
-  const H = 64;
-  const span = Math.max(60_000, to - from);
-  const maxD = Math.max(100, ...rows.map((r) => r.duration));
-  const logMax = Math.log10(1 + maxD);
-
-  const fmtClock = (t: number) =>
-    new Date(t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
-
-  return (
-    <div className="card px-4 py-3 mb-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-mist mb-1.5 min-h-[18px]">
-        {hovered ? (
-          <div className="flex items-center gap-2 text-ink truncate">
-            <span className="font-semibold num">Query #{hovered.id}</span>
-            <span
-              className={`px-1.5 py-0.2 rounded text-[10.5px] font-semibold ${
-                hovered.status === "RUNNING"
-                  ? "bg-[var(--color-tint-cool)] text-run"
-                  : hovered.status === "FAILED" || hovered.failedJobs > 0
-                    ? "bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)]"
-                    : "bg-[var(--color-tint-ok)] text-[var(--color-ink-ok)]"
-              }`}
-            >
-              {hovered.status}
-            </span>
-            <span className="num font-medium">{ms(hovered.duration)}</span>
-            <span className="text-mist truncate max-w-[420px] code">{hovered.description}</span>
-          </div>
-        ) : (
-          <span className="font-medium text-ink">
-            Engine Query Activity ({count(rows.length)} in slot · click any bar to inspect DAG)
-          </span>
-        )}
-        <span className="flex items-center gap-3 shrink-0">
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-run" /> Running</span>
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-fail" /> Failed</span>
-          <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-[var(--color-heat-2)]" /> Completed</span>
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${W} ${H + 16}`} className="w-full h-[80px] select-none" role="img" aria-label="Query activity over selected 24h-capped time slot">
-        <line x1={0} x2={W} y1={H} y2={H} stroke="var(--color-steel-2)" />
-        {rows.map((r) => {
-          const clampedTs = Math.min(to, Math.max(from, r.submissionTime || to));
-          const x = 8 + ((clampedTs - from) / span) * (W - 16);
-          const norm = Math.log10(1 + Math.max(0, r.duration)) / logMax;
-          const barH = Math.max(6, norm * (H - 10));
-          const isRun = r.status === "RUNNING";
-          const isFail = r.status === "FAILED" || r.failedJobs > 0;
-          const isSel = r.id === selectedId;
-          const fill = isRun ? "var(--color-run)" : isFail ? "var(--color-fail)" : heat(0.25 + 0.75 * norm);
-          return (
-            <g
-              key={r.id}
-              className="cursor-pointer"
-              onClick={() => onSelect(r.id)}
-              onMouseEnter={() => setHovered(r)}
-              onMouseLeave={() => setHovered((cur) => (cur?.id === r.id ? null : cur))}
-            >
-              <line
-                x1={x}
-                x2={x}
-                y1={H}
-                y2={H - barH}
-                stroke={fill}
-                strokeWidth={isSel ? 4.5 : hovered?.id === r.id ? 4 : rows.length > 200 ? 1.8 : 2.8}
-                strokeLinecap="round"
-                opacity={isSel || hovered?.id === r.id ? 1 : 0.78}
-              />
-              {isSel && (
-                <circle cx={x} cy={H - barH} r={4.5} fill={fill} stroke="var(--color-steel-0)" strokeWidth={1.5} />
-              )}
-            </g>
-          );
-        })}
-        {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-          <text
-            key={f}
-            x={f === 0 ? 8 : f === 1 ? W - 8 : f * W}
-            y={H + 12}
-            fontSize={10}
-            fill="var(--color-mist)"
-            textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}
-            className="num"
-          >
-            {fmtClock(from + f * span)}
-          </text>
-        ))}
-      </svg>
-    </div>
-  );
-}
-
-function QueriesTab({
-  id,
-  attempt,
-  focus,
-  running,
-  pollMs,
-  onStage,
-}: {
-  id: string;
-  attempt: string | null;
-  focus: number | null;
-  running: boolean;
-  pollMs?: number;
-  onStage: (s: string) => void;
-}) {
-  const [sel, setSel] = useState<number | null>(focus);
-  const [editing, setEditing] = useState(false);
-  const [qFilter, setQFilter] = useState("");
-  const [statusFilter, setStatusFilter] = useState<QueryStatusFilter>("all");
-  const [qSort, setQSort] = useState<QuerySortMode>("live");
-  const [listOpen, setListOpen] = useState(true);
-  const [visibleLimit, setVisibleLimit] = useState(150);
-
-  // Strict <= 24h time window (server-side filtered via /v2/apps/{id}/sql)
-  const [windowState, setWindowState] = useState<TimeWindow>(() => makePresetWindow(6 * 60 * 60_000));
-  const [anchorMs, setAnchorMs] = useState<number>(() => Date.now());
-
-  useEffect(() => {
-    setVisibleLimit(150);
-  }, [windowState, statusFilter, qFilter, qSort]);
-
-  const effectiveRange = useMemo(() => {
-    if (windowState.presetMs != null) {
-      const end = running ? Date.now() : anchorMs;
-      return { from: end - windowState.presetMs, to: end };
-    }
-    const c = clampWindow(windowState.from, windowState.to);
-    return { from: c.from, to: c.to };
-  }, [windowState, running, anchorMs]);
-
-  const slot = useLoad(
-    () =>
-      api.appSqlSlot(id, attempt, {
-        from: windowState.presetMs != null && !running ? undefined : effectiveRange.from,
-        to: windowState.presetMs != null && !running ? undefined : effectiveRange.to,
-        status: statusFilter,
-        q: qFilter,
-        sort: qSort,
-        limit: 500,
-      }),
-    [id, attempt, effectiveRange.from, effectiveRange.to, statusFilter, qFilter, qSort, windowState.presetMs, running],
-    editing ? undefined : pollMs,
-  );
-
-  // Sync anchor to engine's latest activity timestamp on initial load for completed engines
-  useEffect(() => {
-    if (slot.data && !running && slot.data.anchorMs > 0 && Math.abs(slot.data.anchorMs - anchorMs) > 60_000) {
-      setAnchorMs(slot.data.anchorMs);
-    }
-  }, [slot.data, running, anchorMs]);
-
-  useEffect(() => {
-    if (focus != null) setSel(focus);
-  }, [focus]);
-
-  const rows = slot.data?.rows ?? [];
-
-  useEffect(() => {
-    if (sel == null && rows.length > 0) {
-      setSel(rows[0].id);
-    }
-  }, [rows, sel]);
-
-  const selectedRow = useMemo(() => rows.find((r) => r.id === sel) ?? null, [rows, sel]);
-  const graph = useLoad<PlanGraph | null>(
-    () => (sel == null ? Promise.resolve(null) : api.plan(id, attempt, sel)),
-    [id, attempt, sel],
-    selectedRow?.status === "RUNNING" ? pollMs : undefined,
-    160,
-  );
-
-  const planStages = useMemo(() => {
-    if (!graph.data) return [];
-    const set = new Set<string>();
-    for (const n of graph.data.nodes) {
-      for (const s of n.stages) set.add(s);
-    }
-    return [...set].sort((a, b) => Number(a.split(".")[0]) - Number(b.split(".")[0]));
-  }, [graph.data]);
-
-  if (slot.error) return <ErrorNote error={slot.error} />;
-  if (!slot.data) return <Loading what="queries" />;
-  if (slot.data.totalExecutions === 0) return <Empty title="No SQL queries yet">This engine has not executed any SQL queries yet.</Empty>;
-
-  const d = slot.data;
-  const maxDur = Math.max(1, ...rows.map((q) => q.duration));
-  const shownRows = rows.slice(0, visibleLimit);
-
-  return (
-    <div>
-      {/* Strict <=24h Time Window & Status Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3 text-[12px]">
-        <TimeWindowPicker
-          value={{ from: d.from, to: d.to, presetMs: windowState.presetMs }}
-          onChange={setWindowState}
-          anchorNow={running ? Date.now() : d.anchorMs}
-        />
-
-        <div className="flex flex-wrap items-center gap-2">
-          {d.p50Ms != null && (
-            <span className="hidden xl:inline text-mist num mr-1">
-              Slot p50 <strong className="text-ink font-medium">{ms(d.p50Ms)}</strong> · p95{" "}
-              <strong className="text-ink font-medium">{ms(d.p95Ms!)}</strong>
-            </span>
-          )}
-          <select
-            aria-label="Sort queries"
-            value={qSort}
-            onChange={(e) => setQSort(e.target.value as QuerySortMode)}
-            className="px-2.5 py-1 rounded-lg border border-steel-2 bg-steel-0 text-ink text-[12px]"
-          >
-            <option value="live">Running + Newest</option>
-            <option value="duration">Slowest first</option>
-            <option value="oldest">Oldest first</option>
-          </select>
-        </div>
-      </div>
-
-      {/* Status Pills */}
-      <div className="flex flex-wrap items-center gap-1.5 mb-3 text-[12px]">
-        {(
-          [
-            ["all", `In slot (${count(d.inSlot)} of ${count(d.totalExecutions)})`],
-            ["running", `Running (${count(d.counts.running)})`],
-            ["failed", `Failed (${count(d.counts.failed)})`],
-            ["slow", `Slow >10s (${count(d.counts.slow)})`],
-          ] as [QueryStatusFilter, string][]
-        ).map(([k, label]) => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => setStatusFilter(k)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition-colors ${
-              statusFilter === k
-                ? k === "running"
-                  ? "border-run bg-[var(--color-tint-cool)] text-run font-medium"
-                  : k === "failed"
-                    ? "border-fail bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)] font-medium"
-                    : "border-ink bg-steel-2 text-ink font-medium"
-                : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
-            }`}
-          >
-            {k === "running" && <span className={`w-1.5 h-1.5 rounded-full bg-run ${d.counts.running > 0 ? "animate-pulse" : ""}`} />}
-            {label}
-          </button>
-        ))}
-        {d.truncated && (
-          <span className="text-[11.5px] text-mist ml-auto">
-            Showing top {rows.length} of {count(d.matched)} matches — narrow the slot or filter
-          </span>
-        )}
-      </div>
-
-      {/* Interactive Query Activity Timeline */}
-      <QueryActivityStrip rows={rows} from={d.from} to={d.to} selectedId={sel} onSelect={(qid) => setSel(qid)} />
-
-      {/* Master-Detail Query Workbench */}
-      <div className={listOpen ? "grid lg:grid-cols-[320px_minmax(0,1fr)] gap-5 items-start" : ""}>
-        {listOpen && (
-          <div className="card p-2.5 flex flex-col max-h-[82vh]">
-            <div className="mb-2">
-              <SearchInput
-                type="text"
-                remote value={qFilter}
-                onCommit={setQFilter} onPendingChange={setEditing}
-                placeholder={`Filter ${count(d.inSlot)} queries in slot…`}
-                className="w-full px-2.5 py-1.5 text-[12px] rounded-lg border border-steel-2 bg-steel-1 text-ink placeholder:text-faint"
-              />
-            </div>
-            {rows.length === 0 ? (
-              <p className="text-[12.5px] text-mist text-center py-8 px-3">
-                No queries in this time slot. Use ‹ / › above to step across 24h slots.
-              </p>
-            ) : (
-              <ul className="overflow-y-auto space-y-1 pr-0.5" aria-label="Queries">
-                {shownRows.map((q) => {
-                  const isRun = q.status === "RUNNING";
-                  const isFail = q.status === "FAILED" || q.failedJobs > 0;
-                  return (
-                    <li key={q.id}>
-                      <button
-                        onClick={() => setSel(q.id)}
-                        aria-current={sel === q.id}
-                        className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
-                          sel === q.id
-                            ? "bg-[var(--color-tint-cool)]/65 border-cool/45"
-                            : "border-transparent hover:bg-steel-1"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 num text-[12px]">
-                          <span className="flex items-center gap-1.5 font-semibold">
-                            {isRun && <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />}
-                            {isFail && <span className="w-1.5 h-1.5 rounded-full bg-fail" />}
-                            Query #{q.id}
-                          </span>
-                          <span className={isRun ? "text-run font-semibold" : isFail ? "text-fail font-semibold" : "text-mist"}>
-                            {isRun ? `running · ${ms(q.duration)}` : ms(q.duration)}
-                          </span>
-                        </div>
-                        <div className="truncate text-[11.5px] text-mist mt-0.5 code">{q.description || "(no description)"}</div>
-                        <div className="flex items-center justify-between gap-2 mt-1.5">
-                          <div className="flex-1 h-1 rounded-full bg-steel-2 overflow-hidden">
-                            <div
-                              className="h-full rounded-full"
-                              style={{
-                                width: `${Math.max(4, (q.duration / maxDur) * 100)}%`,
-                                background: isRun ? "var(--color-run)" : isFail ? "var(--color-fail)" : heat(0.25 + 0.75 * (q.duration / maxDur)),
-                              }}
-                            />
-                          </div>
-                          {q.submissionTime > 0 && (
-                            <span className="text-[10.5px] text-faint num shrink-0">
-                              {new Date(q.submissionTime).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-                {rows.length > visibleLimit && (
-                  <li className="pt-1 text-center">
-                    <button
-                      type="button"
-                      onClick={() => setVisibleLimit((n) => n + 150)}
-                      className="w-full py-1.5 rounded-md border border-steel-2 bg-steel-1 text-[12px] text-cool hover:underline"
-                    >
-                      Show more ({rows.length - visibleLimit} remaining)
-                    </button>
-                  </li>
-                )}
-              </ul>
-            )}
-          </div>
-        )}
-
-        <div className="min-w-0">
-          {graph.error && <ErrorNote error={graph.error} />}
-          {graph.data && graph.data.executionId === sel ? (
-            <>
-              <div className="card px-4 py-3 mb-3 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => setListOpen((v) => !v)}
-                      className="px-2 py-0.5 rounded-md border border-steel-2 bg-steel-1 text-[11.5px] text-mist hover:text-ink"
-                      title="Toggle query list sidebar"
-                    >
-                      {listOpen ? "◀ Hide list" : "▶ Show queries"}
-                    </button>
-                    <h2 className="text-[16px] font-semibold">Query #{graph.data.executionId}</h2>
-                    {selectedRow?.status === "RUNNING" ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--color-tint-cool)] text-run text-[11px] font-semibold">
-                        <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />
-                        RUNNING
-                      </span>
-                    ) : selectedRow?.status === "FAILED" || (selectedRow?.failedJobs ?? 0) > 0 ? (
-                      <span className="px-2 py-0.5 rounded-full bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)] text-[11px] font-semibold">
-                        FAILED
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-[var(--color-tint-ok)] text-[var(--color-ink-ok)] text-[11px] font-semibold">
-                        COMPLETED
-                      </span>
-                    )}
-                    {selectedRow && (
-                      <span className="text-[12px] text-mist num">
-                        {ms(selectedRow.duration)} · {when(selectedRow.submissionTime)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {graph.data.description && <CopyButton text={graph.data.description} label="Copy SQL" copiedLabel="Copied SQL" />}
-                  </div>
-                </div>
-
-                {graph.data.description && (
-                  <pre className="text-[12px] leading-[1.55] bg-steel-1 border border-steel-2 rounded-lg px-3 py-2 whitespace-pre-wrap break-words max-h-[110px] overflow-auto">
-                    <SqlHighlight sql={graph.data.description} maxChars={2000} />
-                  </pre>
-                )}
-
-                {(planStages.length > 0 || graph.data.joins.length > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                    {planStages.length > 0 && (
-                      <>
-                        <span className="text-mist">Stages:</span>
-                        {planStages.slice(0, 12).map((st) => (
-                          <button
-                            key={st}
-                            type="button"
-                            onClick={() => onStage(st.includes(".") ? st : `${st}.0`)}
-                            className="px-2 py-0.5 rounded-md bg-steel-1 border border-steel-2 hover:border-cool text-cool code font-medium"
-                          >
-                            #{st}
-                          </button>
-                        ))}
-                        {planStages.length > 12 && <span className="text-mist">+{planStages.length - 12} more</span>}
-                      </>
-                    )}
-                    {graph.data.joins.length > 0 && (
-                      <span className="text-mist ml-auto truncate">Joins: {graph.data.joins.join(", ")}</span>
-                    )}
-                  </div>
-                )}
-              </div>
-              <Suspense fallback={<Loading what="the plan view" />}>
-                <QueryGraph graph={graph.data} onStage={onStage} />
-              </Suspense>
-            </>
-          ) : (
-            sel != null && <Loading what="the plan" />
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // -------------------------------------------------------------------- stages
 
 interface StageRow {
@@ -986,8 +451,8 @@ const parseSparkDate = (s?: string) => (s ? Date.parse(s.replace("GMT", "Z")) : 
 
 type StageSort = "stageId" | "duration" | "numTasks" | "inputBytes" | "shuffleReadBytes" | "shuffleWriteBytes" | "diskBytesSpilled" | "gcPct";
 
-function StagesTab({ id, attempt, focus, pollMs }: { id: string; attempt: string | null; focus: string | null; pollMs?: number }) {
-  const st = useLoad(() => api.v1<StageRow[]>(`applications/${appBase(id, attempt)}/stages`), [id, attempt], pollMs);
+function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null; focus: string | null }) {
+  const st = useLoad(() => api.v1<StageRow[]>(`applications/${appBase(id, attempt)}/stages`), [id, attempt]);
   const [open, setOpen] = useState<string | null>(focus);
   const [filter, setFilter] = useState<"all" | "failed" | "spilled">("all");
   const [search, setSearch] = useState("");
@@ -1318,8 +783,8 @@ interface ExecRow {
   removeReason?: string;
 }
 
-function StreamingTab({ id, attempt, running }: { id: string; attempt: string | null; running: boolean }) {
-  const r = useLoad(() => api.streaming(id, attempt), [id, attempt], running ? 10_000 : undefined);
+function StreamingTab({ id, attempt }: { id: string; attempt: string | null }) {
+  const r = useLoad(() => api.streaming(id, attempt), [id, attempt]);
   const [open, setOpen] = useState<string | null>(null);
   if (r.error) return <ErrorNote error={r.error} />;
   if (!r.data) return <Loading what="streaming queries" />;
@@ -1453,8 +918,8 @@ function Lines({ series, colors, format = (v: number) => count(Math.round(v)) }:
 
 type ExecSort = "id" | "totalCores" | "totalTasks" | "failedTasks" | "totalDuration" | "gcRatio" | "totalInputBytes" | "totalShuffleRead";
 
-function ExecutorsTab({ id, attempt, pollMs }: { id: string; attempt: string | null; pollMs?: number }) {
-  const ex = useLoad(() => api.v1<ExecRow[]>(`applications/${appBase(id, attempt)}/allexecutors`), [id, attempt], pollMs);
+function ExecutorsTab({ id, attempt }: { id: string; attempt: string | null }) {
+  const ex = useLoad(() => api.v1<ExecRow[]>(`applications/${appBase(id, attempt)}/allexecutors`), [id, attempt]);
   const [filter, setFilter] = useState<"all" | "active" | "removed" | "failed">("all");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: ExecSort; desc: boolean }>({ key: "totalDuration", desc: true });

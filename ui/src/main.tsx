@@ -13,7 +13,6 @@ import { Empty, Link, Loading } from "./components/ui";
 
 const RunsPage = lazy(() => import("./pages/Runs").then((m) => ({ default: m.RunsPage })));
 const AppPage = lazy(() => import("./pages/App").then((m) => ({ default: m.AppPage })));
-const PipelinesPage = lazy(() => import("./pages/Lakehouse").then((m) => ({ default: m.PipelinesPage })));
 const TablesPage = lazy(() => import("./pages/Lakehouse").then((m) => ({ default: m.TablesPage })));
 const ComparePage = lazy(() => import("./pages/Compare").then((m) => ({ default: m.ComparePage })));
 const DevTimeline = lazy(() => import("./pages/DevTimeline").then((m) => ({ default: m.DevTimeline })));
@@ -27,9 +26,8 @@ function Routes() {
   else if (path.startsWith("/queries/")) page = <QueryProfilePage key={path} path={path} />;
   else if (path.startsWith("/engines")) page = <RunsPage />;
   else if (path.startsWith("/history/")) page = <AppPage key={path.split("/").slice(0, 4).join("/")} path={path} />;
-  else if (path.startsWith("/pipelines")) page = <PipelinesPage path={path} />;
   else if (path.startsWith("/tables")) page = <TablesPage path={path} />;
-  else if (path.startsWith("/compare")) page = <ComparePage key={search} search={search} />;
+  else if (path.startsWith("/compare")) page = <ComparePage search={search} />;
   else if (path.startsWith("/dev/timeline")) page = <DevTimeline search={search} />;
   else if (path.startsWith("/query")) page = <ConsolePage />;
   else

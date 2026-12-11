@@ -24,7 +24,7 @@ export function SearchInput({ value, onCommit, onPendingChange, remote, onKeyDow
   }, [pending, onPendingChange]);
   useEffect(() => {
     if (!pending || composing) return;
-    const timer = window.setTimeout(() => commit.current(draft), remote ? 400 : 180);
+    const timer = window.setTimeout(() => commit.current(draft), remote ? 1200 : 350);
     return () => window.clearTimeout(timer);
   }, [draft, pending, composing, remote]);
 

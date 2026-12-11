@@ -2,7 +2,6 @@ const paths = {
   queries: "M4 5h16M4 12h9M4 19h7 M16 15l5 4-5 4",
   engines: "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1",
   tables: "M3 4h18v16H3zM3 9h18M3 14h18M10 9v11",
-  pipelines: "M3 3h6v6H3zM15 15h6v6h-6zM6 9v6a3 3 0 0 0 3 3h6M15 6h3v3",
   compare: "M7 5h14l-4-4m4 4-4 4M17 18H3l4-4m-4 4 4 4",
   sql: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 15l6 6",

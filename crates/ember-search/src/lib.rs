@@ -874,39 +874,69 @@ impl QueryStore {
     }
 
     /// Runs of one query (same fingerprint) nearest in time to `around`,
-    /// oldest first: the stored days are visited outwards from `around`'s day
-    /// until `limit` runs are found.
+    /// oldest first. Keep only the closest visible rows in memory.
     pub fn runs(&self, fp: &str, around: i64, limit: usize) -> anyhow::Result<Vec<Row>> {
-        let days = self.days()?;
-        let centre = day_of(around);
-        let mid = days.partition_point(|d| d.as_str() < centre.as_str());
-        let mut order = vec![];
-        let (mut lo, mut hi) = (mid as isize - 1, mid);
-        while lo >= 0 || hi < days.len() {
-            if hi < days.len() {
-                order.push(&days[hi]);
-                hi += 1;
-            }
-            if lo >= 0 {
-                order.push(&days[lo as usize]);
-                lo -= 1;
-            }
+        self.runs_visible(fp, around, limit, &|_, _, _| true)
+    }
+
+    pub fn runs_visible(&self, fp: &str, around: i64, limit: usize, visible: &Visible<'_>) -> anyhow::Result<Vec<Row>> {
+        if limit == 0 {
+            return Ok(vec![]);
         }
-        let mut out = vec![];
-        for d in order {
-            if let Ok(rd) = std::fs::read_dir(self.root.join(d)) {
-                for e in rd.flatten() {
-                    if let Ok(m) = self.meta(&e.path()) {
-                        out.extend(m.rows.iter().filter(|r| r.row.fingerprint == fp).map(|r| hydrate(&m, r)));
-                    }
-                }
-            }
-            if out.len() >= limit * 2 {
+        // Distance to the nearest instant in each UTC day. Include both
+        // sides of midnight even when the first day alone fills the heap.
+        let mut days: Vec<_> = self.days()?.into_iter().map(|day| {
+            let distance = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok()
+                .and_then(|d| d.and_hms_opt(0, 0, 0))
+                .map(|d| {
+                    let start = d.and_utc().timestamp_millis();
+                    around.abs_diff(around.clamp(start, start + 86_399_999))
+                }).unwrap_or(0);
+            (distance, day)
+        }).collect();
+        days.sort_unstable();
+        let mut best = BTreeMap::<(u64, usize), Row>::new();
+        let mut seq = 0;
+        for (distance, day) in days {
+            if best.len() == limit && distance >= best.last_key_value().unwrap().0.0 {
                 break;
             }
+            let Ok(rd) = std::fs::read_dir(self.root.join(day)) else { continue };
+            for e in rd.flatten() {
+                let Ok(m) = self.meta(&e.path()) else { continue };
+                let Some(first) = m.rows.first() else { continue };
+                if !visible(&first.row.app_id, first.row.attempt_id.as_deref(), m.acls.as_ref()) {
+                    continue;
+                }
+                // Select indices first so an ascending stream of closer
+                // matches never causes a deep Row clone per match.
+                let mut local = BTreeSet::new();
+                for (i, r) in m.rows.iter().enumerate() {
+                    if r.row.fingerprint != fp {
+                        continue;
+                    }
+                    let distance = r.row.submitted.abs_diff(around);
+                    if best.len() == limit && distance >= best.last_key_value().unwrap().0.0 {
+                        continue;
+                    }
+                    local.insert((distance, i));
+                    if local.len() > limit {
+                        local.pop_last();
+                    }
+                }
+                for (distance, i) in local {
+                    if best.len() == limit {
+                        if distance >= best.last_key_value().unwrap().0.0 {
+                            break;
+                        }
+                        best.pop_last();
+                    }
+                    best.insert((distance, seq), hydrate(&m, &m.rows[i]));
+                    seq += 1;
+                }
+            }
         }
-        out.sort_by_key(|r| (r.submitted - around).abs());
-        out.truncate(limit);
+        let mut out: Vec<_> = best.into_values().collect();
         out.sort_by_key(|r| r.submitted);
         Ok(out)
     }
@@ -1292,6 +1322,8 @@ mod tests {
         assert_eq!(runs.len(), 10);
         assert!(runs.windows(2).all(|w| w[0].submitted <= w[1].submitted));
         assert!(runs.iter().all(|r| (r.submitted - (t + 2_000_000)).abs() <= 5_000));
+        assert!(qs.runs_visible(&fp, t, 10, &|_, _, _| false).unwrap().is_empty());
+        assert!(qs.runs(&fp, t, 0).unwrap().is_empty());
         // sorting by cost: run time is 0 here, so all costs are 0 but the sort is accepted
         assert!(qs.search(&Search { sort: Some("cost".into()), ..base.clone() }).is_ok());
         // Large tied sets keep file order, including across pruning rounds.

@@ -138,7 +138,18 @@ pub fn is_comet_app(store: &AppStore) -> bool {
 
 /// Full Comet native-execution and JVM-fallback analysis for an application.
 pub fn analyze(store: &AppStore) -> CometReport {
+    analyze_range(store, i64::MIN..=i64::MAX, true)
+}
+
+/// Inspect only the profiled execution. Configuration values and free-form
+/// descriptions stay out of the statement response.
+pub fn analyze_execution(store: &AppStore, eid: i64) -> CometReport {
+    analyze_range(store, eid..=eid, false)
+}
+
+fn analyze_range(store: &AppStore, range: std::ops::RangeInclusive<i64>, full: bool) -> CometReport {
     let mut configs = vec![];
+    let mut configured = false;
     let mut plugin_enabled = false;
     let mut comet_enabled_prop: Option<bool> = None;
     let mut explain_fallback_enabled = false;
@@ -147,14 +158,20 @@ pub fn analyze(store: &AppStore) -> CometReport {
         for (k, v) in &env.spark_properties {
             if k == "spark.plugins" && v.contains("CometPlugin") {
                 plugin_enabled = true;
-                configs.push(CometConfig { key: k.clone(), value: v.clone() });
+                configured = true;
+                if full {
+                    configs.push(CometConfig { key: k.clone(), value: v.clone() });
+                }
             } else if k.starts_with("spark.comet.") {
                 if k == "spark.comet.enabled" {
                     comet_enabled_prop = Some(v.eq_ignore_ascii_case("true"));
                 } else if k == "spark.comet.explainFallback.enabled" {
                     explain_fallback_enabled = v.eq_ignore_ascii_case("true");
                 }
-                configs.push(CometConfig { key: k.clone(), value: v.clone() });
+                configured = true;
+                if full {
+                    configs.push(CometConfig { key: k.clone(), value: v.clone() });
+                }
             }
         }
     }
@@ -172,7 +189,7 @@ pub fn analyze(store: &AppStore) -> CometReport {
     // jvm operator -> (count, time_ms, exec_ids, reasons)
     let mut jvm_op_agg: BTreeMap<String, (usize, f64, BTreeSet<i64>, BTreeSet<String>)> = BTreeMap::new();
 
-    for (&eid, exec) in &store.sql_executions {
+    for (&eid, exec) in store.sql_executions.range(range) {
         summary.total_executions += 1;
         let fallbacks = extract_fallbacks(exec, store.sql_graphs.get(&eid));
         let mut native_ops = 0usize;
@@ -245,7 +262,7 @@ pub fn analyze(store: &AppStore) -> CometReport {
         let duration_ms = exec.completion_time.map(|c| (c - exec.submission_time).max(0));
         executions.push(CometExecution {
             execution_id: eid,
-            description: exec.description.clone().unwrap_or_default(),
+            description: if full { exec.description.clone().unwrap_or_default() } else { String::new() },
             duration_ms,
             native_ops,
             jvm_ops,
@@ -311,7 +328,7 @@ pub fn analyze(store: &AppStore) -> CometReport {
     });
 
     let detected = plugin_enabled
-        || !configs.is_empty()
+        || configured
         || summary.native_ops > 0
         || summary.total_fallback_reasons > 0;
 
@@ -371,7 +388,7 @@ fn classify_node(n: &PlanNode) -> OpKind {
 fn node_time_ms(n: &PlanNode, totals: &HashMap<i64, i64>) -> f64 {
     let mut time_ms = 0.0;
     for m in &n.metrics {
-        let t = totals.get(&m.accumulator_id).copied().unwrap_or(0);
+        let t = totals.get(&m.accumulator_id).copied().unwrap_or(0).max(0);
         match m.metric_type.as_str() {
             "timing" => time_ms += t as f64,
             "nsTiming" => time_ms += t as f64 / 1e6,
@@ -566,13 +583,22 @@ fn hint_for_reason(reason: &str, category: &'static str) -> Option<&'static str>
         return Some("Enable native shuffle with spark.comet.exec.shuffle.enabled=true and spark.shuffle.manager=org.apache.spark.sql.comet.execution.shuffle.CometShuffleManager.");
     }
     if l.contains("cast") && (l.contains("incompatible") || l.contains("allowincompatible")) {
-        return Some("Set spark.comet.cast.allowIncompatible=true if minor Spark/DataFusion cast edge-case differences are acceptable.");
+        return Some("Reproduce the cast with boundary values and compare Spark and Comet results before changing compatibility settings.");
     }
     if l.contains("ansi") {
-        return Some("Comet falls back on some expressions under ANSI mode; verify whether spark.sql.ansi.enabled=false or newer Comet ANSI support applies.");
+        return Some("Check ANSI support for this expression in your Comet version and test overflow and null handling.");
     }
     if category == "Disabled by Config" {
-        return Some("This operator is gated by a spark.comet.exec.*.enabled config flag — check the Comet config table below.");
+        return Some("Check the effective operator setting in the engine’s Comet configuration.");
+    }
+    if category == "Unsupported Expression" {
+        return Some("Isolate the expression in a small projection and test an equivalent built-in function.");
+    }
+    if category == "Unsupported Data Type" {
+        return Some("Check the input schema and projected types. Remove unused nested columns before the first fallback.");
+    }
+    if category == "Unsupported Operator" {
+        return Some("Check the physical operator and its children. Reproduce with a minimal plan to isolate the missing native implementation.");
     }
     if category == "Scan / Format" {
         return Some("Check spark.comet.scan.impl (native_comet, native_datafusion, or native_iceberg_compat) for your table format.");

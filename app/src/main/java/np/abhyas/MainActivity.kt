@@ -20,6 +20,7 @@ class MainActivity : CanvasActivity() {
     internal val gson=Gson()
     internal val prefs by lazy { getSharedPreferences("study",MODE_PRIVATE) }
     lateinit var study:Study
+    internal lateinit var index:QuestionIndex
     internal val p get()=study.p
     internal val cards get()=study.cards
     internal val now get()=System.currentTimeMillis()
@@ -61,9 +62,10 @@ class MainActivity : CanvasActivity() {
             val bank=assets.open("bank.json").bufferedReader().use { gson.fromJson(it,Bank::class.java) }
             val local=gson.fromJson(prefs.getString("progress",null),Progress::class.java)?:Progress()
             val loaded=Study(bank,local)
+            val searchIndex=QuestionIndex(bank)
             runOnUiThread {
                 if(isDestroyed || isFinishing) return@runOnUiThread
-                study=loaded
+                study=loaded;index=searchIndex
                 colors=Palette(p.dark)
                 mainTab(state?.getInt("tab")?:0)
                 val active=when(state?.getString("active")) {
@@ -229,7 +231,11 @@ class MainActivity : CanvasActivity() {
     }
     internal fun library() {
         heading("10 chapters   ·   60 subsections","Topic library")
-        body.button("Search concepts and questions",false){search()}
+        body.box(true,colors.surface,colors.line,pad=15,gap=15){
+            icon(15,colors.soft,20);space()
+            label("Search concepts and questions",15,colors.soft,weight=1f)
+            tap{findQuestions()}
+        }
         body.box(true) {
             button("Build a set",true,1f){builder()};space()
             button("Field notes",false,1f){open{notebook()}}
@@ -270,22 +276,6 @@ class MainActivity : CanvasActivity() {
     internal fun questionTile(c:Card) {
         val status=when {p.records[c.id]?.missed==true -> "Revisit"; c.id in p.records -> "Seen";else->"New"}
         body.tile(c.stem,"${c.topic}   ·   ${c.kind}   ·   $status"){start("Single question",listOf(c))}
-    }
-    internal fun search() {
-        val field=EditText(this).apply {hint="e.g. cache, Thévenin, 7.2";isSingleLine=true}
-        dialog=AlertDialog.Builder(this).setTitle("Find a topic or question").setView(field)
-            .setPositiveButton("Search"){_,_->
-                val term=field.text.toString().trim()
-                if(term.isNotBlank()) open{
-                    heading("Search results",term)
-                    val list=cards.filter { c -> c.topic==term || c.stem.contains(term,true) || c.figure.contains(term,true) || p.notes[c.id]?.contains(term,true)==true || c.note.contains(term,true) ||
-                            c.answers.first().let {it.text.contains(term,true)||it.why.contains(term,true)} ||
-                            study.bank.topics.getValue(c.topic).title.contains(term,true) }
-                    caption("${list.size} questions matched. Showing one per family, up to 60.")
-                    if(list.isNotEmpty())body.button("Practise results"){practice("Search",list,10)}
-                    list.distinctBy {it.family}.take(60).forEach {questionTile(it)}
-                }
-            }.setNegativeButton("Cancel",null).show()
     }
     internal fun review() {
         heading("Spaced repetition","Review")
@@ -392,157 +382,6 @@ class MainActivity : CanvasActivity() {
         if(p.practice!=null) ask("Replace saved practice?","Your graded answers and notes will be kept. Only the unfinished queue will change.","Replace"){begin()}
         else begin()
     }
-    internal fun play(s:Session) {
-        var revealed=false
-        var selected:Int?=s.draft
-        var current=s.index
-        open {
-            if(current!=s.index){selected=null;revealed=false;current=s.index}
-            val c=study.byId.getValue(s.id)
-            activeMode=if(s.mock)"exam" else "practice"
-            val done=!s.mock && s.id in s.picks
-            if(!done){timing=s;timedId=s.id;since=SystemClock.elapsedRealtime()}
-            val pick=if(s.mock || done) s.picks[s.id] else selected
-            val hidden=(p.conceal || s.flash) && !s.mock && !done && !revealed && selected==null
-            val marked=if(s.mock) s.id in s.flags else s.id in p.saved
-            body.box(true) {
-                label("‹  Exit",16,colors.teal,true,weight=1f).apply {minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL;tap{mainTab(if(s.mock)3 else 0)}}
-                if(s.mock) clock=label(timeLeft(s),18,colors.ink,true,weight=1f,center=true)
-                else label("${s.index+1} / ${s.ids.size}",16,colors.soft,true,weight=1f,center=true)
-                button(if(s.mock){if(marked)"Flagged" else "Flag"}else{if(marked)"Saved" else "Save"},false,1f,0){
-                    if(!s.canAnswer(now))return@button
-                    val set=if(s.mock)s.flags else p.saved
-                    if(!set.add(s.id)) set.remove(s.id)
-                    save();render()
-                }
-            }
-            body.meter(100*(s.index+1)/s.ids.size)
-            body.kicker(if(s.mock)"Question ${s.index+1} of ${s.ids.size}" else "${c.topic}   /   ${c.kind}")
-            prompt(c)
-            body.box(true,gap=10) {
-                button("Scratchpad",false,1f,0){scratch(c)}
-                if(!done && !s.mock && !s.flash){
-                    space()
-                    button(if(s.id in s.hints)"Hint used" else "Get a hint",false,1f,0){s.hints.add(s.id);save();redraw()}
-                }
-            }
-            if(s.id in s.hints && !done)body.tile("Think about this",c.note)
-
-            visual(c)
-            if(done) {
-                body.box(fill=if(pick==0)colors.wash else colors.blush,pad=15,gap=14) {
-                    label(when(pick){0->"Correct";-1->"Let’s work it out";else->"Review this answer"},18,
-                        if(pick==0)colors.teal else colors.red,true)
-                    label(c.note,16,gap=6)
-                    if(s.finished==0L)label("Next review   ·   ${date(p.records.getValue(c.id).due)}",13,colors.soft,true,8)
-                }
-            }
-            if(hidden) {
-                caption("Try to say the answer before you see the options.")
-                body.button(if(s.flash)"Turn card over" else "Reveal choices",false){revealed=true;render()}
-            } else if(s.flash && !done) {
-                body.box(fill=colors.wash,pad=18,gap=12){
-                    label(c.answers.first().text,21,colors.teal,true)
-                    label(c.answers.first().why,16,gap=8)
-                    label(c.note,15,colors.soft,gap=9)
-                }
-            } else {
-                val order=s.order()
-                if(!done && !s.flash)body.label("Hold a choice to cross it out",13,colors.soft,gap=9)
-                fun choice(k:Int) {
-                    val chosen=k==pick
-                    val crossed=!done && s.eliminated[c.id]?.contains(k)==true
-                    val good=done && k==0
-                    val bad=done && chosen && k!=0
-                    val fill=when {good->colors.wash;bad->colors.blush;chosen->colors.wash;else->colors.surface}
-                    val accent=when {good->colors.teal;bad->colors.red;chosen->colors.teal;else->colors.line}
-                    body.box(fill=fill,stroke=accent,pad=16,gap=10) {
-                        val tag=when {good->if(chosen)"   ·   Correct, your choice" else "   ·   Correct"
-                            bad->"   ·   Your choice";else->""}
-                        val answerText=label("${'A'+order.indexOf(k)}    ${c.answers[k].text}$tag",17,
-                            if(bad)colors.red else if(good||chosen)colors.teal else colors.ink,true)
-                        if(!done) {
-                            isSelected=chosen
-                            contentDescription=answerText.text.toString()+when {
-                                chosen->", selected"
-                                crossed->", eliminated. Tap to restore."
-                                else->", hold to eliminate"
-                            }
-                        }
-                        if(crossed) {
-                            answerText.paintFlags=answerText.paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
-                            answerText.setTextColor(colors.soft)
-                        }
-                        if(!done) setOnLongClickListener {
-                            if(!chosen && s.canAnswer(now)){
-                                val set=s.eliminated.getOrPut(c.id){mutableSetOf()}
-                                if(!set.add(k))set.remove(k)
-                                save();redraw()
-                            }
-                            true
-                        }
-                        if(done) {
-                            label(c.answers[k].why,15,gap=7)
-                            if(k!=0)c.answers[k].cue?.let {
-                                label("When this would fit",13,colors.teal,true,gap=9)
-                                label(it,14,colors.soft,gap=3)
-                            }
-                        }
-                        else tap {
-                            if(!s.canAnswer(now))return@tap
-                            if(crossed)s.eliminated[c.id]?.remove(k)
-                            else if(s.mock) s.picks[c.id]=k else {selected=k;s.draft=k}
-                            save();redraw()
-                        }
-                    }
-                }
-                if(done) {
-                    choice(0)
-                    if(pick!=0 || s.id in s.unsure) classify(c)
-
-                    body.kicker("Why the others don't fit")
-                    order.filter{it!=0}.forEach {choice(it)}
-                    p.notes[c.id]?.let{caption(it)}
-                    body.button("Write a memory cue",false){note(c)}
-                    caption("Question ID  ·  ${c.id}")
-                } else order.forEach {choice(it)}
-            }
-            fun move(i:Int) {account();s.index=i;s.draft=null;save();render()}
-            fun grade(k:Int,unsure:Boolean) {
-                if(s.id in s.picks)return
-                account()
-                s.picks[s.id]=k;s.draft=null
-                val assisted=unsure || s.id in s.hints
-                if(assisted)s.unsure.add(s.id)
-                p.grade(s.id,k,assisted,now);save();render()
-            }
-            foot.pad(14,10)
-            if(s.mock) {
-                foot.box(true) {
-                    button("Grid",false,1f,0){grid(s)}
-                    space()
-                    if(s.index>0){button("Previous",false,1f,0){move(s.index-1)};space()}
-                    button(if(s.index==s.ids.lastIndex)"Submit" else "Next",true,1f,0){
-                        if(s.index==s.ids.lastIndex)submitDialog(s) else move(s.index+1)
-                    }
-                }
-                if(pick!=null) body.button("Clear answer",false){if(s.canAnswer(now)){s.picks.remove(s.id);save();render()}}
-            } else if(done) {
-                foot.button(if(s.index==s.ids.lastIndex)"See results" else "Next question   →",gap=0) {
-                    if(s.index==s.ids.lastIndex)finishSet(s) else move(s.index+1)
-                }
-            } else if(s.flash) {
-                if(revealed)foot.box(true) {
-                    button("Missed it",false,1f,0){grade(-1,true)};space()
-                    button("Recalled",true,1f,0){grade(0,false)}
-                }
-            } else if(pick==null)foot.button("I don’t know  ·  Teach me",false,gap=0){grade(-1,true)}
-            else foot.box(true) {
-                button("I’m unsure",false,1f,0){grade(pick,true)};space()
-                button("Check answer",true,1.2f,0){grade(pick,false)}
-            }
-        }
-    }
     internal fun grid(s:Session) {
         open {
             heading("Mock navigator","Question grid")
@@ -603,9 +442,7 @@ class MainActivity : CanvasActivity() {
             val k=s.picks[id]?:-1
             val name=when(k){-1->if(s.mock)"Unanswered" else "Teach me";0->"Correct";else->"Incorrect"}
             body.tile("Q${s.ids.indexOf(id)+1}   ·   $name${if(id in s.flags || id in s.unsure)"   ★" else ""}",c.stem){
-                val copy=Session("Review",listOf(id),finished=s.finished)
-                copy.picks[id]=k
-                inspect(copy,c)
+                inspect(s,c)
             }
         }
     }
@@ -614,18 +451,12 @@ class MainActivity : CanvasActivity() {
             heading("Section ${c.topic}",study.bank.topics.getValue(c.topic).title)
             prompt(c)
             visual(c)
-            caption(c.note)
-            c.answers.forEachIndexed {i,a->
-                body.tile("${if(i==0)"✓  " else ""}${a.text}${if(s.picks[c.id]==i)"   ·   Your choice" else ""}",a.why+(a.cue?.let{"\n\nWhen this would fit\n$it"}?:""))
-            }
+            explained(c,s,false)
             body.button(if(c.id in p.saved)"Remove from saved" else "Save for later",false){
                 if(!p.saved.add(c.id))p.saved.remove(c.id)
                 save();render()
             }
-            body.button("Add a note"){note(c)}
-            if(s.picks[c.id]!=0)classify(c)
             body.button("Review the lesson",false){open{detail(c.topic)}}
-            caption("Question ID  ·  ${c.id}")
         }
     }
     internal fun note(c:Card) {
@@ -640,12 +471,8 @@ class MainActivity : CanvasActivity() {
     internal fun settings() {
         heading("Personalise","Study settings")
         preferences()
-        body.tile("Dark theme   ·   ${if(p.dark)"On" else "Off"}","Tap to switch appearance"){
-            p.dark=!p.dark;colors=Palette(p.dark);save();render()
-        }
-        body.tile("Recall first   ·   ${if(p.conceal)"On" else "Off"}","Hide choices until you’ve tried recalling the answer. Practice only."){
-            p.conceal=!p.conceal;save();render()
-        }
+        toggle("Dark theme","Use a darker background for reading.",p.dark){p.dark=!p.dark;colors=Palette(p.dark)}
+        toggle("Recall first","Hide choices until you’ve tried recalling the answer.",p.conceal){p.conceal=!p.conceal}
         body.tile("Privacy & data","What stays on your phone and how to clear it"){open{privacy()}}
         body.tile("Exam guide & sources","Paper format, assumptions and content notes"){open{sources()}}
         body.kicker("Local progress")

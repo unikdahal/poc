@@ -87,7 +87,7 @@ class ScreenTest {
         click("Show the rule");click("Reveal solution");screen(a,"example")
         click("Try new values")
         assertEquals("1.1-series",a.study.byId.getValue(a.p.practice!!.id).family)
-        click("Get a hint");click("A    ");click("Check answer")
+        click("Get a hint");click("A");click("Check answer")
         assertTrue(a.p.practice!!.id in a.p.practice!!.unsure)
         a.p.practice=null
         a.mainTab(0)
@@ -107,7 +107,7 @@ class ScreenTest {
         val s=a.study.mock(modelSplit,System.currentTimeMillis())
         a.study.p.exam=s
         click("Mocks");click("Resume")
-        click("A    ")
+        click("A")
         assertEquals(1,s.picks.size)
         assertNull(text("WHY THE OTHERS"))
         click("Flag");click("Grid");screen(a,"grid")

@@ -127,7 +127,7 @@ internal fun MainActivity.builder() {
                 button("$n",n==count,1f){count=n;redraw()}
             }
         }
-        body.kicker(if(selected.isEmpty())"All chapters" else "${selected.size} chapters selected")
+        body.kicker(if(selected.isEmpty())"All chapters" else if(selected.size==1)"1 chapter selected" else "${selected.size} chapters selected")
         caption("Leave every chapter unchecked to include all.")
         chapters.forEachIndexed {i,title->
             val on=i+1 in selected

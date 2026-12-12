@@ -65,9 +65,9 @@ internal fun MainActivity.preferences(){
             p.startDate=LocalDate.of(y,m+1,d).toEpochDay();save();render()
         },firstDay.year,firstDay.monthValue-1,firstDay.dayOfMonth).show()
     }
-    body.tile("Large study text   ·   ${if(p.large)"On" else "Off"}","Enlarge lesson and question text in addition to your Android font setting."){
-        p.large=!p.large;save();redraw()
-    }
+    section("Reading & practice")
+    toggle("Large study text","Enlarge questions and lessons.",p.large){p.large=!p.large}
+
 }
 
 internal fun MainActivity.privacy() {

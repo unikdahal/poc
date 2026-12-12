@@ -11,6 +11,8 @@ bundle = Path(sys.argv[1])
 directories = {Path("target", name).resolve(): name for name in ("classes", "test-classes")}
 entries = []
 for item in classpath.split(os.pathsep):
+    if not item:  # Surefire appends a separator after the final JAR.
+        continue
     path = Path(item)
     if path in directories:
         entries.append("/opt/test/" + directories[path])

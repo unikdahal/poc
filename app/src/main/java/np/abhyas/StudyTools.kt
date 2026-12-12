@@ -13,11 +13,10 @@ import java.time.LocalDate
 private val reasons=listOf("Concept gap","Formula or units","Misread","Calculation","Time pressure","Guessed")
 internal fun MainActivity.classify(c:Card) {
     body.tile(p.mistakes[c.id]?.let{"Tagged   ·   $it"}?:"What tripped you up?", "Tag this question to spot patterns in Progress."){
-        dialog=popup().setTitle("Mistake type")
-            .setItems((reasons+"Clear tag").toTypedArray()){_,i->
-                if(i==reasons.size)p.mistakes.remove(c.id) else p.mistakes[c.id]=reasons[i]
-                save();redraw()
-            }.show()
+        picker("Mistake type",reasons+"Clear tag",p.mistakes[c.id]){i->
+            if(i==reasons.size)p.mistakes.remove(c.id) else p.mistakes[c.id]=reasons[i]
+            save();redraw()
+        }
     }
 }
 
@@ -30,35 +29,34 @@ internal fun MainActivity.prompt(c:Card) {
 }
 
 internal fun MainActivity.scratch(c:Card) {
-    val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;pad(12);setBackgroundColor(colors.surface)}
-    panel.label(c.stem,14,bold=true)
-    if(c.figure.isNotBlank())panel.label(c.figure,13,colors.teal,gap=7).typeface=Typeface.MONOSPACE
-    panel.label("Temporary working   ·   Cleared on close",12,colors.soft,gap=6)
-    val canvas=Scratch(this,colors)
-    panel.addView(canvas,LinearLayout.LayoutParams(-1,dp(280)).apply{topMargin=dp(10)})
-    panel.box(true){
-        button("Undo",false,1f){canvas.undo()};space(5)
-        button("Clear",false,1f){canvas.clear()};space(5)
-        button("Done",true,1f){dialog?.dismiss()}
+    sheet("Scratchpad") {
+        label(c.stem,14,bold=true)
+        if(c.figure.isNotBlank())label(c.figure,13,colors.teal,gap=7).typeface=Typeface.MONOSPACE
+        label("Temporary working   ·   Cleared on close",12,colors.soft,gap=6)
+        val canvas=Scratch(context,colors)
+        addView(canvas,LinearLayout.LayoutParams(-1,dp(280)).apply{topMargin=dp(10)})
+        box(true){
+            button("Undo",false,1f){canvas.undo()};space(5)
+            button("Clear",false,1f){canvas.clear()};space(5)
+            button("Done",true,1f){dialog?.dismiss()}
+        }
     }
-    val sheet=ScrollView(this).apply{addView(panel)}
-    dialog=popup().setView(sheet).show()
 }
 
 internal fun MainActivity.preferences(){
-    fun choose(title:String,choices:List<Int>,update:(Int)->Unit) {
-        dialog=popup().setTitle(title).setItems(choices.map{it.toString()}.toTypedArray()){_,i->
+    fun choose(title:String,current:Int,choices:List<Int>,update:(Int)->Unit) {
+        picker(title,choices.map{it.toString()},current.toString()){i->
             update(choices[i]);save();redraw()
-        }.show()
+        }
     }
     body.tile("Daily goal   ·   ${p.dailyGoal} attempts","Includes learning sessions and answers in submitted mocks."){
-        choose("Questions per day",listOf(5,10,15,20,30,40,60,80,100,120)){p.dailyGoal=it}
+        choose("Questions per day",p.dailyGoal,listOf(5,10,15,20,30,40,60,80,100,120)){p.dailyGoal=it}
     }
     body.tile("Score target   ·   ${p.target} / 100"){
-        choose("Full paper goal",listOf(50,60,70,75,80,85,90,95,100)){p.target=it}
+        choose("Full paper goal",p.target,listOf(50,60,70,75,80,85,90,95,100)){p.target=it}
     }
     body.tile("Full mock timer   ·   ${p.minutes} min","Applies to new full papers only."){
-        choose("Minutes per paper",listOf(75,90,100,110,120,135,150,180)){p.minutes=it}
+        choose("Minutes per paper",p.minutes,listOf(75,90,100,110,120,135,150,180)){p.minutes=it}
     }
     body.tile("Plan begins   ·   $firstDay","Move the 23-day calendar without losing answers."){
         DatePickerDialog(this,if(colors.dark)android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert,{_,y,m,d->

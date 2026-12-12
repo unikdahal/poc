@@ -23,13 +23,16 @@ import org.robolectric.annotation.GraphicsMode
 class ScreenTest {
     private fun views(v:View):List<View> = if(v is ViewGroup)
         listOf(v)+(0 until v.childCount).flatMap {views(v.getChildAt(it))} else listOf(v)
-    private fun screen(a:MainActivity,name:String) {
-        val w=a.dp(390);val h=a.dp(790)
+    private fun screen(a:MainActivity,name:String,width:Int=390,height:Int=790) {
+        val w=a.dp(width);val h=a.dp(height)
         val layout=a.root
         layout.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
         layout.layout(0,0,w,h)
-        assertTrue(a.scroll.height>a.dp(450))
+        assertTrue(a.scroll.height>a.dp(if(width<360)350 else 450))
+        views(a.foot).filterIsInstance<TextView>().filter{it.isClickable}.forEach{
+            assertTrue("Footer control clipped in $name: ${it.text}",it.height>=a.dp(48) && it.bottom<=(it.parent as View).height)
+        }
         val b=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
         layout.draw(Canvas(b))
         val dir=File("build/reports/screens").apply {mkdirs()}
@@ -138,6 +141,20 @@ class ScreenTest {
         click("Today");checkNotNull(views(a.root).find{it.contentDescription=="Settings"}).performClick();click("Dark theme")
         a.back()
         screen(a,"dark")
+        a.p.large=true
+        a.p.startDate=a.today.minusDays(1).toEpochDay()
+        a.mainTab(0)
+        screen(a,"compact-day",320,640)
+        a.p.practice=null
+        a.start("Large type",listOf(a.cards.first{it.kind=="Case"}))
+        screen(a,"compact-question",320,640)
+        click("B")
+        assertNotNull(a.p.practice!!.draft)
+        screen(a,"compact-selected",320,640)
+        click("B")
+        assertNull(a.p.practice!!.draft)
+        a.p.practice=null
+        a.p.large=false
         for(c in a.cards.filter{it.kind=="Diagram"}.distinctBy{it.family}) {
             a.mainTab(1)
             a.example(c)

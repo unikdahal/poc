@@ -4,9 +4,19 @@ An independent, English-language Android study app for the Nepal Engineering Cou
 
 ## Install 1.0
 
-[Download the signed APK](https://github.com/unikdahal/poc/releases/download/abhyas-1.0.0/Abhyas-NEC.apk) from the [1.0 release](https://github.com/unikdahal/poc/releases/tag/abhyas-1.0.0). Open it on your Android phone. If prompted, allow installation from the specific app that opened the download. The release includes SHA256SUMS. The AAB is a publishing package. Install the APK for personal use.
+[Download the signed APK](https://github.com/unikdahal/poc/releases/download/abhyas-1.0-ui/Abhyas-NEC.apk) from the [1.0 release](https://github.com/unikdahal/poc/releases/tag/abhyas-1.0-ui). Open it on your Android phone. If prompted, allow installation from the specific app that opened the download. The release includes SHA256SUMS. The AAB is a publishing package. Install the APK for personal use.
 
-This is the first release of `np.abhyas.study`. It starts with an empty study record. There is no import from previous prototypes. A dedicated signing certificate allows updates from this build pipeline. Keep a private backup of your progress before uninstalling or changing distribution channels. **Today → Settings → Export backup** saves readable JSON. Restore verifies the format, checksum and question references before asking to replace local data. See the [privacy policy](PRIVACY.md).
+This edition keeps version 1.0 and the application ID `np.abhyas.study`. You can install it over the earlier signed 1.0 build. A fresh installation starts empty. A dedicated signing certificate allows updates from this build pipeline. Keep a private backup of your progress before uninstalling or changing distribution channels. **Today → Settings → Export backup** saves readable JSON. Restore verifies the format, checksum and question references before asking to replace local data. See the [privacy policy](PRIVACY.md).
+
+## Finding your way around
+
+- **Today** keeps your unfinished set near the top. Tap **23-day plan** to pick a day. The three shortcuts cover quick practice, flash recall and either due questions or custom sets.
+- **Topics** includes a live offline search across concepts, explanations, formulas, saved notes and IDs. Try `Thevenin` or `7.2`.
+- **Review** recommends the oldest due questions first. **Schedule** shows upcoming recalls. Tap the alternatives below a checked answer to compare when each would fit.
+- **Mocks** keeps the timer and navigation accessible as you scroll. After submission, filter the answer review by uncertainty, blanks or chapter and move between explanations.
+- **Progress** lets you tap a day to inspect its results. The settings icon on Today opens appearance, timer, goals, privacy and backups.
+
+Headings use the bundled Montserrat family. Its [SIL Open Font License](app/src/main/assets/licenses/Montserrat-OFL.txt) is included in the app.
 
 ## Study from day one
 

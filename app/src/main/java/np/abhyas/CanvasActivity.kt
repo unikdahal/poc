@@ -114,16 +114,16 @@ open class CanvasActivity:ComponentActivity() {
         track(progress,if(hero)colors.lime else colors.primary,if(hero)0xff415589.toInt() else colors.line,6,10)
     }
     fun LinearLayout.track(progress:Int,color:Int=colors.primary,base:Int=colors.line,h:Int=5,gap:Int=8) {
-        val bar=FrameLayout(context).apply {
-            background=shape(base,0,h)
-            contentDescription="${progress.coerceIn(0,100)} percent"
-            addView(View(context).apply{background=shape(color,0,h)},FrameLayout.LayoutParams(0,-1))
-            addOnLayoutChangeListener { view,_,_,_,_,_,_,_,_->
-                val child=(view as FrameLayout).getChildAt(0)
-                val w=view.width*progress.coerceIn(0,100)/100
-                if(w!=child.layoutParams.width)child.layoutParams=FrameLayout.LayoutParams(w,-1)
+        val bar=object:View(context) {
+            val brush=Paint(Paint.ANTI_ALIAS_FLAG)
+            override fun onDraw(canvas:Canvas) {
+                val r=height/2f
+                brush.color=base
+                canvas.drawRoundRect(0f,0f,width.toFloat(),height.toFloat(),r,r,brush)
+                brush.color=color
+                if(progress>0)canvas.drawRoundRect(0f,0f,maxOf(height.toFloat(),width*progress.coerceAtMost(100)/100f),height.toFloat(),r,r,brush)
             }
-        }
+        }.apply{contentDescription="${progress.coerceIn(0,100)} percent"}
         addView(bar,LinearLayout.LayoutParams(-1,dp(h)).apply{topMargin=dp(gap)})
     }
     fun LinearLayout.tile(title:String,subtitle:String="",action:(()->Unit)?=null) =
@@ -148,12 +148,17 @@ open class CanvasActivity:ComponentActivity() {
             }
             ins
         }
-        top=root.box()
+        val side=((resources.configuration.screenWidthDp-620)/2).coerceAtLeast(0)
+        fun LinearLayout.centerPane(){
+            (layoutParams as LinearLayout.LayoutParams).apply{leftMargin=dp(side);rightMargin=dp(side)}
+        }
+        top=root.box().apply{centerPane()}
         scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false}
         body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(18,14)}
         scroll.addView(body,FrameLayout.LayoutParams(-1,-2))
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
-        foot=root.box()
+        scroll.centerPane()
+        foot=root.box().apply{centerPane()}
         foot.setBackgroundColor(colors.surface)
         foot.elevation=dp(6).toFloat()
         setContentView(root)

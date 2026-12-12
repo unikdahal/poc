@@ -140,7 +140,7 @@ internal fun MainActivity.exams() {
             button("Submit now",false){submitDialog(exam)}
         }
     } else {
-        hero(2,"QUICK DIAGNOSTIC","Find your baseline","20 questions  ·  24 min","Start diagnostic   →"){
+        hero(2,"QUICK DIAGNOSTIC","Find your\nbaseline","20 questions  ·  24 min","Start diagnostic   →"){
             ask("Start the diagnostic?","Two questions per chapter. The clock keeps running when you leave. Answers appear after submission.","Start"){
                 val s=study.checkpoint(now);p.exam=s;save();play(s)
             }

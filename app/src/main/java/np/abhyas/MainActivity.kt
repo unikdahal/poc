@@ -102,16 +102,12 @@ class MainActivity : CanvasActivity() {
         handler.removeCallbacks(tick)
         tick.run()
     }
-    override fun onDestroy() {handler.removeCallbacks(tick);super.onDestroy()}
+    override fun onDestroy() {dialog?.dismiss();handler.removeCallbacks(tick);super.onDestroy()}
     internal fun save() {
         prefs.edit().putString("progress",gson.toJson(p)).apply()
     }
     internal fun toast(s:String)=Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
     internal fun popup()=AlertDialog.Builder(this,if(colors.dark)android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
-    internal fun ask(title:String,detail:String,yes:String,action:()->Unit) {
-        dialog=popup().setTitle(title).setMessage(detail)
-            .setNegativeButton("Cancel",null).setPositiveButton(yes){_,_->action()}.show()
-    }
     internal var activeMode=""
     internal var timing:Session?=null
     internal var timedId=""
@@ -139,6 +135,15 @@ class MainActivity : CanvasActivity() {
     internal fun open(page:()->Unit) {
         offsets.add(if(pages.isEmpty())0 else scroll.scrollY)
         pages.add(page);render()
+        if(pages.size>1 && android.animation.ValueAnimator.areAnimatorsEnabled()){
+            val pane=scroll
+            pane.postOnAnimation{
+                if(pane.isAttachedToWindow){
+                    pane.translationY=dp(7).toFloat()
+                    pane.animate().translationY(0f).setDuration(160).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                }
+            }
+        }
     }
     internal fun back() {
         if(pages.size>1) {
@@ -149,12 +154,16 @@ class MainActivity : CanvasActivity() {
         }
         else if(tab!=0) mainTab(0) else finish()
     }
+    private val scrollPositions=IntArray(5)
     internal fun mainTab(i:Int) {
+        if(pages.size==1)scrollPositions[tab]=scroll.scrollY
+        val restore=if(tab==i || pages.size!=1)0 else scrollPositions[i]
         tab=i;pages.clear();offsets.clear()
         open {
             when(i){0->home();1->library();2->review();3->exams();else->insights()}
             navigate(i)
         }
+        if(restore>0)scroll.let{pane->pane.post{pane.scrollTo(0,restore)}}
     }
     internal fun heading(eyebrow:String,title:String) {
         if(pages.size>1) {
@@ -281,21 +290,27 @@ class MainActivity : CanvasActivity() {
     internal fun grid(s:Session) {
         open {
             heading("Mock navigator","Question grid")
-            clock=caption("${timeLeft(s)} remaining")
-            caption("${s.picks.size} answered   ·   ${s.blanks} blank   ·   ${s.flags.size} flagged")
-            caption("Filled means answered. A star marks a flag.")
-            body.button("Submit paper"){submitDialog(s)}
+            val toolbar=top.getChildAt(0) as LinearLayout
+            clock=toolbar.label(timeLeft(s),16,colors.teal,true).apply{layoutParams.width=-2;pad(6,0)}
+            statRow("${s.answered}" to "Answered","${s.blanks}" to "Blank","${s.flags.size}" to "Flagged")
+            fun jumpTo(index:Int){
+                s.index=index
+                offsets[offsets.lastIndex]=0
+                save();back()
+            }
             body.box(true) {
                 val next=s.ids.indexOfFirst{it !in s.picks}
-                if(next>=0)button("First blank",false,1f){s.index=next;save();back()}
+                if(next>=0)button("First blank",false,1f){jumpTo(next)}
                 if(s.flags.isNotEmpty()) {
-                    space()
+                    if(next>=0)space()
                     button("Next flag",false,1f){
-                        s.index=(1..s.ids.size).map{(it+s.index)%s.ids.size}.first{s.ids[it] in s.flags}
-                        save();back()
+                        jumpTo((1..s.ids.size).map{(it+s.index)%s.ids.size}.first{s.ids[it] in s.flags})
                     }
                 }
             }
+            body.label("Filled = answered     •     Star = flagged",13,colors.soft,gap=14)
+            foot.pad(16,10)
+            foot.button("Submit paper",gap=0){submitDialog(s)}
             repeat(s.ids.size/5) { row ->
                 body.box(true) {
                     repeat(5) { col ->
@@ -303,8 +318,14 @@ class MainActivity : CanvasActivity() {
                         val id=s.ids[index]
                         if(col>0)space(5)
                         button("${index+1}${if(id in s.flags)"★" else ""}",id in s.picks,1f,6){
-                            s.index=index;save();back()
-                        }.pad(1,10)
+                            jumpTo(index)
+                        }.apply{
+                            pad(1,10)
+                            if(index==s.index)background=shape(if(id in s.picks)colors.primary else colors.wash,colors.teal,14)
+                            contentDescription="Question ${index+1}, "+(if(id in s.picks)"answered" else "blank")+
+                                (if(id in s.flags)", flagged" else "")
+                            isSelected=index==s.index
+                        }
                     }
                 }
             }
@@ -324,12 +345,16 @@ class MainActivity : CanvasActivity() {
             setTextColor(colors.ink);setHintTextColor(colors.soft);minLines=2;pad(18,12)
             filters=arrayOf(android.text.InputFilter.LengthFilter(1500))
         }
-        dialog=popup().setTitle("My memory cue").setView(field)
-            .setPositiveButton("Save"){_,_->
-                val msg=field.text.toString().trim().take(1500)
+        sheet("My memory cue"){
+            field.background=shape(colors.paper,colors.line,16)
+            field.maxLines=5
+            addView(field,LinearLayout.LayoutParams(-1,-2))
+            button("Save cue"){
+                val msg=field.text.toString().trim()
                 if(msg.isEmpty())p.notes.remove(c.id) else p.notes[c.id]=msg
-                save();redraw()
-            }.setNegativeButton("Cancel",null).show()
+                dialog?.dismiss();save();redraw()
+            }
+        }
     }
     internal fun settings() {
         heading("Personalise","Study settings")

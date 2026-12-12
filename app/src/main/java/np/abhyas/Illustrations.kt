@@ -70,7 +70,8 @@ class Dial(context:Context,private val value:Int,private val total:Int,private v
         c.drawArc(d,d,width-d,height-d,-90f,360f*value.coerceIn(0,total)/total,false,pen)
         pen.style=Paint.Style.FILL;pen.textAlign=Paint.Align.CENTER
         pen.textSize=width*.225f;pen.isFakeBoldText=true
-        c.drawText("${value*100/total}%",width*.5f,height*.58f,pen)
+        val label=if(value>0 && value*100<total)"<1%" else "${value*100/total}%"
+        c.drawText(label,width*.5f,height*.58f,pen)
     }
 }
 

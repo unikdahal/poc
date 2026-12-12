@@ -55,7 +55,10 @@ open class CanvasActivity:ComponentActivity() {
                          block:LinearLayout.()->Unit={}):LinearLayout {
         val v=LinearLayout(this@CanvasActivity)
         v.orientation=if(row) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-        if(row) v.gravity=Gravity.CENTER_VERTICAL
+        if(row) {
+            v.gravity=Gravity.CENTER_VERTICAL
+            v.isBaselineAligned=false
+        }
         if(fill!=0) v.background=shape(fill,stroke)
         v.pad(pad)
         addView(v,params(weight).apply{topMargin=dp(gap)})
@@ -69,7 +72,13 @@ open class CanvasActivity:ComponentActivity() {
         t.typeface=Typeface.create(if(bold) "sans-serif-medium" else "sans-serif",if(bold && size>=21) Typeface.BOLD else Typeface.NORMAL)
         t.setLineSpacing(dp(2).toFloat(),1f)
         if(center)t.gravity=Gravity.CENTER
-        addView(t,params(weight).apply{topMargin=dp(gap)})
+        val row=orientation==LinearLayout.HORIZONTAL
+        addView(t,params(weight).apply{
+            topMargin=dp(gap)
+            // CENTER_VERTICAL applies an asymmetric top margin twice during positioning.
+            // Anchor spaced controls to the top so their entire touch surface stays inside the row.
+            if(row && gap>0)gravity=Gravity.TOP
+        })
         return t
     }
     fun LinearLayout.kicker(s:String, gap:Int=18)=label(s.uppercase(),12,colors.teal,true,gap).apply { letterSpacing=.09f }

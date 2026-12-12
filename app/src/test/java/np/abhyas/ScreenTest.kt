@@ -60,6 +60,7 @@ class ScreenTest {
             val point=IntArray(2)
             val v=checkNotNull(text(label))
             v.getLocationInWindow(point)
+            assertTrue("$label clipped by parent",v.top>=0 && v.bottom<=(v.parent as View).height)
             assertTrue("$label should be visible", v.width>a.dp(80) && point[1]>=0 && point[1]+v.height<=a.scroll.height)
         }
         aboveFold("Abhyas")

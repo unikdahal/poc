@@ -14,6 +14,11 @@ Minterm|Which product containing every variable once selects exactly one truth-t
 Maxterm|Which sum containing every variable once is false on exactly one row?|Use a complemented literal for each one bit. AND the zero-row sums for product of sums.
 Absorption|Which law reduces X + XY directly to X?|If X is true the sum is true, and if X is false both terms vanish.
 K-map grouping|Which technique removes changing variables by covering adjacent ones in rectangular powers of two?|A group of four eliminates two varying inputs. Diagonal cells alone are not adjacent.
+@Identities|Reduce a Boolean expression one law at a time. A plus denotes OR, adjacency means AND and a bar or ¬ negates.
+De Morgan’s law|Which rule converts ¬(AB) into ¬A + ¬B?|Invert every literal and swap AND with OR when moving a negation through a group.
+Idempotence|Which rule directly reduces A + A to A?|Repeated copies of the same input cannot change the result. AA = A also holds.
+Complement law|Which rule directly gives A + ¬A = 1?|Exactly one of A and its complement is true. Their product is always zero.
+Distributivity|Which rule factors AB + AC into A(B + C)?|Pull the shared literal out. The dual form A + BC = (A+B)(A+C) is also valid.
 #2.2 Combinational and arithmetic circuits
 @Data routing|Combinational logic depends on current inputs alone. Count the input wires, output wires and selection bits to identify a routing block.
 Multiplexer|What selects one of several input signals for a single output?|With n select lines the selector can address 2ⁿ inputs.
@@ -69,3 +74,8 @@ TRAP|Which 8085 hardware interrupt is non-maskable and vectored to 0024H?|It req
 RST 7.5|Which maskable 8085 request is positive-edge triggered and latched at vector 003CH?|Its latch remembers a rising edge even after the pin falls.
 RST 6.5|Which level-sensitive 8085 input vectors to 0034H?|Its priority lies below RST 7.5 and above RST 5.5.
 INTR|Which 8085 input requires external hardware to supply an instruction on acknowledgement?|It is maskable, lowest in hardware priority and has no fixed internal vector.
+@Context preservation|An interrupt can arrive between instructions in an otherwise unrelated computation. Return must restore the state required by the interrupted code.
+Interrupt enable|What global control lets the processor accept eligible maskable requests when set under the processor’s rules?|This control grants permission. Pending status describes an actual request.
+Pending bit|Which status bit remembers that a service request awaits handling?|A latched event can be pending even while delivery is masked. Acknowledge according to device rules.
+Context save|Which operation preserves registers and status needed to continue the interrupted computation?|Hardware may save only part of the state. The handler or runtime saves the remainder before reuse.
+Interrupt return|Which final handler operation transfers control back using saved execution state?|An architecture-specific return sequence restores the resume address and required status after service.

@@ -31,6 +31,11 @@ Church–Turing thesis|What proposition identifies effectively calculable functi
 Mapping reduction|What turns x into f(x) so that x belongs to A exactly when f(x) belongs to B?|A solver for B would solve A. Reducing a known hard A to B is the useful direction for proving B hard.
 Time complexity|Which resource counts worst-case computation steps as a function of input length?|Exponential growth can make a decidable task impractical. Polynomial time defines P for deterministic decision algorithms.
 Space complexity|Which resource counts the amount of working storage visited as input size grows?|Tape cells can be reused. A computation may take many steps in little space.
+@Machine variants|Changing the organization of storage can alter efficiency without changing the class of languages recognized. Separate abstract branching from physical parallelism.
+Multitrack tape|Which variant stores a tuple of symbols per tape cell under one shared head?|One alphabet of tuples can encode all tracks on an ordinary tape.
+Multitape machine|Which variant gives each work tape its own independently movable head?|A single tape can encode the tapes and marked head positions, although simulation may cost time.
+Nondeterministic machine|What model permits several possible successor configurations and accepts if some computation branch accepts?|A deterministic simulation can explore paths fairly by depth. This equivalence concerns computability.
+Halting problem|Which decision problem asks whether an arbitrary encoded program eventually stops on a supplied input?|A universal decider for this property is impossible. Simulating forever cannot prove a program never stops.
 #6.4 Graphics systems
 @Displays|A raster image samples a scene on a grid. A display pipeline transforms geometry, generates fragments and stores colour values for presentation.
 Frame buffer|Which memory holds pixel values for a displayed image?|For an uncompressed single buffer multiply pixel count by bits per pixel and divide by eight for bytes.

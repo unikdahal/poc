@@ -31,6 +31,11 @@ RIP|Which distance-vector protocol treats a hop count of 16 as unreachable?|Each
 OSPF|Which interior protocol floods link-state advertisements and runs a shortest-path-first calculation?|Routers in an area build a topology database and apply Dijkstra’s algorithm.
 BGP|Which protocol advertises paths between autonomous systems using attributes such as AS_PATH?|Policy can override simple shortest-distance preferences.
 Multicast routing|What forwarding approach replicates a packet at branches leading to subscribed receivers?|A distribution tree avoids one source copy per receiver and avoids indiscriminate flooding.
+@Historical IPv4 classes|In the old classful scheme, leading bits implied the network boundary. Modern classless routing uses an explicit prefix and may choose a different boundary.
+Class A|Which historical unicast class begins with a zero bit and uses a default /8 prefix?|Ten as a first octet is a familiar example. Some ranges such as 127 have special purposes.
+Class B|Which historical class begins with bits 10 and defaults to /16?|First octets 128 through 191 have this pattern. A 172 address is an example.
+Class C|Which historical class begins with bits 110 and defaults to /24?|First octets 192 through 223 leave eight host bits under the historical default.
+Class D|Which IPv4 range begins with 1110 and is reserved for multicast groups?|First octets 224 through 239 are multicast. Ordinary classful host and network splitting does not apply.
 #5.4 Transport and sockets
 @Transport service|A socket endpoint is identified by protocol, address and port in this context. A TCP connection uses a local and a remote endpoint.
 TCP|Which protocol offers an ordered reliable byte stream without preserving write boundaries?|Sequence numbers, acknowledgements and retransmission repair loss. Applications supply their own message framing.
@@ -53,6 +58,11 @@ FTP|Which classic file transfer protocol normally opens a control connection to 
 SNMP|Which protocol exposes managed objects and counters for tools such as MRTG and PRTG?|Managers poll agents or receive notifications. Counter differences over time estimate traffic rates.
 Wireshark|Which tool dissects captured packet headers and payloads for protocol study?|It displays individual captured frames where visible, unlike a time series of interface totals.
 Packet Tracer|Which learning tool simulates a topology of routers, switches and hosts?|Simulation allows comparing packet movement and configurations without physical devices.
+@Socket calls|A TCP server first creates a socket, assigns a local endpoint, becomes passive and accepts connections. A client actively initiates contact.
+bind|Which socket operation assigns a local address and port to an existing socket?|A server commonly requests a known port. A client can let the OS allocate an ephemeral one.
+listen|What operation marks a stream socket as passive and configures its pending connection backlog?|It prepares the socket for connection requests without returning a connected peer socket.
+accept|Which server call returns a new connected socket while preserving the listening socket?|Use the new descriptor to exchange data with that client. The listener can service further requests.
+connect|Which ordinary client operation initiates TCP connection establishment to a specified remote endpoint?|The active opener starts the handshake and may be assigned a local port automatically.
 #5.6 Security principles
 @Security goals|Separate reading a message from changing it, pretending to send it or preventing its delivery. Each threatens a different property.
 Confidentiality|Which property is compromised by unauthorized disclosure even if every byte remains unchanged?|Encryption limits who can recover plaintext. It requires appropriate key protection.

@@ -14,6 +14,11 @@ Kirchhoff current law|At a junction 5 A enters and 2 A leaves one branch. What p
 Kirchhoff voltage law|Which law makes the signed rises and drops around a lumped circuit loop sum to zero?|Returning to the same node gives zero net potential change in a DC circuit.
 Ohm law|For a fixed-temperature wire, what relation makes current double when voltage doubles?|V = IR with fixed resistance. Conductors offer little resistance and insulators much more.
 Star–delta conversion|Which technique replaces a three-arm junction with a triangle while preserving terminal behaviour?|For three equal arms R the triangle sides are 3R. In reverse, divide each equal side by three.
+@Physical behaviour|Current density is current per cross-sectional area. Wire resistance depends on material and dimensions. The direction and size of a response are separate properties.
+Conductor|What material has many mobile charges and low resistivity under ordinary conditions?|Copper carries current readily. R = ρL/A rises with length and falls with larger cross-section.
+Insulator|Which material class has very few mobile carriers and high resistivity below breakdown?|It limits leakage around conductors. No real material has infinite resistance at all fields.
+Bilateral element|Which term means electrical behaviour is unchanged when the two terminals are interchanged?|A symmetric resistor has the same characteristic in either direction. Symmetry alone does not require a straight line.
+Nonlinear element|Which description fits a component whose incremental resistance changes with operating voltage?|Its current-voltage plot has changing slope. A small-signal tangent can still approximate a short region.
 #1.2 Network theorems and AC
 @Equivalent networks|Look into the two load terminals after removing the load. Linear networks can be summarized by one source and a resistance.
 Thévenin equivalent|Which model uses open-circuit voltage and a series resistance?|Find V with the load removed. For R, short independent ideal voltage sources and open independent current sources. Keep dependent sources active.
@@ -25,6 +30,11 @@ Pure inductor|Whose current lags its sinusoidal voltage by a quarter cycle?|V = 
 Pure capacitor|Whose current leads its sinusoidal voltage by a quarter cycle?|I = C dv/dt. Opposition Xc = 1/(2πfC) decreases with frequency.
 Series resonance|Which LC arrangement gives minimum input impedance at the cancellation frequency in a series RLC circuit?|Opposite reactances cancel at f = 1/(2π√LC), so only R limits current.
 Parallel resonance|Which ideal LC arrangement draws zero net source current at its resonant frequency for a fixed AC voltage?|Branch currents cancel at the input, giving ideally infinite impedance.
+@Switching transients|A storage element resists an instantaneous change in the quantity tied to its stored energy. Assume finite voltages and currents and ideal components.
+Capacitor voltage|What variable cannot jump at switching if capacitor current remains finite?|Since i = C dv/dt, an instantaneous voltage step would require an impulse of current.
+Inductor current|What variable cannot jump at switching if inductor voltage remains finite?|Since v = L di/dt, finite voltage changes current continuously. The series RL time constant is L/R.
+Open circuit|What equivalent replaces an ideal capacitor after settling under DC excitation?|At constant voltage the derivative is zero, so no DC current passes through the capacitor.
+Short circuit|What equivalent replaces an ideal inductor in a settled DC circuit with constant current?|The current derivative is zero and the ideal winding has no resistance, giving zero terminal voltage.
 #1.3 AC generation and three phases
 @Waveforms|A coil rotating in a uniform magnetic field sees changing flux linkage. Its induced voltage is sinusoidal, e = Eₘ sin(2πft) for a suitable time origin.
 Peak|Which sine-wave magnitude equals half its peak-to-peak swing about zero?|The crest is the greatest absolute instantaneous value.
@@ -47,6 +57,11 @@ Common emitter|Which BJT stage takes base input and collector output with a shar
 Common collector|Which BJT buffer is also called an emitter follower?|Emitter voltage tracks base voltage with gain near one and low output resistance.
 Common base|Which BJT stage takes emitter input and collector output with a shared base?|Input resistance is low and current gain α is slightly below one.
 Large-signal model|Which description is needed to follow a transistor from cutoff through active operation into saturation?|A tangent approximation near one bias point misses large nonlinear changes.
+@BJT biasing|In an NPN transistor, inspect the base-emitter and base-collector junctions separately. A forward-biased junction has the p side sufficiently above the n side.
+Cutoff|Which ideal region has neither BJT junction forward biased?|Both junction currents are negligible in the switch model. The collector circuit behaves nearly open.
+Forward active|Which region has a forward-biased base-emitter junction and reverse-biased base-collector junction?|Here the approximate Ic = βIb relation is useful for small changes around a bias point.
+Saturation|Which region has both BJT junctions forward biased?|Collector-emitter voltage is usually low. Load and supply now constrain collector current.
+Reverse active|What is the uncommon region with the base-collector junction forward biased and base-emitter junction reverse biased?|The collector and emitter roles reverse with generally poorer gain because the device is asymmetric.
 #1.5 Oscillators and waveform generation
 @Oscillation|Positive feedback reinforces a signal returning in phase. For sustained sinusoidal oscillations the loop magnitude settles to one with net phase 0° modulo 360°.
 RC phase shift|Which sine generator uses cascaded resistor-capacitor sections to complement an inverting stage?|Three sections can supply another 180°. RC networks are useful at audio frequencies.

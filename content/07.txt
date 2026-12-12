@@ -88,6 +88,11 @@ Mutex|Which ownership-based lock should be released by the same thread that acqu
 Counting semaphore|Which synchronization object can represent the number of empty slots in a bounded buffer?|Wait consumes a permit and signal returns one. Separate mutual exclusion protects buffer updates.
 Monitor|Which high-level construct encapsulates shared state, mutually exclusive procedures and condition variables?|Condition waits release the lock while waiting. Recheck the predicate upon resuming.
 Message passing|Which coordination style uses send and receive operations instead of direct shared-variable access?|It works across address spaces and can be blocking or asynchronous.
+@Operating system evolution|An OS mediates access to hardware through services such as file I/O, memory allocation and process creation. Different structures move different amounts of work into the kernel.
+Batch processing|Which system groups jobs and executes them with little or no user interaction during each run?|Throughput is central. Interactive response is less important in a queued overnight workload.
+Time sharing|Which operating approach divides processor time to give multiple interactive users prompt service?|Short preemptive slices let tasks take turns on a core.
+Microkernel|Which architecture moves many services such as filesystem servers into separate user processes?|A small privileged core provides basic mechanisms such as IPC and scheduling, often at the cost of additional crossings.
+Monolithic kernel|Which traditional architecture places many drivers and filesystem services in a shared privileged address space?|Direct calls are efficient, but a faulty privileged component can affect the entire kernel.
 #7.6 Memory, files and administration
 @Virtual memory|A virtual address consists of page number and offset. A page table maps pages to physical frames. Translation preserves the offset.
 TLB|Which small cache stores recent virtual-to-physical translations?|A miss can be handled by consulting a valid page-table entry without disk access.
@@ -104,3 +109,8 @@ Contiguous allocation|Which layout stores a file as one consecutive range descri
 Linked allocation|Which layout stores a pointer to the next block in each data block?|Growth is easy but reaching block k may require following all earlier links.
 Indexed allocation|Which layout collects a file’s data block addresses in a separate lookup structure?|Random access is easier than walking a chain, at the cost of index storage.
 Orderly shutdown|Which administration operation stops services, flushes writes and unmounts filesystems before power-off?|This lets pending changes reach storage. Startup instead loads the kernel and initializes services and accounts.
+@System administration|Separate user identity from permissions. File names identify directory entries, while filesystem metadata records ownership and storage locations.
+Least privilege|Which principle assigns a service account only the access needed for its job?|Restricting unnecessary rights reduces the impact of a mistake. Group membership can simplify shared permissions.
+Absolute path|Which pathname form starts at the filesystem root regardless of the current working directory on Unix?|A leading slash anchors the lookup. A relative path instead starts from a working directory.
+Inode|Which Unix filesystem structure stores ownership, mode and data block references for a file?|A directory associates a name with an inode number. Multiple names can reference one inode.
+Boot loader|Which early startup component loads an operating system kernel into memory and transfers control to it?|Firmware begins startup. The kernel then initializes core resources and starts user-space services.

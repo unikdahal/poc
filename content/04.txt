@@ -42,6 +42,11 @@ Cross-compiler|Which tool running on x86 produces machine code for an ARM board?
 Linker|Which tool resolves external symbols and places sections according to a memory map?|It combines object files and libraries into an image suitable for the target layout.
 Simulator|Which tool models target instruction execution in software without the board?|A model helps before hardware exists. Peripheral timing accuracy depends on the model.
 Hardware debugger|Which tool can halt a physical target at a breakpoint and inspect registers through a debug probe?|It gives access to actual processor state, although stopping can perturb timing.
+@Embedded categories|Classify systems by deployment and timing constraints. A single real product can belong to several categories, depending on the axis under discussion.
+Standalone operation|A digital scale computes weight on its own without a host or network. Which deployment property is emphasized?|Local sensing and control can complete the main function independently.
+Networked operation|A meter must send readings to a remote collector. Which deployment property describes this communication requirement?|A network interface and protocol become part of the product’s required function.
+Mobile design|A handheld recorder must work a full day on one battery. Which design context most directly motivates aggressive sleep modes?|Portable devices often trade performance for energy and size.
+Real-time constraint|A controller must produce each result within two milliseconds. What property defines correctness here?|The result has a time requirement in addition to its numerical correctness.
 #4.5 Real-time systems and control
 @Deadlines|Real-time correctness includes when a result arrives. A periodic task releases jobs repeatedly. CPU utilization for one task is execution time divided by period.
 Hard real time|Which classification treats any missed required deadline as a system failure?|Worst-case response time matters more than average speed.

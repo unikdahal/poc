@@ -14,6 +14,11 @@ strlen(s)|For a valid C string s, what counts bytes before the first null termin
 sizeof s|For char s[20] declared in this block, what gives its full storage in bytes even if it holds only "a"?|Here s is an array. In a function parameter declared char s[] it would instead be adjusted to a pointer.
 fgets(s,20,stdin)|Which operation can retain spaces while reading at most 19 characters into a 20-byte array?|On success it terminates the string and keeps a newline if it fits.
 scanf("%19s",s)|Which bounded operation skips leading whitespace and reads a single word?|The width limits the characters before the added null byte. Check the return count.
+@Arrays and strings|C uses zero-based subscripts. A row of a two-dimensional array is itself an array. Count complete preceding rows before adding the column.
+Row-major order|Why are a[1][0] and a[1][1] adjacent in a C int a[3][4]?|The last index varies fastest. The element offset for a[i][j] is 4i + j in this example.
+Null terminator|Which byte marks the end of a valid C string independent of its array capacity?|A zero-valued character terminates a string. The printed digit 0 has a distinct character code.
+strcmp|Which standard function returns zero for equal C strings and a sign for their lexical order?|It compares contents. Comparing two separate char pointers with == checks addresses.
+strcat|What function appends a second C string to a writable first string with sufficient free space and no overlap?|It starts copying at the old terminator and includes a new terminator. Capacity must include both strings plus one.
 #3.2 C pointers, structures and files
 @Pointer expressions|If p points to an array element, p + 1 steps by one complete element. Dereference only positions inside a live object.
 &x|For int x and int *p pointing into a separate array, which expression obtains the address of x?|Unary address-of yields an int pointer suitable for passing x to a modifying function.
@@ -25,6 +30,11 @@ struct|Which C construct gives each named record field separate storage?|Padding
 union|Which C record type lets several members share starting storage?|Its size accommodates the largest member and alignment. Writing a new member can replace the old representation.
 fseek|Which function repositions a seekable binary stream relative to its start, current position or end?|For fixed-size records, a byte offset can select a record without reading all earlier records.
 fread|Which function transfers a requested number of binary objects from a stream into memory?|It advances the file position and returns the count of complete objects read. Check for a short read.
+@Persistent records|Choose a file mode before I/O. The mode determines whether creation, truncation and append are permitted. Check the returned pointer against NULL.
+r|Which C mode opens an existing text file for reading only and fails if the file is missing?|The initial position is at the beginning. Existing data is preserved and writes are disallowed.
+w|Which write-only text mode truncates an existing file immediately on successful open?|It creates a missing file but erases prior data when the file exists.
+a|Which write-only text mode forces each write to the end without truncating old entries?|It creates a missing file and is useful for sequential logs.
+r+|Which update mode permits both reading and writing from the start of an existing text file without truncating it?|The file must exist. Follow the C positioning and flushing rules when changing between reading and writing.
 #3.3 C++ classes and objects
 @Functions|A class defines a type. An object is one instance. Namespaces group names and scope resolution such as std:: selects one scope.
 Overloading|How can print(int) and print(double) share a name within a scope?|The compiler chooses by arguments. Return type alone cannot distinguish overloads.

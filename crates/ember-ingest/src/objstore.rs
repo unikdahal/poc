@@ -19,11 +19,14 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 use ember_core::config::Conf;
-use ember_core::storage::{Entry, FsStore, LogStore};
+use ember_core::storage::{Entry, FsStore, LogListing, LogStore};
 use opendal::blocking;
 
 pub struct ObjectStore {
     op: blocking::Operator,
+    recursive_listing: bool,
+    first_range: u64,
+    max_range: u64,
     display: String,
     // keeps the runtime OpenDAL's async services run on alive
     _rt: Arc<tokio::runtime::Runtime>,
@@ -333,7 +336,14 @@ impl ObjectStore {
                     }),
             );
         let op = blocking::Operator::new(op)?;
-        Ok(ObjectStore { op, display: uri.to_string(), _rt: rt })
+        let range = |key, default| conf.get(key).and_then(ember_core::util::parse_bytes).unwrap_or(default).clamp(4096, 32 << 20);
+        let max_range = range("ember.io.maxRange", 2 << 20);
+        Ok(ObjectStore {
+            op, display: uri.to_string(), _rt: rt,
+            recursive_listing: scheme == "s3" && conf.get_bool("ember.io.recursiveListing", false),
+            first_range: range("ember.io.firstRange", 256 << 10).min(max_range),
+            max_range,
+        })
     }
 
     fn entry(&self, path: &str, md: &opendal::Metadata) -> Entry {
@@ -343,7 +353,40 @@ impl ObjectStore {
     }
 }
 
+fn group_log(listing: &mut LogListing, entry: Entry) {
+    if entry.is_dir || entry.path.is_empty() {
+        return;
+    }
+    let Some((root, child)) = entry.path.split_once('/') else {
+        listing.roots.push(entry);
+        return;
+    };
+    if !root.starts_with("eventlog_v2_") || child.contains('/') || child.is_empty() {
+        return;
+    }
+    let children = listing.rolling.entry(root.to_owned()).or_insert_with(|| {
+        listing.roots.push(Entry { path: root.to_owned(), is_dir: true, len: 0, mtime_ms: 0 });
+        Vec::new()
+    });
+    children.push(entry);
+}
+
 impl LogStore for ObjectStore {
+    fn list_logs(&self) -> io::Result<LogListing> {
+        if !self.recursive_listing {
+            return Ok(LogListing { roots: self.list("")?, ..Default::default() });
+        }
+        let opts = opendal::options::ListOptions { recursive: true, ..Default::default() };
+        let mut listing = LogListing::default();
+        for item in self.op.lister_options("", opts).map_err(io_err)? {
+            let item = item.map_err(io_err)?;
+            // S3 ListObjectsV2 includes size and last modified, including
+            // zero-length appstatus markers. No HEAD per marker.
+            group_log(&mut listing, self.entry(item.path(), item.metadata()));
+        }
+        Ok(listing)
+    }
+
     fn list(&self, dir: &str) -> io::Result<Vec<Entry>> {
         let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir.trim_end_matches('/')) };
         let mut out = vec![];
@@ -387,7 +430,7 @@ impl LogStore for ObjectStore {
 
     fn open_sized(&self, path: &str, offset: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
         let r = self.op.reader(path).map_err(io_err)?;
-        Ok(Box::new(RangedRead { r, pos: offset, size, buf: opendal::Buffer::new(), next: FIRST_RANGE }))
+        Ok(Box::new(RangedRead { r, pos: offset, size, buf: opendal::Buffer::new(), next: self.first_range, max_range: self.max_range }))
     }
 
     fn display(&self) -> String {
@@ -407,11 +450,7 @@ impl LogStore for ObjectStore {
     }
 }
 
-const FIRST_RANGE: u64 = 256 << 10;
-const MAX_RANGE: u64 = 2 << 20;
-
-/// Reads an object in bounded ranged GETs that double from 256 KiB to
-/// 8 MiB: a caller that stops early (the listing reads a log's head until the
+/// Reads an object in bounded ranged GETs that grow to a configurable cap: a caller that stops early (the listing reads a log's head until the
 /// environment event) costs one small request, not an open-ended download,
 /// and a full replay still streams in large requests. At most one range is
 /// held in memory.
@@ -422,6 +461,7 @@ struct RangedRead {
     size: u64,
     buf: opendal::Buffer,
     next: u64,
+    max_range: u64,
 }
 
 impl Read for RangedRead {
@@ -445,7 +485,7 @@ impl Read for RangedRead {
                 return Ok(0);
             }
             self.pos += got;
-            self.next = (self.next * 2).min(MAX_RANGE);
+            self.next = (self.next * 2).min(self.max_range);
         }
         let n = out.len().min(self.buf.chunk().len());
         out[..n].copy_from_slice(&self.buf.chunk()[..n]);
@@ -471,6 +511,17 @@ mod tests {
     fn conf(kv: &[(&str, &str)]) -> Conf {
         let args: Vec<String> = kv.iter().flat_map(|(k, v)| ["--conf".to_string(), format!("{k}={v}")]).collect();
         Conf::load(&args).unwrap()
+    }
+
+    #[test]
+    fn recursive_listing_groups_only_direct_spark_children() {
+        let mut logs = LogListing::default();
+        for path in ["plain", "eventlog_v2_a/events_1_a", "other/x", "eventlog_v2_a/appstatus_a", "eventlog_v2_a/dir/file"] {
+            group_log(&mut logs, Entry { path: path.into(), is_dir: false, len: 0, mtime_ms: 1 });
+        }
+        assert_eq!(logs.roots.len(), 2);
+        assert_eq!(logs.rolling["eventlog_v2_a"].len(), 2);
+        assert!(logs.roots[1].is_dir);
     }
 
     #[test]

@@ -102,6 +102,13 @@ fn status(p: &Arc<HistoryProvider>) -> R {
         "listingMaxAgeMs": p.max_age_ms(),
         "rssBytes": ember_core::util::rss_bytes(),
         "indexing": p.index.is_some(),
+        "warehouseEnabled": p.index.as_ref().is_some_and(|ix| ix.warehouse_enabled),
+        "diskPressure": p.index.as_ref().is_some_and(|ix| ix.disk_pressure()),
+        "availableBytes": p.index.as_ref().and_then(|ix| ix.available_bytes()),
+        "queryIndexBytes": p.index.as_ref().map(|ix| ix.queries.disk_usage().0),
+        "queryEvictions": p.index.as_ref().map(|ix| ix.queries.disk_usage().1),
+        "queryCacheBytes": p.index.as_ref().map(|ix| ix.queries.cached_bytes()),
+        "appCacheBytes": p.cache_bytes(),
         "dataDir": p.index.as_ref().map(|i| i.data_dir.display().to_string()),
     })))
 }
@@ -110,8 +117,13 @@ fn status(p: &Arc<HistoryProvider>) -> R {
 pub fn metrics(p: &Arc<HistoryProvider>) -> Response<Body> {
     let (apps, findings) = p.index.as_ref().map(|i| i.catalog.counts()).unwrap_or((0, 0));
     let o = std::sync::atomic::Ordering::Relaxed;
+    let (query_bytes, evicted) = p.index.as_ref().map(|ix| ix.queries.disk_usage()).unwrap_or_default();
+    let disk_pressure = u8::from(p.index.as_ref().is_some_and(|ix| ix.disk_pressure()));
     let body = format!(
-        "# HELP ember_applications Applications found in the log directory.\n# TYPE ember_applications gauge\nember_applications {}\n\
+        "# TYPE ember_data_disk_pressure gauge\nember_data_disk_pressure {disk_pressure}\n\
+# TYPE ember_query_index_bytes gauge\nember_query_index_bytes {query_bytes}\n\
+# TYPE ember_query_evictions_total counter\nember_query_evictions_total {evicted}\n\
+# HELP ember_applications Applications found in the log directory.\n# TYPE ember_applications gauge\nember_applications {}\n\
 # HELP ember_indexed_applications Application attempts in the catalog.\n# TYPE ember_indexed_applications gauge\nember_indexed_applications {apps}\n\
 # HELP ember_findings Diagnostic findings in the catalog.\n# TYPE ember_findings gauge\nember_findings {findings}\n\
 # HELP ember_index_queue Attempts waiting to be indexed.\n# TYPE ember_index_queue gauge\nember_index_queue {}\n\
@@ -882,27 +894,18 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, m
     v["sql"] = Value::String(sql);
     let (mut plan, mut note) = (Value::Null, Value::Null);
     let with_plan = mode != Some("false");
+    if mode == Some("summary") && let Some(profile) = row.profile.as_deref()
+        && let Ok(summary) = serde_json::from_str::<Value>(profile) {
+        v["comet"] = summary;
+        v["plan"] = Value::Null;
+        v["planNote"] = Value::Null;
+        return Ok(json(&v));
+    }
     match with_plan.then(|| p.get_app(app, attempt)).flatten() {
         Some(ui) => {
             let st = &ui.store;
-            // the execution that ran longest carries the statement's real work
-            // (a CTAS or INSERT also has short command executions)
-            let longest = row
-                .execution_ids
-                .iter()
-                .filter_map(|e| st.sql_executions.get(e).map(|x| (*e, x.completion_time.unwrap_or(x.submission_time) - x.submission_time)))
-                .max_by_key(|(_, d)| *d)
-                .map(|(e, _)| e);
-            if let Some(eid) = longest.filter(|e| st.sql_graphs.contains_key(e)) {
-                let report = comet::analyze_execution(st, eid);
-                v["comet"] = json!({
-                    "executionId": eid,
-                    "detected": report.detected,
-                    "explainFallbackEnabled": report.explain_fallback_enabled,
-                    "summary": report.summary,
-                    "jvmOperators": report.jvm_operators,
-                    "reasons": report.reasons,
-                });
+            if let Some(eid) = comet::profiled_execution(st, &row.execution_ids) {
+                v["comet"] = comet::statement_summary(st, eid);
                 // Comparison needs operator aggregates, never the full DAG.
                 if mode != Some("summary") {
                     plan = sql_graph_value(st, eid)?;

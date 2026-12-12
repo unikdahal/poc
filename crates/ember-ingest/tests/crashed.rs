@@ -40,6 +40,8 @@ fn crashed_app_is_listed_as_spark_does_but_not_tailed() {
     assert!(ix.is_indexed("app-crashed", &a), "indexed as finished, with a snapshot");
     assert_eq!(ix.catalog.app("app-crashed", "").unwrap().status, "INCOMPLETE");
     p.scan();
+    ix.snapshots.gc(&Default::default(), 0);
+    assert!(ix.is_indexed("app-crashed", &a), "evicting the snapshot must not requeue the log");
     let app = p.get_app("app-crashed", None).unwrap();
     assert_eq!(p.tail_count(), 0, "a page view does not start a tail either");
     assert!(!app.store.jobs.is_empty());

@@ -1,0 +1,47 @@
+# Supply spark.history.fs.logDirectory and the bucket's workload identity at install.
+# Decimal units, within 5 GB RAM and a 15 GB PVC. Use a dedicated Spark prefix.
+resources:
+  requests:
+    cpu: "2"
+    memory: 5G
+  limits:
+    memory: 5G
+persistence:
+  enabled: true
+  size: 15G
+tmp:
+  sizeLimit: 512Mi
+sparkConf:
+  spark.history.fs.cleaner.enabled: "false"
+  spark.history.fs.update.interval: "120s"
+  spark.history.fs.endEventReparseChunkSize: "64k"
+  spark.history.retainedApplications: "8"
+  ember.io.recursiveListing: "true"
+  ember.io.firstRange: "64k"
+  ember.io.maxRange: "8m"
+  ember.listing.maxAge: "0"
+  ember.listing.persist: "true"
+  ember.listing.lazy: "true"
+  ember.listing.threads: "8"
+  ember.index.maxAge: "24h"
+  ember.data.minFree: "2g"
+  ember.snapshots.maxDiskUsage: "0"
+  ember.warehouse.enabled: "false"
+  ember.queries.persistComet: "true"
+  ember.queries.maxDiskUsage: "8g"
+  ember.queries.retentionDays: "7"
+  ember.queries.cacheMb: "192"
+  ember.queries.maxConcurrent: "2"
+  ember.api.maxConcurrent: "4"
+  ember.memory.highWaterMb: "2900"
+  ember.cache.maxMemoryMb: "640"
+  ember.cache.strict: "true"
+  ember.tail.maxActive: "1"
+  ember.tail.idleTimeout: "5min"
+  ember.replay.maxConcurrent: "1"
+  ember.replay.threads: "2"
+  ember.ui.maxTotalTasks: "150000"
+  spark.ui.retainedTasks: "20000"
+  spark.ui.retainedStages: "750"
+  spark.ui.retainedJobs: "750"
+  spark.sql.ui.retainedExecutions: "500"

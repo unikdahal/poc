@@ -28,6 +28,8 @@ pub struct Server {
     base: String,
     /// how long a scan may run before /healthz reports the server stuck
     scan_stall: Duration,
+    expensive: Arc<tokio::sync::Semaphore>,
+    searches: Arc<tokio::sync::Semaphore>,
 }
 
 /// A usable path prefix: absolute, no trailing slash, plain characters only
@@ -49,7 +51,12 @@ impl Server {
             String::new()
         });
         let scan_stall = p.conf.get_duration("ember.health.scanStallTimeout", Duration::from_secs(1800));
-        Server { access: Access::from_conf(&p.conf), base, scan_stall, p }
+        let slots = |key, default| Arc::new(tokio::sync::Semaphore::new(p.conf.get_usize(key, default).clamp(1, 1024)));
+        Server {
+            expensive: slots("ember.api.maxConcurrent", 16),
+            searches: slots("ember.queries.maxConcurrent", 4),
+            access: Access::from_conf(&p.conf), base, scan_stall, p,
+        }
     }
 
     /// The prefix for one request: configured, else a Knox-style
@@ -119,8 +126,27 @@ async fn dispatch(State(s): State<Arc<Server>>, req: Request) -> Response<Body> 
         }
         return sql(&s.p, &path, req).await;
     }
+    // Queue asynchronously before allocating blocking threads. A disconnected
+    // caller must not release a permit while its replay is still running.
+    let pool = if path == "/v2/queries" || path.starts_with("/v2/query-runs/") {
+        Some(&s.searches)
+    } else if path.starts_with("/api/") || path.starts_with("/history/") || path.starts_with("/classic/")
+        || (path.starts_with("/v2/") && path != "/v2/status") {
+        Some(&s.expensive)
+    } else {
+        None
+    };
+    let permit = if let Some(pool) = pool {
+        match tokio::time::timeout(Duration::from_secs(15), pool.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => return crate::v2::error(crate::v2::V2Error(StatusCode::SERVICE_UNAVAILABLE, "Server busy. Retry shortly.".into())),
+        }
+    } else {
+        None
+    };
     let s2 = s.clone();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let scope = Scope::new(&s2.p, &s2.access.policy, viewer);
         let r = match scope.gate(&path, &query) {
             Some(denied) => denied,
@@ -232,6 +258,9 @@ fn rebase_html(resp: Response<Body>, prefix: &str) -> Response<Body> {
 
 /// `path`: the request path without the proxy prefix.
 async fn sql(p: &Arc<HistoryProvider>, path: &str, req: Request) -> Response<Body> {
+    if p.index.as_ref().is_some_and(|ix| !ix.warehouse_enabled) {
+        return crate::v2::error(crate::v2::V2Error(StatusCode::SERVICE_UNAVAILABLE, "SQL console disabled by ember.warehouse.enabled. Query history and SQL compare remain available.".into()));
+    }
     let engine = QUERY.get_or_init(|| {
         p.index.as_ref().map(|ix| {
             let default_mb = p.conf.memory_limit_bytes().map(|l| ((l >> 20) as usize * 20 / 100).clamp(128, 1024)).unwrap_or(1024);

@@ -141,6 +141,28 @@ pub fn analyze(store: &AppStore) -> CometReport {
     analyze_range(store, i64::MIN..=i64::MAX, true)
 }
 
+/// Multi-execution statements (e.g. CTAS) frequently have a short command
+/// and a longer query. Always use the same execution for coverage and DAG.
+pub fn profiled_execution(store: &AppStore, ids: &[i64]) -> Option<i64> {
+    ids.iter().filter_map(|id| store.sql_executions.get(id).map(|x| {
+        (*id, x.completion_time.unwrap_or(x.submission_time).saturating_sub(x.submission_time))
+    })).max_by_key(|(_, duration)| *duration).map(|(id, _)| id)
+        .filter(|id| store.sql_graphs.contains_key(id))
+}
+
+/// Compact, configuration-free result shared by indexed and replayed SQL.
+pub fn statement_summary(store: &AppStore, eid: i64) -> serde_json::Value {
+    let report = analyze_execution(store, eid);
+    serde_json::json!({
+        "executionId": eid,
+        "detected": report.detected,
+        "explainFallbackEnabled": report.explain_fallback_enabled,
+        "summary": report.summary,
+        "jvmOperators": report.jvm_operators,
+        "reasons": report.reasons,
+    })
+}
+
 /// Inspect only the profiled execution. Configuration values and free-form
 /// descriptions stay out of the statement response.
 pub fn analyze_execution(store: &AppStore, eid: i64) -> CometReport {

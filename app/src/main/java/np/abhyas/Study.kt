@@ -16,10 +16,11 @@ const val MINUTE = 60_000L
 const val DAY = 1440 * MINUTE
 const val MOCK_TIME = 120 * MINUTE
 data class Lesson(val name:String, val body:String)
-data class Topic(val title:String, val lessons:List<Lesson>)
+data class Topic(val title:String, val lessons:List<Lesson>,val guide:Lesson)
 data class Choice(val text:String, val why:String)
 data class Card(val id:String,val topic:String,val family:String,val kind:String,val stem:String,
                 val figure:String,val note:String,val answers:List<Choice>) {
+    val scenario get() = if(kind=="Case") topic+"-case" else family
     val chapter get() = topic.substringBefore('.').toInt()
 }
 data class Bank(val topics:Map<String,Topic>, val cards:List<Card>)
@@ -131,13 +132,13 @@ class Study(val bank:Bank,val p:Progress) {
             (if(c.family in pastFamilies) 2 else 0) + (if(c.id in p.records) 1 else 0)
         fun pool(items:List<Card>):List<Card> {
             // Give each method a single draw, even when it has eight sets of numbers.
-            val candidates=items.shuffled().sortedBy(::priority).distinctBy {it.family}
+            val candidates=items.shuffled().sortedBy(::priority).distinctBy {it.scenario}
             return candidates.shuffled().sortedBy(::priority)
         }
         val base=topicKeys.map { pool(topic(it)).first() }
-        val excluded=base.map { it.family }.toSet()
+        val excluded=base.map { it.scenario }.toSet()
         val extra=split.flatMapIndexed { i,weight ->
-            pool(cards.filter { it.chapter==i+1 && it.family !in excluded }).take(weight-6)
+            pool(cards.filter { it.chapter==i+1 && it.scenario !in excluded }).take(weight-6)
         }
         val all=if(split==modelSplit) base+extra else (base+extra).shuffled()
         check(all.size==100 && all.distinctBy { it.family }.size==100)

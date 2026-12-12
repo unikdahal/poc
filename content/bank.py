@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from worked import exercises
+from lab import problems
 
 topics, cards, stems = {}, [], set()
 def add(topic, family, kind, stem, figure, note, choices):
@@ -41,7 +42,21 @@ for ch in range(1,11):
                 rows=[]
     assert not rows
 assert set(topics)=={f'{c}.{s}' for c in range(1,11) for s in range(1,7)}
+for block in Path(__file__).with_name('guides.txt').read_text().strip().split('#')[1:]:
+    heading, rule, scene, first, second = block.strip().splitlines()
+    topic, name = heading.split('|')
+    assert 'guide' not in topics[topic]
+    topics[topic]['guide'] = dict(name=name,body=rule)
+    for i, row in enumerate((first, second)):
+        prompt,*values = row.split('|')
+        assert len(values)==8, row
+        add(topic,topic+'-case'+str(i),'Case',scene+'\n\n'+prompt,'',rule,list(zip(values[::2],values[1::2])))
 exercises(add)
+problems(add)
+for t in topics:
+    assert 'guide' in topics[t]
+    assert sum(c['kind']=='Case' and c['topic']==t for c in cards)==2
+
 out=Path(sys.argv[1])
 out.mkdir(parents=True,exist_ok=True)
 report=['# Offline bank',f'{len(cards)} questions across {len(set(c["family"] for c in cards))} families.',
@@ -49,7 +64,7 @@ report=['# Offline bank',f'{len(cards)} questions across {len(set(c["family"] fo
 for t,v in topics.items():
     group=[c for c in cards if c['topic']==t]
     families=len(set(c['family'] for c in group))
-    assert len(group)>=12 and families>=8 and len(v['lessons'])>=2
+    assert len(group)>=14 and families>=8 and len(v['lessons'])>=2
     report.append(f'{t} {v["title"]} | {len(group)} | {families}')
 print('\n'.join(report))
 (out.parent.parent/'coverage.md').write_text('\n'.join(report))

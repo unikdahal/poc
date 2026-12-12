@@ -152,7 +152,7 @@ class MainActivity : CanvasActivity() {
             val pool=planCards(d)
             if(pool.isEmpty()) mixed()
             else if(d<=15) {
-                val sample=topicsFor(d).flatMap { study.session(study.topic(it),3,now) }
+                val sample=topicsFor(d).flatMap { study.guided(it,now) }
                 start("Day $d · Core practice",sample)
             } else practice(planName(d),pool,12)
         }
@@ -165,7 +165,7 @@ class MainActivity : CanvasActivity() {
         }
         caption("NEC   /   Computer Engineering")
         p.exam?.let {s->body.tile("Resume mock   ·   ${timeLeft(s)} left","Timer running   ·   ${s.picks.size} answered"){play(s)}}
-        p.practice?.let {s->body.tile("Continue ${s.title}","Question ${s.index+1} of ${s.ids.size}"){play(s)}}
+        if(p.exam==null) p.practice?.let {s->body.tile("Continue ${s.title}","Question ${s.index+1} of ${s.ids.size}"){play(s)}}
         val n=p.daily[today.toString()]?:0
         body.box(fill=colors.pine,pad=20,gap=16) {
             label("DAY $day  /  23     •     ${today.format(DateTimeFormatter.ofPattern("EEE, d MMM",Locale.ENGLISH)).uppercase()}",12,colors.lime,true)
@@ -182,6 +182,11 @@ class MainActivity : CanvasActivity() {
             space()
             button("23-day plan",false,1f,0){open{plan()}}
         }
+        if(day<=15) body.tile("Today’s lessons","Read the four short introductions before practising"){open {
+            heading("Day $day","Start from the basics")
+            topicsFor(day).forEach {topicTile(it)}
+            body.button("Start 12 questions"){planAction(day)}
+        }}
         body.kicker("Your progress")
         val touched=study.weak().size
         body.box(fill=colors.surface,stroke=colors.line,pad=16,gap=8) {
@@ -192,7 +197,10 @@ class MainActivity : CanvasActivity() {
         val due=study.due(now)
         if(due.isNotEmpty())body.tile("Review ${due.size} due","Oldest first  ·  Up to 10 now"){start("Due review",due.take(10))}
         val weak=study.weak().firstOrNull()
-        if(weak!=null) topicTile(weak) else body.tile("First time here?","Read the first lesson and try a question."){open{detail("1.1")}}
+        if(weak!=null) {
+            body.kicker("Suggested review")
+            topicTile(weak)
+        } else body.tile("First time here?","Read the first lesson and try a question."){open{detail("1.1")}}
         body.tile("Formula notebook","Worked methods for calculations and traces"){open{notebook()}}
     }
     private fun plan() {
@@ -309,6 +317,9 @@ class MainActivity : CanvasActivity() {
             body.tile(kind,status(list)){practice(kind,list,10)}
         }
         body.tile("Formula notebook","Refresh a method and solve an example"){open{notebook()}}
+        body.kicker("Learning signals")
+        val solid=p.records.values.count{it.streak>=2 && !it.missed}
+        body.tile("$solid recalled on separate reviews","Requires two confident correct attempts separated by the scheduled interval. ${p.records.size} distinct questions attempted.")
         body.kicker("Topics to revisit")
         val weak=study.weak()
         if(weak.isEmpty()) caption("Your first answers will build a topic profile.")

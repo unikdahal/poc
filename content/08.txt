@@ -9,6 +9,11 @@ Functional requirement|Which category describes the ability to issue a receipt a
 Performance requirement|Which category requires 95% of searches to finish within two seconds at a specified load?|This measurable quality constraint is nonfunctional. Include load and percentile so it is testable.
 Interface specification|Which document defines a partner endpoint’s fields, types and error codes?|It describes a boundary contract, including exchange formats and protocols.
 Traceability matrix|What links requirements to their origin, design components and verification cases for impact analysis?|Follow the links when a requirement changes to find affected artifacts and missing tests.
+@Requirements review|A usable software requirements specification has measurable obligations that stakeholders can verify. Check consistency, feasibility and missing business rules.
+Elicitation|What activity uses observation and workshops to discover what an applicant needs before defining a solution?|Interview different roles. Existing forms and exception cases uncover hidden needs.
+Analysis and negotiation|Which activity resolves a conflict between instant public access and a privacy requirement?|Model alternatives, check feasibility and agree on priorities with stakeholders before baselining.
+Validation|What activity checks a written requirement with users to confirm it states what they actually need?|Walkthroughs and deriving acceptance tests can reveal ambiguity or omissions.
+Requirements management|Which ongoing activity versions approved requirements and traces the effect of later changes?|Track owner, rationale, links and change decisions for each requirement throughout development.
 #8.2 Software design
 @Modularity|A design allocates responsibilities and defines interfaces. Keep related work together and minimize how much one module must know about another.
 High cohesion|A module contains only closely related invoice calculations. Which property is strong?|Cohesion measures relatedness within a module. One reason to change helps maintenance.
@@ -20,6 +25,11 @@ Client–server|Which organization has clients requesting services from designat
 Pipe and filter|Which style sends each transformation’s output stream into the next independent stage?|A compiler pipeline can separate scanning, parsing and later transformations.
 Event driven|Which control style activates handlers when external events arrive instead of following one fixed call sequence?|A dispatcher decouples producers from consumers. Real-time designs still need bounded response.
 Component-based design|What approach assembles replaceable units through explicit provided and required interfaces?|Components can be deployed on multiple processors or wrapped as remote objects. Across organizations the contracts must be agreed.
+@Distribution choices|The same feature can run in one process or across machines. Network calls introduce latency, partial failure and independent deployment.
+Repository architecture|Which pattern lets independent tools share a common central data model rather than directly calling one another?|A shared store eases integration while creating a dependency on the schema and availability of the repository.
+Remote object invocation|Which mechanism uses a proxy to call methods on an object in another address space?|The proxy marshals arguments into a request. Failure and latency can differ substantially from local invocation.
+Layered architecture|Which style groups services by abstraction, with higher levels using lower-level interfaces?|A UI can call a domain layer above persistence. Clear boundaries limit change propagation.
+Multiprocessor allocation|Which design decision assigns concurrent image-processing tasks to different physical cores?|Deployment maps work to processors. Synchronization costs and data sharing limit speedup.
 #8.3 Testing, estimates and quality
 @Test levels|Identify the boundary under test and who judges success. A test case needs preconditions, inputs and expected outputs.
 Unit testing|A developer checks one price calculation with a fake tax service. Which level isolates the smallest behaviour?|Substituting dependencies localizes faults to the unit under test.
@@ -63,6 +73,11 @@ Information Expert|Which responsibility principle puts total calculation on an o
 Controller|Which pattern receives a system event and coordinates the use case without doing every domain calculation itself?|It separates interface handling from application coordination.
 Strategy|Which pattern encapsulates interchangeable algorithms such as different discount policies behind one contract?|The context delegates to a selected policy object, avoiding a growing conditional.
 Observer|Which pattern lets several views subscribe to changes in a model?|The subject notifies registered dependents through a common interface.
+@Visibility decisions|To send a message, an object must have access to the receiver at the point of use. Ask where the reference came from.
+Attribute visibility|An order stores a reference to its customer as a persistent member. How can it later send the customer a message?|The reference remains available across methods for as long as the field is retained.
+Parameter visibility|A printer is passed to render(printer) and used only through that argument. What visibility applies?|The caller supplies a reference for the duration of the call. There is no requirement to store it.
+Local visibility|A method creates a formatter in a local variable and uses it only within that block. Which visibility is used?|The reference is available within its lexical scope and need not become part of the object state.
+Global visibility|A utility reads a publicly accessible application-wide object by a shared global name. Which visibility is this?|Broad reach makes dependencies harder to see and can complicate isolation in tests.
 #8.6 Mapping designs to code
 @Implementation|Read a class rectangle as name, attributes and operations. For a message from A to B, B needs a suitable method and A needs visibility of B.
 Instance field|Where does a persistent per-object attribute such as each account’s balance normally map?|Each instance carries its own state. A static field would share a value across accounts.

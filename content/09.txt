@@ -9,6 +9,11 @@ Deterministic|Which term means current full state and action uniquely determine 
 Partially observable|Which term describes sensors that hide task-relevant state such as an opponent’s cards?|Uncertainty can come from missing information even without random dynamics.
 Dynamic|What property applies when the world can change while the agent is deliberating?|A static puzzle waits for a move. Real traffic continues moving during computation.
 Multi-agent|What classification captures several decision makers whose actions affect each other’s results?|The agents can cooperate or compete. The count alone says nothing about observability.
+@Perspectives on AI|The classic four perspectives differ in what is evaluated, internal reasoning or outward behaviour, and what standard is used, human performance or rationality.
+Thinking humanly|Which goal compares a model’s reasoning steps and response times with human cognitive experiments?|Cognitive modelling seeks a faithful account of mental processes, including systematic human errors.
+Acting humanly|Which goal is traditionally associated with an imitation game judged through conversation?|The Turing test concerns human-like external behaviour without requiring a particular internal algorithm.
+Thinking rationally|Which perspective emphasizes deriving logically valid conclusions from formal premises?|The laws-of-thought tradition studies sound inference. Incomplete information may limit direct deductions.
+Acting rationally|Which perspective judges an agent by its expected performance given the evidence available to it?|A good decision under uncertainty can still have an unlucky result. Hindsight alone is an unfair evaluation.
 #9.2 Search and game playing
 @State spaces|Specify initial state, actions, transition, goal test and path cost. A frontier holds generated nodes that have not yet been expanded.
 Breadth-first search|Which uninformed search expands the shallowest frontier nodes using a FIFO queue?|It is optimal with equal positive step costs but can store a very wide frontier.
@@ -36,6 +41,11 @@ Modus ponens|Which rule derives Q from P and P → Q?|When the antecedent is tru
 Unification|What seeks a substitution making P(x,a) and P(b,a) identical?|Assign x = b. This prepares complementary predicate literals for resolution.
 Resolution refutation|Which method adds the negated goal to clauses and seeks the empty clause?|Resolve complementary literals. Deriving contradiction proves entailment from the original premises.
 Bayesian network|Which representation factors a joint probability into local conditional distributions along a directed acyclic graph?|Each node conditions on its parents. Evidence updates beliefs via conditional probability and Bayes’ rule.
+@Quantifier traps|Read predicates as statements about individual objects. In this exercise S means student and P means passed. A universal implication restricts the claim to students.
+∀x (S(x) → P(x))|Which formula means every student passed, without requiring a student to exist?|Each object that is a student must pass. With no students the implication holds vacuously.
+∃x (S(x) ∧ P(x))|Which formula guarantees at least one student who passed, with no claim about all other students?|One witness must satisfy both predicates. It may be one of several successful students.
+∃x (S(x) ∧ ¬P(x))|What is the logical negation of every student passed?|Negating the universal produces an existential witness. A false implication has a true premise and false conclusion.
+∀x (S(x) → ¬P(x))|Which formula asserts no student passed, including the case where no students exist?|This rules out every passing student. It is stronger than merely finding one who failed when students exist.
 #9.4 Expert systems, language and vision
 @Expert systems|Separate stored knowledge from reasoning about it. Declarative knowledge states facts, while procedural knowledge describes how to act.
 Knowledge base|Which component holds reusable domain facts and production rules?|Expert knowledge persists across individual consultations.
@@ -79,3 +89,8 @@ Gradient descent|Which optimizer subtracts the learning rate times the loss grad
 Backpropagation|What computes gradients from the output toward earlier layers using the chain rule?|It supplies derivatives to an optimizer. Computing a gradient and applying an update are different operations.
 Hebbian learning|Which local rule strengthens a connection when pre- and postsynaptic units are active together?|A simple update is proportional to their activity product without a labelled error.
 ReLU|Which activation returns max(0,z)?|Negative inputs give zero and positive inputs pass unchanged. Its positive derivative is one.
+@Network architecture|Choose connections appropriate to the structure in the data. Sequence order, spatial neighbourhoods and dense feature vectors suggest different inductive biases.
+Convolutional network|Which network exploits local receptive fields with shared kernels across image locations?|The same filter can detect an edge in many positions with relatively few parameters.
+Recurrent network|Which architecture feeds a hidden state forward across time steps when reading an ordered sentence?|State carries information about the prefix into the next step. LSTM is a gated example.
+Feedforward multilayer perceptron|Which standard dense architecture links successive layers with no recurrent state or convolutional weight sharing?|Hidden nonlinearities enable nonlinear boundaries. Purely linear layers collapse to one affine map.
+Autoencoder|Which model trains an encoder and decoder by trying to reconstruct its own input through a bottleneck?|The learned compressed representation can retain important features without externally supplied class labels.

@@ -101,8 +101,20 @@ class Study(val bank:Bank,val p:Progress) {
         return list.filter { it.id !in p.records }.shuffled()
             .sortedBy { it.family in familySeen }.distinctBy { it.family }
     }
+    fun guided(t:String,now:Long):List<Card> {
+        val list=topic(t)
+        val seenFamilies=list.filter {it.id in p.records}.map {it.family}.toSet()
+        // On the first pass interleave the first prompt from successive lessons.
+        // Repeating the day brings in applied questions and previously missed concepts.
+        val concepts=list.filter { it.kind=="Concept" && it.id !in p.records }.sortedBy {it.family.last()}
+        val applied=list.filter {it.kind!="Concept" && it.family !in seenFamilies}.shuffled().distinctBy {it.family}
+        val review=due(now).filter{it.topic==t}
+        val intro=if(seenFamilies.isEmpty())concepts.take(3) else concepts.take(1)+applied.take(1)
+        return (review.take(1)+intro+concepts+session(list,3,now)).distinctBy {it.family}.take(3)
+    }
     fun session(list:List<Card>,limit:Int,now:Long):List<Card> {
-        val due=due(now).filter { it in list }
+        val eligible=list.map { it.id }.toHashSet()
+        val due=due(now).filter { it.id in eligible }
         val new=fresh(list)
         val old=list.shuffled().sortedBy { p.records[it.id]?.last ?: Long.MAX_VALUE }
         return (due.take((limit+1)/2)+new+due+old).distinctBy { it.family }.take(limit)

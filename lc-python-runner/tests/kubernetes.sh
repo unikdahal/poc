@@ -55,10 +55,9 @@ test -z "$(kubectl -n lc-workers get pods -o name)"
 # Now use a real in-cluster projected ServiceAccount and executor UID. Only the
 # fixture image, concrete worker ID and broker image differ from the deployment.
 docker build -t lc-broker:kind -f runtime/Broker.Dockerfile .
-mvn -B -ntp dependency:build-classpath -Dmdep.outputFile=target/engine-path
 bundle="$RUNNER_TEMP/engine"
 mkdir -p "$bundle/classpath"
-tr ':' '\n' < target/engine-path | xargs -d '\n' cp -t "$bundle/classpath"
+python3 tests/classpath.py "$bundle"
 cp -r target/classes target/test-classes runtime/launch.py tests/engine.sh "$bundle/"
 docker build -f tests/Engine.Dockerfile -t lc-engine:kind "$bundle"
 kind load docker-image lc-broker:kind lc-engine:kind --name lc

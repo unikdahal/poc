@@ -25,6 +25,8 @@ docker exec "$node" ctr -n k8s.io images tag --force "$repo:kind" "$repo@$digest
 export LC_TEST_IMAGE="$digest"
 printf '{"tenant-1":{"images":["%s"],"slots":4}}\n' "$digest" > "$RUNNER_TEMP/tenants.json"
 printf '{"namespace":"lc-workers","images":{"%s":"%s@%s"}}\n' "$digest" "$repo" "$digest" > "$RUNNER_TEMP/kube.json"
+python3 deploy/kubernetes/admission.py "$RUNNER_TEMP/kube.json" | kubectl apply -f -
+python3 tests/admission.py
 config="$RUNNER_TEMP/broker.kubeconfig"
 kubectl config view --raw --minify -o json | python3 -c '
 import json, sys
@@ -64,8 +66,11 @@ kubectl -n lc-engine create configmap lc-worker-policy --from-file="$RUNNER_TEMP
 sed -e 's/BROKER_IMAGE/lc-broker:kind/' -e 's/EXECUTOR_IMAGE/lc-engine:kind/' \
   -e "/image: lc-engine:kind/a\\      env: [{name: LC_TEST_IMAGE, value: '$digest'}]" \
   deploy/kubernetes/executor.yaml | kubectl create -f -
-kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s
-kubectl -n lc-engine logs lc-executor -c spark-kubernetes-executor | tail -8
+kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' --timeout=180s
+test "$(kubectl -n lc-engine get pod lc-executor -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')" = 0
+kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.phase}'=Succeeded --timeout=45s
+kubectl -n lc-engine logs lc-executor -c spark-kubernetes-executor | tail -8 | tee "$RUNNER_TEMP/engine.log"
+grep -F 'OK (2 tests)' "$RUNNER_TEMP/engine.log"
 kubectl -n lc-engine logs lc-executor -c broker
 kubectl -n lc-workers wait --for=delete jobs --all --timeout=45s || test -z "$(kubectl -n lc-workers get jobs -o name)"
 test -z "$(kubectl -n lc-workers get pods -o name)"

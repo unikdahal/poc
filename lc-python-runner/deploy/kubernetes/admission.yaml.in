@@ -1,0 +1,96 @@
+# Render this template with admission.py and the same reviewed image map as the broker.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: lc-worker-boundary
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: lc-workers
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: p
+      expression: object.spec
+    - name: guest
+      expression: object.spec.containers[0]
+  validations:
+    - expression: >-
+        variables.p.runtimeClassName == 'lc-gvisor' &&
+        variables.p.serviceAccountName == 'lc-guest' &&
+        variables.p.automountServiceAccountToken == false &&
+        variables.p.enableServiceLinks == false &&
+        variables.p.restartPolicy == 'Never' &&
+        variables.p.dnsPolicy == 'None'
+      message: Worker requires offline lc-gvisor and a tokenless guest account
+    - expression: >-
+        size(variables.p.containers) == 1 &&
+        !has(variables.p.initContainers) && !has(variables.p.ephemeralContainers) &&
+        variables.guest.name == 'guest' &&
+        variables.guest.image in APPROVED_IMAGES &&
+        !has(variables.guest.env) && !has(variables.guest.envFrom) &&
+        !has(variables.guest.lifecycle) && !has(variables.guest.ports)
+      message: Only a single approved guest image without injected configuration is permitted
+    - expression: >-
+        size(variables.p.volumes) == 1 &&
+        variables.p.volumes[0].name == 'tmp' &&
+        variables.p.volumes[0].emptyDir.medium == 'Memory' &&
+        quantity(variables.p.volumes[0].emptyDir.sizeLimit).compareTo(quantity('32Mi')) == 0 &&
+        size(variables.guest.volumeMounts) == 1 &&
+        variables.guest.volumeMounts[0].name == 'tmp' &&
+        variables.guest.volumeMounts[0].mountPath == '/tmp'
+      message: Only the bounded private tmpfs is permitted
+    - expression: >-
+        variables.guest.securityContext.readOnlyRootFilesystem == true &&
+        variables.p.securityContext.runAsUser == 65532 &&
+        variables.p.securityContext.runAsGroup == 65532 &&
+        !has(variables.guest.securityContext.runAsUser) &&
+        !has(variables.guest.securityContext.runAsGroup) &&
+        quantity(variables.guest.resources.limits['cpu']).compareTo(quantity('500m')) == 0 &&
+        quantity(variables.guest.resources.limits['memory']).compareTo(quantity('384Mi')) == 0 &&
+        quantity(variables.guest.resources.limits['ephemeral-storage']).compareTo(quantity('64Mi')) == 0
+      message: Worker identity, filesystem or resource limits differ from policy
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: lc-worker-boundary
+spec:
+  policyName: lc-worker-boundary
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: lc-worker-deadline
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: lc-workers
+    resourceRules:
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
+  validations:
+    - expression: >-
+        object.spec.activeDeadlineSeconds == 330 &&
+        object.spec.ttlSecondsAfterFinished == 30 &&
+        object.spec.completions == 1 && object.spec.parallelism == 1 &&
+        object.spec.backoffLimit == 0 && !object.spec.suspend
+      message: Worker jobs must have a deadline, TTL and no retries
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: lc-worker-deadline
+spec:
+  policyName: lc-worker-deadline
+  validationActions: [Deny]

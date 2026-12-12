@@ -62,9 +62,22 @@ jobs:
           path: /tmp/ember-review.tar.gz
           compression-level: 0
           retention-days: 3
-      - run: cargo test --workspace --locked
-      - run: cargo test --locked -p ember-ingest --test scale -- --nocapture
+      - run: cargo test --workspace --locked -- --show-output
       - run: cargo clippy --workspace --locked -- -D warnings
+
+  workload:
+    if: github.ref == 'refs/heads/ci/ember-overhaul-7e33d53'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ember-review-amd64
+      - run: docker load -i ember-review.tar.gz
+      - name: Index and restart 20k applications within 5 GB memory and 15 GB storage
+        run: python3 tools/scale_workload.py ember:review
 
   chart:
     runs-on: ubuntu-latest

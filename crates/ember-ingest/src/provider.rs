@@ -682,9 +682,15 @@ impl HistoryProvider {
                 if let Err(e) = ix.queries.apply_retention(ix.query_retention_days, now) {
                     tracing::warn!("statement retention failed: {e}");
                 }
-                let listed: Vec<AttemptListing> = apps.iter().flat_map(|a| a.attempts.iter().cloned()).collect();
-                if !listed.is_empty() {
-                    ix.gc(&listed);
+                if !live.is_empty() {
+                    // No attempt clones or snapshot key hashing on the
+                    // snapshot-free profile, including the first scan.
+                    if ix.snapshots_enabled() {
+                        let listed: Vec<_> = apps.iter().flat_map(|a| a.attempts.iter().cloned()).collect();
+                        ix.gc(&listed);
+                    } else {
+                        ix.gc(&[]);
+                    }
                 }
             }
         }

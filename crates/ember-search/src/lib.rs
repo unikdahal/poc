@@ -373,8 +373,8 @@ fn day_of(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "1970-01-01".into())
 }
 
-/// An engine's files in a day directory: `<base>.emq` plus optional
-/// `<base>+p<seq>.emq` continuations hold a full write,
+/// An engine's files in a day directory: `<base>.emq` or numbered
+/// `<base>+p<seq>.emq` parts hold a full write,
 /// `<base>+c<seq>.emq` batches of statements that ended while the engine ran,
 /// `<base>+open.emq` its statements still running. `+` never occurs in a
 /// sanitized id, so one engine's files can't be mistaken for another's.
@@ -557,7 +557,9 @@ impl QueryStore {
                     *i == 0 || bytes <= PART_SQL_BYTES
                 }).count();
                 let (chunk, remaining) = rest.split_at(count);
-                let name = if seq == 0 { format!("{base}.emq") } else { format!("{base}+p{seq:08}.emq") };
+                // Number the first chunk too. '+' sorts before '.', so mixing
+                // names would reorder equal-ranked hits across part boundaries.
+                let name = if seq == 0 && remaining.is_empty() { format!("{base}.emq") } else { format!("{base}+p{seq:08}.emq") };
                 let path = dir.join(name);
                 write_rows(&path, chunk.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), profile)?;
                 self.committed(&path)?;

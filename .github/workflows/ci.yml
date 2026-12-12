@@ -76,6 +76,8 @@ jobs:
         with:
           name: ember-review-amd64
       - run: docker load -i ember-review.tar.gz
+      - name: Check paginated S3 listing and restart requests
+        run: python3 tools/s3_discovery.py docker ember:review
       - name: Index and restart 20k applications within 5 GB memory and 15 GB storage
         run: python3 tools/scale_workload.py ember:review
 
@@ -161,6 +163,11 @@ jobs:
       - name: Container logs
         if: failure()
         run: docker logs ember || true
+      - name: Check S3 range requests and constrained indexing on amd64
+        if: matrix.platform == 'linux/amd64'
+        run: |
+          python3 tools/s3_discovery.py docker ember:test
+          python3 tools/scale_workload.py ember:test
       - name: Check the Docker Hub token
         if: env.PUBLISH == 'true'
         env:

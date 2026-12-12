@@ -1,7 +1,7 @@
 """Worked variants. Each distractor is paired with the error that produced it."""
 def exercises(add):
     def q(t, tag, stem, rule, right, work, *wrong, fig='', kind='Numerical'):
-        add(t,t+'-'+tag,kind,stem,fig,rule,[(right,work),*wrong])
+        add(t,t+'-'+tag,kind,stem,fig,rule,[(right,work),*wrong], parameter=n if kind=='Diagram' else 0)
 
     for n in range(3,11):
         v=6*n

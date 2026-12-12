@@ -67,7 +67,7 @@ def problems(add):
                 (4*n,'That would be a byte distance on an implementation with four-byte int.'),
                 (n+1,'The number of elements counting both endpoints includes one more than the distance.'),
                 figure=f'int arr[32];\nint *p = arr + 2;\nint *q = arr + {n+2};\nprintf("%td", q-p);',kind='Code')
-        problem('3.6','generic',f'What is printed when the first argument is {n}? Assume ordinary C++17 and the standard iostream header.',
+        problem('3.6','generic',f'What does half<int>({2*n+1}) print here? Assume C++17 and the standard iostream header.',
                 'Follow the explicit type argument. For integer operands the quotient drops its fractional part before it reaches the caller.',
                 n,f'Both values convert to int. {2*n+1}/2 as integer division gives {n}, leaving a remainder of 1.',
                 (n+.5,'This would require a floating-point division.'),

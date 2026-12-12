@@ -51,13 +51,47 @@ class ScreenTest {
             Thread.sleep(25)
         }
         screen(a,"today")
+        fun aboveFold(label:String) {
+            val point=IntArray(2)
+            val v=checkNotNull(text(label))
+            v.getLocationInWindow(point)
+            assertTrue("$label should be visible", v.width>a.dp(80) && point[1]>=0 && point[1]+v.height<=a.scroll.height)
+        }
+        aboveFold("Abhyas")
+        aboveFold("Start 12 questions")
+        aboveFold("5 quick MCQs")
+        click("Build a practice set");click("Electrical & electronics");screen(a,"builder")
+        click("Start 10 questions")
+        assertTrue(a.p.practice!!.ids.all{a.study.byId.getValue(it).chapter==1})
+        a.p.practice=null
+        a.mainTab(0)
+        click("Flash recall")
+        click("Turn card over");screen(a,"recall")
+        click("Recalled")
+        assertTrue(a.p.records.getValue(a.p.practice!!.id).firstHit)
+        a.p.practice=null
+        a.mainTab(0)
+        click("Field notes");click("Electrical & electronics")
+        click("In series the same current")
+        click("Show the rule");click("Reveal solution");screen(a,"example")
+        click("Try new values")
+        assertEquals("1.1-series",a.study.byId.getValue(a.p.practice!!.id).family)
+        click("Get a hint");click("A    ");click("Check answer")
+        assertTrue(a.p.practice!!.id in a.p.practice!!.unsure)
+        a.p.practice=null
+        a.mainTab(0)
         click("Topics");screen(a,"topics")
         click("Electrical & electronics")
         click("Circuits and materials");screen(a,"primer")
+        click("Predict & apply");screen(a,"case")
+        assertEquals(2,a.p.practice!!.ids.size)
+        a.p.practice=null
+        a.back()
         click("Learn these four");screen(a,"practice")
         click("Teach me");screen(a,"feedback")
         click("Exit")
         click("Review");screen(a,"review")
+        a.mainTab(4);screen(a,"progress")
         click("Mocks");screen(a,"mocks")
         val s=a.study.mock(modelSplit,System.currentTimeMillis())
         a.study.p.exam=s
@@ -83,6 +117,11 @@ class ScreenTest {
         click("Today");click("Settings");click("Dark theme")
         a.back()
         screen(a,"dark")
+        for(c in a.cards.filter{it.kind=="Diagram"}.distinctBy{it.family}) {
+            a.mainTab(1)
+            a.example(c)
+            screen(a,c.family)
+        }
         controller.pause().stop().destroy()
     }
 }

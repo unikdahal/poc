@@ -25,9 +25,15 @@ class AppTest {
         val study=Study(bank,Progress())
         assertEquals(60,study.groups.size)
         assertEquals(study.cards.size,study.byId.size)
-        assertTrue(study.cards.size>=800)
+        assertTrue(study.cards.size>=1496)
+        assertTrue(study.families.size>=854)
+        val diagrams=study.cards.filter{it.kind=="Diagram"}
+        assertEquals(diagramFamilies,diagrams.map{it.family}.toSet())
+        assertTrue(diagrams.all{it.parameter in 3..10 && it.figure.isNotEmpty()})
         assertTrue(study.cards.all {it.answers.size==4 && it.answers.all{a->a.why.isNotBlank()}})
         for(t in topicKeys) {
+            assertTrue(bank.topics.getValue(t).guide.body.isNotBlank())
+            assertEquals(2,study.topic(t).count{it.kind=="Case"})
             val guided=study.guided(t,1234)
             assertEquals(3,guided.size)
             assertTrue(guided.all {it.kind=="Concept" && it.topic==t})
@@ -37,7 +43,7 @@ class AppTest {
             for(split in listOf(modelSplit,evenSplit)) {
                 val s=study.mock(split,1234)
                 val list=s.ids.map{study.byId.getValue(it)}
-                assertEquals(100,list.distinctBy{it.family}.size)
+                assertEquals(100,list.distinctBy{it.scenario}.size)
                 assertEquals(topicKeys.toSet(),list.map{it.topic}.toSet())
                 assertEquals(split,(1..10).map {ch->list.count{it.chapter==ch}})
                 assertEquals(MOCK_TIME+1234,s.end)
@@ -46,6 +52,46 @@ class AppTest {
             }
         }
         assertEquals(5,study.mixed(5,1234567).size)
+    }
+    @Test fun diagnosticRecoveryAndBackup() {
+        val bank=RuntimeEnvironment.getApplication().assets.open("bank.json").bufferedReader().use {
+            gson.fromJson(it,Bank::class.java)
+        }
+        val p=Progress()
+        val study=Study(bank,p)
+        val start=100000000L
+        val paper=study.checkpoint(start)
+        assertTrue(paper.canAnswer(start+24*MINUTE-1))
+        assertFalse(paper.canAnswer(start+24*MINUTE))
+        assertFalse(paper.full)
+        val items=paper.ids.map{study.byId.getValue(it)}
+        assertEquals(20,items.distinctBy{it.topic}.size)
+        assertEquals(List(10){2},items.groupingBy{it.chapter}.eachCount().values.toList())
+        paper.picks[paper.id]=2
+        paper.flags.add(paper.id)
+        p.exam=paper
+        val id="1.1-series-0"
+        p.saved.add(id)
+        p.notes[id]="Remember Ω and A"
+        p.grade(id,1,false,start)
+        val fresh=study.recovery(1,start+MINUTE).single()
+        assertNotEquals(id,fresh.id)
+        assertEquals("1.1-series",fresh.family)
+        assertEquals(id,study.recovery(1,start+10*MINUTE).single().id)
+        p.practice=Session("Custom",listOf(fresh.id)).apply{draft=3;eliminated[fresh.id]=mutableSetOf(1,2)}
+        fun read(s:String)=Backup.read(s.byteInputStream(),study)
+        val encoded=Backup.encode(p)
+        val restored=read(encoded)
+        assertEquals(p.notes,restored.notes)
+        assertEquals(p.saved,restored.saved)
+        assertEquals(p.exam,restored.exam)
+        assertEquals(3,restored.practice!!.draft)
+        assertEquals(p.practice!!.eliminated,restored.practice!!.eliminated)
+        assertThrows(Exception::class.java){read(encoded.replace("Remember","Changed"))}
+        assertThrows(Exception::class.java){read("{}")}
+        p.saved.add("unknown")
+        assertThrows(Exception::class.java){read(Backup.encode(p))}
+        assertThrows(Exception::class.java){read(" ".repeat(16*1024*1024+1))}
     }
     private fun views(v:View):List<TextView> = when(v) {
         is TextView -> listOf(v)

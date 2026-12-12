@@ -19,7 +19,7 @@ data class Lesson(val name:String, val body:String)
 data class Topic(val title:String, val lessons:List<Lesson>,val guide:Lesson)
 data class Choice(val text:String, val why:String)
 data class Card(val id:String,val topic:String,val family:String,val kind:String,val stem:String,
-                val figure:String,val note:String,val answers:List<Choice>) {
+                val figure:String,val note:String,val answers:List<Choice>,val parameter:Int=0) {
     val scenario get() = if(kind=="Case") topic+"-case" else family
     val chapter get() = topic.substringBefore('.').toInt()
 }
@@ -33,9 +33,9 @@ data class Record(var attempts:Int=0, var correct:Int=0, var streak:Int=0,
         if(!hit)wrong++ else if(unsure) assisted++
         attempts++
         if (hit) correct++
+        // A correction while the explanation is fresh is practice, not spaced recall.
+        if (hit && !unsure && now < due) return
         missed = !hit || unsure
-        // Repeating a familiar card early should never promote it to a longer interval.
-        if (!missed && now < due && streak > 0) return
         streak = if (missed) 0 else min(streak+1, 5)
         last=now
         due=now+when {
@@ -81,7 +81,6 @@ data class Progress(
     val history:MutableList<Session> = mutableListOf(),
     val dailyHits:MutableMap<String,Int> = mutableMapOf(),
     val mistakes:MutableMap<String,String> = mutableMapOf(),
-    val read:MutableSet<String> = mutableSetOf(),
     var target:Int=85, var dailyGoal:Int=30,
     var startDate:Long=np.abhyas.firstDay.toEpochDay(), var minutes:Int=120,
     var conceal:Boolean=false, var dark:Boolean=false, var large:Boolean=false

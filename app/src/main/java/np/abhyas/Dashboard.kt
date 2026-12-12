@@ -31,6 +31,8 @@ internal fun MainActivity.home() {
             label("NEC  /  Computer Engineering",13,colors.soft)
         }
         box(true,colors.surface,colors.line,pad=12) {
+            layoutParams.width=dp(48)
+            minimumHeight=dp(48)
             icon(5)
             contentDescription="Settings"
             tap {open{settings()}}
@@ -50,7 +52,8 @@ internal fun MainActivity.home() {
     body.box(fill=colors.pine,gap=15) {
         box(pad=18) {
             label("DAY $day / 23       •       $date",12,colors.lime,true)
-            label(if(day<=15) chapters[dayItems.first().substringBefore('.').toInt()-1] else planName(day),
+            val titles=dayItems.map { chapters[it.substringBefore('.').toInt()-1] }.distinct()
+            label(if(titles.isEmpty())planName(day) else titles.joinToString(" + "),
                 24,Color.WHITE,true,gap=7)
             label(if(day<=15)"${planName(day)}   ·   ${dayItems.count{study.seen(study.topic(it))>0}} of 4 started" else "Review, apply and check your reasoning",14,0xffdeefe5.toInt(),gap=4)
         }

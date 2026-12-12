@@ -15,6 +15,38 @@ class AnswersTest {
         val bank=RuntimeEnvironment.getApplication().assets.open("bank.json").bufferedReader().use {
             Gson().fromJson(it,Bank::class.java)
         }
+        // Recompute every variant of the 24 application methods.
+        for(i in 0 until 12) {
+            val n=4+i
+            val a=3+i%4
+            val b=5+2*(i/4)
+            fun value(key:String)=bank.cards.single{it.id=="$key-$i"}.answers.first().text
+            fun check(key:String,result:Number)=assertEquals(key,result.toDouble(),value(key).toDouble(),1e-9)
+            check("1.1-delta",1.0/(1.0/(3*n)+1.0/(6*n)))
+            check("1.2-phasor",100*n*n*3*n/(9*n*n+16*n*n))
+            check("1.3-alternator",2*a*600*b/120)
+            check("1.6-powerdb",10*kotlin.math.log10(listOf(10.0,100.0,1000.0)[i%3])+n)
+            check("2.1-signed",-(1 shl n))
+            check("2.3-divisor",(1..n).fold((1 shl n)*a){v,_->v/2})
+            check("2.5-serial",1200*n/(1+8+1+2))
+            check("3.1-matrix",(n+b)/2)
+            check("3.2-stride",n+2-2)
+            check("3.6-generic",(2*n+1)/2)
+            check("4.1-runtime",n*1e6*a*1000/2e9)
+            check("4.2-mapping",Integer.numberOfTrailingZeros((1 shl (n+6))/(1 shl a)))
+            check("5.3-subnetcount",65536/(1 shl (16-n)))
+            check("5.4-bdp",8*n*1e6*0.04/8000)
+            check("6.1-subset",1 shl n)
+            check("6.5-window",100+400*(10+n-10)/20)
+            check("7.1-height",31-Integer.numberOfLeadingZeros((1 shl n)-1))
+            check("7.2-edges",(1 until n).sum())
+            check("7.3-join",(1..n).sumOf{3L})
+            check("7.6-blocks",kotlin.math.ceil((4096*n+73)/4096.0))
+            check("8.3-cyclomatic",3*n-(2*n+1)+2)
+            assertEquals("($n/20, ${n+3}/20)",value("9.5-fuzzy"))
+            check("9.6-weights",(n+1)*3+(3+1)*2)
+            check("10.3-variance",(2+6*n-2)*(2+6*n-2)/36)
+        }
         // Independent calculations for representative generators, including all eight variants.
         for (n in 3..10) {
             fun answer(key:String)=bank.cards.single{it.id=="$key-${n-3}"}.answers.first().text

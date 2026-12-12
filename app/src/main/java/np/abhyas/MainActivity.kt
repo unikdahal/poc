@@ -262,7 +262,10 @@ class MainActivity : CanvasActivity() {
             }
         }
         val extra=list.filter{it.kind!="Concept" && it.kind!="Case"}
-        if(extra.isNotEmpty()) body.button("Applied practice"){practice("Applications $t",extra,10)}
+        if(extra.isNotEmpty()) {
+            body.button("Applied practice"){practice("Applications $t",extra,10)}
+            body.button("Walk through examples",false){open{methods(extra,topic.title)}}
+        }
         body.kicker("Browse by method")
         list.distinctBy {it.family}.forEach {questionTile(it)}
     }
@@ -285,15 +288,6 @@ class MainActivity : CanvasActivity() {
                     list.distinctBy {it.family}.take(60).forEach {questionTile(it)}
                 }
             }.setNegativeButton("Cancel",null).show()
-    }
-    internal fun notebook() {
-        heading("Quick reference","Field notes")
-        caption("Recall the method before opening a worked example. Each example has three alternative calculations to check against.")
-        cards.filter{it.kind!="Concept" && it.kind!="Case"}.distinctBy{it.family}.forEach { c ->
-            body.tile("${c.topic}   ·   ${study.bank.topics.getValue(c.topic).title}",c.note) {
-                practice("Worked example",cards.filter{it.family==c.family},1)
-            }
-        }
     }
     internal fun review() {
         heading("Spaced repetition","Review")
@@ -406,10 +400,10 @@ class MainActivity : CanvasActivity() {
         var current=s.index
         open {
             if(current!=s.index){selected=null;revealed=false;current=s.index}
-            timing=s;timedId=s.id;since=SystemClock.elapsedRealtime()
             val c=study.byId.getValue(s.id)
             activeMode=if(s.mock)"exam" else "practice"
             val done=!s.mock && s.id in s.picks
+            if(!done){timing=s;timedId=s.id;since=SystemClock.elapsedRealtime()}
             val pick=if(s.mock || done) s.picks[s.id] else selected
             val hidden=(p.conceal || s.flash) && !s.mock && !done && !revealed && selected==null
             val marked=if(s.mock) s.id in s.flags else s.id in p.saved
@@ -435,14 +429,7 @@ class MainActivity : CanvasActivity() {
             }
             if(s.id in s.hints && !done)body.tile("Think about this",c.note)
 
-            if(c.figure.isNotEmpty())body.box(fill=colors.wash,pad=12,gap=14){
-                val scroller=HorizontalScrollView(this@MainActivity)
-                val t=TextView(this@MainActivity).apply {
-                    typeface=Typeface.MONOSPACE;textSize=15f;text=c.figure
-                    setTextColor(colors.ink);setTextIsSelectable(true)
-                }
-                scroller.addView(t);addView(scroller)
-            }
+            visual(c)
             if(done) {
                 body.box(fill=if(pick==0)colors.wash else colors.blush,pad=15,gap=14) {
                     label(when(pick){0->"Correct";-1->"Let’s work it out";else->"Review this answer"},18,
@@ -504,6 +491,7 @@ class MainActivity : CanvasActivity() {
                     order.filter{it!=0}.forEach {choice(it)}
                     p.notes[c.id]?.let{caption(it)}
                     body.button("Write a memory cue",false){note(c)}
+                    caption("Question ID  ·  ${c.id}")
                 } else order.forEach {choice(it)}
             }
             fun move(i:Int) {account();s.index=i;s.draft=null;save();render()}
@@ -611,7 +599,7 @@ class MainActivity : CanvasActivity() {
         open {
             heading("Section ${c.topic}",study.bank.topics.getValue(c.topic).title)
             prompt(c)
-            if(c.figure.isNotBlank())body.label(c.figure,14,gap=10).typeface=Typeface.MONOSPACE
+            visual(c)
             caption(c.note)
             c.answers.forEachIndexed {i,a->
                 body.tile("${if(i==0)"✓  " else ""}${a.text}${if(s.picks[c.id]==i)"   ·   Your choice" else ""}",a.why)
@@ -623,6 +611,7 @@ class MainActivity : CanvasActivity() {
             body.button("Add a note"){note(c)}
             if(s.picks[c.id]!=0)classify(c)
             body.button("Review the lesson",false){open{detail(c.topic)}}
+            caption("Question ID  ·  ${c.id}")
         }
     }
     internal fun note(c:Card) {
@@ -663,20 +652,27 @@ class MainActivity : CanvasActivity() {
         super.onActivityResult(requestCode,resultCode,data)
         if(resultCode!=RESULT_OK)return
         val uri=data?.data?:return
-        try {
-            if(requestCode==101) {
-                checkNotNull(contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use{it.write(Backup.encode(p))}
-                toast("Backup saved")
-            } else if(requestCode==102) {
-                val candidate=checkNotNull(contentResolver.openInputStream(uri)).use {
-                    Backup.read(it,study)
+        if(requestCode!=101 && requestCode!=102)return
+        val snapshot=if(requestCode==101) Backup.encode(p) else null
+        val source=study
+        Thread {
+            try {
+                if(snapshot!=null) {
+                    checkNotNull(contentResolver.openOutputStream(uri,"wt")).bufferedWriter().use{it.write(snapshot)}
+                    runOnUiThread {if(!isDestroyed)toast("Backup saved")}
+                } else {
+                    val candidate=checkNotNull(contentResolver.openInputStream(uri)).use{Backup.read(it,source)}
+                    runOnUiThread {
+                        if(isDestroyed || isFinishing || source!==study)return@runOnUiThread
+                        ask("Replace local progress?","This backup contains ${candidate.records.size} studied questions and ${candidate.mocks.size} timed papers.","Restore"){
+                            study=Study(source.bank,candidate)
+                            colors=Palette(p.dark);save();mainTab(0)
+                            p.exam?.takeIf{it.end<=now}?.let{finishSet(it)}
+                        }
+                    }
                 }
-                ask("Replace local progress?","This backup contains ${candidate.records.size} studied questions and ${candidate.mocks.size} mocks.","Restore"){
-                    study=Study(study.bank,candidate)
-                    colors=Palette(p.dark);save();mainTab(0)
-                }
-            }
-        } catch(e:Exception){toast("Could not read or write this backup. Check the file and try again.")}
+            } catch(e:Exception){runOnUiThread {if(!isDestroyed)toast("Could not read or write this backup. Check the file and try again.")}}
+        }.start()
     }
     internal fun sources() {
         heading("Independent study aid","Exam guide")

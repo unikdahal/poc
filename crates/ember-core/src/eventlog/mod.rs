@@ -87,17 +87,22 @@ impl EventLogReader {
         if !name.starts_with("eventlog_v2_") {
             return None;
         }
+        let files = store.list(&e.path).ok()?;
+        Self::from_rolling(store, e, &files)
+    }
+
+    pub fn from_rolling(store: Arc<dyn LogStore>, e: &Entry, files: &[Entry]) -> Option<EventLogReader> {
         let mut events = vec![];
         let mut status = None;
         let mut all = vec![];
-        for c in store.list(&e.path).ok()? {
+        for c in files {
             if c.is_dir {
                 continue;
             }
-            let n = c.name().to_string();
+            let n = c.name();
             all.push(c.path.clone());
             if n.starts_with("events_") {
-                events.push(LogFile::from(&c));
+                events.push(LogFile::from(c));
             } else if n.starts_with("appstatus_") {
                 status = Some(c.path.clone());
             }

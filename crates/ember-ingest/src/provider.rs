@@ -84,6 +84,7 @@ pub struct HistoryProvider {
     /// live listeners of running applications
     tails: Mutex<HashMap<Key, Arc<Mutex<TailState>>>>,
     tail_enabled: bool,
+    max_tails: usize,
     pub index: Option<Arc<Indexer>>,
     queue: Mutex<VecDeque<(Key, Option<Weak<AppStore>>)>>,
     pub indexed_total: AtomicU64,
@@ -184,6 +185,7 @@ impl HistoryProvider {
             retained_apps: conf.get_usize("spark.history.retainedApplications", 50),
             replay_threads: conf.get_usize("ember.replay.threads", num_threads()),
             tail_enabled: conf.get_bool("ember.tail.enabled", true),
+            max_tails: conf.get_usize("ember.tail.maxActive", usize::MAX).max(1),
             tails: Mutex::new(HashMap::new()),
             index,
             queue: Mutex::new(VecDeque::new()),
@@ -437,7 +439,7 @@ impl HistoryProvider {
 
     fn scan_inner(&self) {
         let t0 = std::time::Instant::now();
-        let entries = match self.store.list("") {
+        let listing = match self.store.list_logs() {
             Ok(e) => {
                 *self.scan_error.lock() = None;
                 e
@@ -449,13 +451,19 @@ impl HistoryProvider {
             }
         };
         let cutoff = self.cutoff();
+        let entries = listing.roots;
         let listed_paths: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
         // a plain log older than the window is skipped without any request; a
         // rolling directory needs a listing of its own to know its age
         let (entries, mut aged_logs): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.is_dir || e.mtime_ms <= 0 || e.mtime_ms >= cutoff);
         let mut aged_logs: Vec<(String, i64)> = aged_logs.drain(..).filter(|e| !e.name().starts_with('.')).map(|e| (e.path, e.mtime_ms)).collect();
         let dirs = entries.iter().filter(|e| e.is_dir).count();
-        let readers: Vec<EventLogReader> = if dirs == 0 {
+        let readers: Vec<EventLogReader> = if !listing.rolling.is_empty() {
+            entries.iter().filter_map(|e| match listing.rolling.get(&e.path) {
+                Some(files) => EventLogReader::from_rolling(self.store.clone(), e, files),
+                None => EventLogReader::from_entry(self.store.clone(), e),
+            }).collect()
+        } else if dirs == 0 {
             entries.iter().filter_map(|e| EventLogReader::from_entry(self.store.clone(), e)).collect()
         } else {
             let next = AtomicUsize::new(0);
@@ -473,6 +481,8 @@ impl HistoryProvider {
             });
             out.into_inner()
         };
+        drop(listing.rolling);
+        drop(entries);
         let (mut readers, old): (Vec<EventLogReader>, Vec<EventLogReader>) = readers.into_iter().partition(|r| r.modification_time() <= 0 || r.modification_time() >= cutoff);
         aged_logs.extend(old.iter().map(|r| (r.root_path().to_string(), r.modification_time())));
         *self.aged_logs.lock() = aged_logs;
@@ -510,13 +520,13 @@ impl HistoryProvider {
         }
         // read in batches, publishing each so the UI fills in as it goes
         let mut last_log = std::time::Instant::now();
-        let mut rest = changed;
-        while !rest.is_empty() {
-            let batch: Vec<EventLogReader> = rest.drain(..rest.len().min(PUBLISH_EVERY)).collect();
+        let mut rest = changed.into_iter();
+        while rest.len() > 0 {
+            let batch = rest.by_ref().take(PUBLISH_EVERY).collect();
             let results = self.read_listings(batch);
             self.publish(results);
             let done = self.listing_done.load(Ordering::Relaxed);
-            if loud && (last_log.elapsed() >= Duration::from_secs(5) || rest.is_empty()) {
+            if loud && (last_log.elapsed() >= Duration::from_secs(5) || rest.len() == 0) {
                 last_log = std::time::Instant::now();
                 tracing::info!(
                     "listing: read {done}/{total} logs, {} applications, {:.0} s{}",
@@ -702,13 +712,17 @@ impl HistoryProvider {
             q.retain(|(_, h)| h.as_ref().is_some_and(|w| w.strong_count() > 0));
             q.extend(todo.into_iter().filter(|(_, k)| !queued.contains(k)).map(|(_, k)| (k, None)));
         }
+        if !self.tail_enabled || viewed.is_empty() || ix.disk_pressure() {
+            self.live_seen.lock().retain(|k, _| viewed.contains(k));
+            return;
+        }
         // running apps that somebody is looking at and whose log changed:
         // refresh the live state, index it and serve that view to requests
         self.live_seen.lock().retain(|k, _| viewed.contains(k));
         for app in &apps {
             for a in app.attempts.iter().filter(|a| !a.finished()) {
                 let key: Key = (app.id.clone(), a.info.attempt_id.clone());
-                if !viewed.contains(&key) || self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
+                if !viewed.contains(&key) || !self.tails.lock().contains_key(&key) || self.live_seen.lock().get(&key) == Some(&a.fingerprint) {
                     continue;
                 }
                 let lock = self.loading.lock().entry(key.clone()).or_default().clone();
@@ -790,7 +804,7 @@ impl HistoryProvider {
         let mut cache = self.cache.lock();
         cache.retain(|(k, _)| *k != key);
         let over_high = self.high_water.zip(ember_core::util::rss_bytes()).is_some_and(|(h, r)| r >= h);
-        if loaded.bytes > self.cache_budget && over_high {
+        if loaded.bytes > self.cache_budget && (over_high || self.conf.get_bool("ember.cache.strict", false)) {
             cache.clear();
             return;
         }
@@ -811,6 +825,9 @@ impl HistoryProvider {
     pub fn drain_index_queue(&self) {
         let Some(ix) = self.index.clone() else { return };
         loop {
+            if ix.disk_pressure() {
+                break;
+            }
             let Some((key, hint)) = self.queue.lock().pop_front() else { break };
             let Some(app) = self.app_listing(&key.0) else { continue };
             let Some(a) = app.attempts.iter().find(|a| a.info.attempt_id == key.1).cloned() else { continue };
@@ -921,7 +938,9 @@ impl HistoryProvider {
         let app = self.app_listing(app_id)?;
         let attempt = app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == attempt_id)?.clone();
         let key = (app_id.to_string(), attempt_id.map(|s| s.to_string()));
-        self.viewed.lock().insert(key.clone(), ember_core::util::now_ms());
+        if self.tail_enabled && !attempt.finished() {
+            self.viewed.lock().insert(key.clone(), ember_core::util::now_ms());
+        }
         if let Some(hit) = self.cached(&key, &attempt) {
             return Some(hit);
         }
@@ -996,6 +1015,7 @@ impl HistoryProvider {
             return None;
         }
         let ix = self.index.as_ref()?;
+        let _slot = self.replays.try_acquire()?;
         ix.load_snapshot(&a).map(Arc::new)
     }
 
@@ -1025,6 +1045,15 @@ impl HistoryProvider {
 
     fn load_store_raw(&self, app_id: &str, attempt: &AttemptListing, hand_off: bool) -> Option<(AppStore, Source, u64)> {
         let key: Key = (app_id.to_string(), attempt.info.attempt_id.clone());
+        if attempt.finished() && let Some(ix) = &self.index && ix.snapshots_enabled() {
+            // Cache hits require neither an S3 HEAD nor a rolling-prefix LIST.
+            let _slot = self.replays.acquire();
+            self.reclaim_if_high();
+            if let Some(s) = ix.load_snapshot(attempt) {
+                self.tails.lock().remove(&key);
+                return Some((s, Source::Snapshot, 0));
+            }
+        }
         let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)?;
         if self.tail_enabled {
             let existing = self.tails.lock().get(&key).cloned();
@@ -1038,7 +1067,16 @@ impl HistoryProvider {
                     }
                     _ => {
                         let t = Arc::new(Mutex::new(TailState::new(self.status_conf.clone(), attempt.info.last_updated, &reader)));
-                        self.tails.lock().insert(key.clone(), t.clone());
+                        let mut tails = self.tails.lock();
+                        if tails.len() >= self.max_tails {
+                            let mut viewed = self.viewed.lock();
+                            if let Some(old) = tails.keys().min_by_key(|k| viewed.get(*k).copied().unwrap_or(0)).cloned() {
+                                tails.remove(&old);
+                                viewed.remove(&old);
+                                self.live_seen.lock().remove(&old);
+                            }
+                        }
+                        tails.insert(key.clone(), t.clone());
                         t
                     }
                 };
@@ -1079,12 +1117,8 @@ impl HistoryProvider {
     }
 
     fn load_completed(&self, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
-        self.reclaim_if_high();
-        if let Some(ix) = &self.index
-            && let Some(s) = ix.load_snapshot(attempt) {
-                return Some((s, Source::Snapshot, 0));
-            }
         let _slot = self.replays.acquire();
+        self.reclaim_if_high();
         let (store, stats) = eventlog::parallel::replay_parallel(reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads);
         tracing::info!(
             "replayed {} ({} events, {:.1} MiB) in {} ms",

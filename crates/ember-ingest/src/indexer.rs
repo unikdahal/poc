@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ember_core::config::{Conf, StatusConfig};
 use ember_core::eventlog::AttemptListing;
 use ember_core::status::store::AppStore;
-use ember_diagnostics::{CostProfile, Report, Thresholds};
+use ember_diagnostics::{CostProfile, Report, Thresholds, comet};
 use ember_core::status::store::Statements;
 use ember_store::catalog::{AppRow, Catalog, FindingRow, pipeline_fingerprint};
 use ember_store::snapshot::{self, Snapshots};
@@ -23,6 +23,9 @@ pub struct Indexer {
     pub data_dir: PathBuf,
     pub query_retention_days: i64,
     snapshot_quota: u64,
+    pub warehouse_enabled: bool,
+    pub persist_comet: bool,
+    pub reserve_bytes: u64,
     pub thresholds: Thresholds,
     default_profile: CostProfile,
     status_conf: StatusConfig,
@@ -48,7 +51,12 @@ impl Indexer {
         Ok(Indexer {
             snapshots: Snapshots::new(data_dir.join("snapshots"))?,
             warehouse: Warehouse::new(conf.get_or("ember.warehouse.dir", &data_dir.join("warehouse").to_string_lossy()))?.with_redaction(conf.redactor()),
-            queries: QueryStore::new(data_dir.join("queries"))?.with_cache_bytes(
+            warehouse_enabled: conf.get_bool("ember.warehouse.enabled", true),
+            persist_comet: conf.get_bool("ember.queries.persistComet", false),
+            reserve_bytes: conf.get("ember.data.minFree").and_then(ember_core::util::parse_bytes).unwrap_or(0),
+            queries: QueryStore::new(data_dir.join("queries"))?
+                .with_disk_budget(conf.get("ember.queries.maxDiskUsage").and_then(ember_core::util::parse_bytes).unwrap_or(u64::MAX))?
+                .with_cache_bytes(
                 conf.get_usize(
                     "ember.queries.cacheMb",
                     conf.memory_limit_bytes().map(|l| ((l >> 20) as usize * 8 / 100).clamp(32, 256)).unwrap_or(256),
@@ -72,17 +80,42 @@ impl Indexer {
         snapshot::key(&a.log_path, &a.fingerprint, &self.status_conf)
     }
 
+    pub fn snapshots_enabled(&self) -> bool {
+        self.snapshot_quota > 0
+    }
+
+    #[cfg(unix)]
+    pub fn available_bytes(&self) -> Option<u64> {
+        rustix::fs::statvfs(&self.data_dir).ok().map(|fs| fs.f_bavail.saturating_mul(fs.f_frsize))
+    }
+
+    #[cfg(not(unix))]
+    pub fn available_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    pub fn disk_pressure(&self) -> bool {
+        self.reserve_bytes > 0 && self.available_bytes().is_none_or(|b| b < self.reserve_bytes)
+    }
+
     pub fn load_snapshot(&self, a: &AttemptListing) -> Option<AppStore> {
-        if !a.finished() {
+        if !a.finished() || !self.snapshots_enabled() {
             return None;
         }
         self.snapshots.load(&self.snapshot_key(a))
     }
 
+    // A committed index survives cache eviction. The key still invalidates
+    // derived data on a log, format, status config or output-mode change.
+    fn index_key(&self, a: &AttemptListing) -> String {
+        format!("{}:{}:{}:{}", self.snapshot_key(a), a.finished(), self.warehouse_enabled, self.persist_comet)
+    }
+
     pub fn is_indexed(&self, app_id: &str, a: &AttemptListing) -> bool {
-        let att = a.info.attempt_id.clone().unwrap_or_default();
-        self.catalog.indexed_fingerprint(app_id, &att).as_deref() == Some(fingerprint_string(a).as_str())
-            && (!a.finished() || self.snapshots.exists(&self.snapshot_key(a)))
+        let att = a.info.attempt_id.as_deref().unwrap_or_default();
+        let Some(key) = self.catalog.indexed_fingerprint(app_id, att) else { return false };
+        key == self.index_key(a) || (self.warehouse_enabled && !self.persist_comet
+            && key == fingerprint_string(a) && self.snapshots.exists(&self.snapshot_key(a)))
     }
 
     /// Price profile for an app: the first catalog profile whose tag matches,
@@ -116,8 +149,11 @@ impl Indexer {
         // a log that ended without an end event is indexed as finished too
         let completed = a.finished();
         let report = self.analyze(store);
-        if completed {
+        anyhow::ensure!(!self.disk_pressure(), "data volume below configured free-space reserve");
+        if completed && self.snapshots_enabled() {
             self.snapshots.save(&self.snapshot_key(a), store)?;
+        }
+        if completed && self.warehouse_enabled {
             let mut extras = SqlExtras::default();
             for (id, tb) in &report.tables {
                 extras.tables.insert(*id, (tb.read.iter().cloned().collect(), tb.written.iter().cloned().collect()));
@@ -152,6 +188,12 @@ impl Indexer {
         // back if writing fails, so the next attempt has them
         if let Some(set) = store.statements.take() {
             let written = match &set {
+                Statements::Full(all) if self.persist_comet => self.queries.write_profiled(&engine, all, &|ids| {
+                    let eid = comet::profiled_execution(store, ids)?;
+                    let summary = comet::statement_summary(store, eid).to_string();
+                    // Oversize explanations fall back to the normal replay path.
+                    (summary.len() <= 32 * 1024).then_some(summary)
+                }).map(|_| ()),
                 Statements::Full(all) => self.queries.write_engine(&engine, all).map(|_| ()),
                 Statements::Live { closed, open } => self.queries.append_closed(&engine, closed).and_then(|_| self.queries.write_open(&engine, open)),
             };
@@ -185,7 +227,7 @@ impl Indexer {
             duration_ms: a.info.completed.then_some(a.info.duration),
             last_updated_ms: a.info.last_updated,
             log_path: a.log_path.clone(),
-            log_fingerprint: fingerprint_string(a),
+            log_fingerprint: self.index_key(a),
             view_acls: Some(ember_core::acl::AppAcls::of(store, &a.info.spark_user).to_json()),
             total_tasks: tot("tasks") as i64,
             failed_tasks: tot("failed_tasks") as i64,
@@ -243,7 +285,9 @@ impl Indexer {
         if let Err(e) = self.catalog.remove_app(app_id, attempt.unwrap_or("")) {
             tracing::warn!("could not drop {app_id} from the catalog: {e}");
         }
-        self.warehouse.remove_app_any_date(app_id, attempt);
+        if self.warehouse_enabled {
+            self.warehouse.remove_app_any_date(app_id, attempt);
+        }
     }
 
     /// Deletes snapshots of attempts that are no longer listed, and the least

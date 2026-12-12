@@ -24,7 +24,19 @@ impl Entry {
     }
 }
 
+/// A scan may return rolling log children with the root entries when the
+/// object store can enumerate an entire prefix in a single paginated pass.
+#[derive(Default)]
+pub struct LogListing {
+    pub roots: Vec<Entry>,
+    pub rolling: std::collections::HashMap<String, Vec<Entry>>,
+}
+
 pub trait LogStore: Send + Sync {
+    fn list_logs(&self) -> io::Result<LogListing> {
+        Ok(LogListing { roots: self.list("")?, ..Default::default() })
+    }
+
     /// Direct children of `dir` ("" for the root).
     fn list(&self, dir: &str) -> io::Result<Vec<Entry>>;
     fn stat(&self, path: &str) -> io::Result<Entry>;

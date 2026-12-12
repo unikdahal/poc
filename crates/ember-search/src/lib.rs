@@ -91,6 +91,9 @@ pub struct Row {
     /// serialized with the row)
     #[serde(skip)]
     pub acls: Option<Arc<AppAcls>>,
+    /// Only populated for a single-statement lookup, after locating its part.
+    #[serde(skip)]
+    pub profile: Option<String>,
     #[serde(skip)]
     block: u32,
     #[serde(skip)]
@@ -114,6 +117,8 @@ struct PartMeta {
     /// the engine's ACLs (a part holds one engine); `None` in EMQ3 parts
     #[serde(default)]
     acls: Option<AppAcls>,
+    #[serde(default)]
+    profiles: BTreeMap<u32, String>,
     #[serde(skip)]
     data_start: u64,
     #[serde(skip)]
@@ -229,6 +234,43 @@ pub struct QueryStore {
     root: PathBuf,
     /// part metadata, kept between searches within `cache_budget` bytes
     cache: Mutex<MetaCache>,
+    // Single writer (including retention), concurrent readers. Recreated
+    // from committed .emq files on startup. No separate manifest to sync.
+    writer: Mutex<()>,
+    files: Mutex<Inventory>,
+    disk_budget: u64,
+}
+
+#[derive(Default)]
+struct Inventory {
+    days: BTreeMap<String, BTreeMap<String, (u64, std::time::SystemTime)>>,
+    oldest: BTreeSet<(String, std::time::SystemTime, String)>,
+    bytes: u64,
+    evictions: u64,
+}
+
+impl Inventory {
+    fn add(&mut self, day: String, name: String, md: &std::fs::Metadata) {
+        let stamp = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let len = md.len();
+        if let Some((size, prev)) = self.days.entry(day.clone()).or_default().insert(name.clone(), (len, stamp)) {
+            self.bytes -= size;
+            self.oldest.remove(&(day.clone(), prev, name.clone()));
+        }
+        self.bytes += len;
+        self.oldest.insert((day, stamp, name));
+    }
+
+    fn remove(&mut self, day: &str, name: &str) {
+        if let Some(parts) = self.days.get_mut(day)
+            && let Some((len, stamp)) = parts.remove(name) {
+            self.bytes -= len;
+            self.oldest.remove(&(day.to_owned(), stamp, name.to_owned()));
+            if parts.is_empty() {
+                self.days.remove(day);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -237,6 +279,7 @@ struct MetaCache {
     bytes: usize,
     budget: usize,
     clock: u64,
+    lru: BTreeMap<u64, PathBuf>,
 }
 
 struct Cached {
@@ -254,13 +297,16 @@ impl MetaCache {
         if c.stamp != stamp || c.len != len {
             return None;
         }
+        let path = self.lru.remove(&c.used)?;
         c.used = self.clock;
+        self.lru.insert(c.used, path);
         Some(c.meta.clone())
     }
 
     fn forget(&mut self, p: &Path) {
         if let Some(c) = self.parts.remove(p) {
             self.bytes -= c.bytes;
+            self.lru.remove(&c.used);
         }
     }
 
@@ -268,13 +314,15 @@ impl MetaCache {
     fn put(&mut self, p: PathBuf, stamp: std::time::SystemTime, len: u64, meta: Arc<PartMeta>) {
         self.clock += 1;
         let bytes = meta.approx_bytes();
-        if let Some(old) = self.parts.insert(p, Cached { stamp, len, meta, bytes, used: self.clock }) {
-            self.bytes -= old.bytes;
+        self.forget(&p);
+        if bytes > self.budget {
+            return;
         }
+        self.lru.insert(self.clock, p.clone());
+        self.parts.insert(p, Cached { stamp, len, meta, bytes, used: self.clock });
         self.bytes += bytes;
-        // the part just added always stays, even when it alone exceeds the budget
-        while self.bytes > self.budget && self.parts.len() > 1 {
-            let Some(oldest) = self.parts.iter().min_by_key(|(_, c)| c.used).map(|(k, _)| k.clone()) else { break };
+        while self.bytes > self.budget {
+            let Some((_, oldest)) = self.lru.pop_first() else { break };
             if let Some(c) = self.parts.remove(&oldest) {
                 self.bytes -= c.bytes;
             }
@@ -298,7 +346,8 @@ impl PartMeta {
                 + r.execution_ids.len() * 8
                 + 64
         };
-        self.rows.iter().map(|r| row(&r.row)).sum::<usize>() + self.blocks.iter().map(|b| b.bloom.len() * 8 + 64).sum::<usize>()
+        self.profiles.values().map(|v| v.len() + 64).sum::<usize>()
+            + self.rows.iter().map(|r| row(&r.row)).sum::<usize>() + self.blocks.iter().map(|b| b.bloom.len() * 8 + 64).sum::<usize>()
     }
 }
 
@@ -401,7 +450,60 @@ impl QueryStore {
     pub fn new(root: impl Into<PathBuf>) -> anyhow::Result<QueryStore> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
-        Ok(QueryStore { root, cache: Mutex::new(MetaCache { budget: DEFAULT_CACHE_BYTES, ..Default::default() }) })
+        let mut files = Inventory::default();
+        for entry in std::fs::read_dir(&root)? {
+            let entry = entry?;
+            let day = entry.file_name().to_string_lossy().into_owned();
+            if day.len() != 10 || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            for part in std::fs::read_dir(entry.path())? {
+                let part = part?;
+                let name = part.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".emq") && part.file_type()?.is_file() {
+                    files.add(day.clone(), name, &part.metadata()?);
+                }
+            }
+        }
+        Ok(QueryStore {
+            root, files: Mutex::new(files), disk_budget: u64::MAX, writer: Mutex::new(()),
+            cache: Mutex::new(MetaCache { budget: DEFAULT_CACHE_BYTES, ..Default::default() }),
+        })
+    }
+
+    pub fn with_disk_budget(mut self, bytes: u64) -> anyhow::Result<Self> {
+        self.disk_budget = bytes;
+        self.trim()?;
+        Ok(self)
+    }
+
+    pub fn disk_usage(&self) -> (u64, u64) {
+        let files = self.files.lock();
+        (files.bytes, files.evictions)
+    }
+
+    fn committed(&self, path: &Path) -> anyhow::Result<()> {
+        let day = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let md = path.metadata()?;
+        self.cache.lock().forget(path);
+        self.files.lock().add(day, name, &md);
+        Ok(())
+    }
+
+    fn trim(&self) -> anyhow::Result<()> {
+        loop {
+            let victim = {
+                let files = self.files.lock();
+                if files.bytes <= self.disk_budget {
+                    return Ok(());
+                }
+                let Some((day, _, name)) = files.oldest.first() else { return Ok(()) };
+                self.root.join(day).join(name)
+            };
+            self.remove_part(&victim)?;
+            self.files.lock().evictions += 1;
+        }
     }
 
     /// Memory budget for cached part metadata (least recently used parts are
@@ -415,10 +517,14 @@ impl QueryStore {
         &self.root
     }
 
-    /// Replace everything stored for one engine with `statements`.
     /// Replaces everything stored for an engine with `statements` (a full
     /// replay of its log).
     pub fn write_engine(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<usize> {
+        self.write_profiled(engine, statements, &|_| None)
+    }
+
+    pub fn write_profiled(&self, engine: &Engine, statements: &[Statement], profile: &dyn Fn(&[i64]) -> Option<String>) -> anyhow::Result<usize> {
+        let _guard = self.writer.lock();
         let base = engine_base(&engine.app_id, engine.attempt_id.as_deref());
         let name = format!("{base}.emq");
         let by_day = by_day(statements);
@@ -433,7 +539,10 @@ impl QueryStore {
         for (day, ss) in &by_day {
             let dir = self.root.join(day);
             std::fs::create_dir_all(&dir)?;
-            write_part(&dir.join(&name), engine, ss)?;
+            let path = dir.join(&name);
+            write_rows(&path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), profile)?;
+            self.committed(&path)?;
+            self.trim()?;
         }
         Ok(statements.len())
     }
@@ -442,6 +551,7 @@ impl QueryStore {
     /// day; a day's batches are merged once there are more than
     /// `MAX_CLOSED_PARTS`.
     pub fn append_closed(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<()> {
+        let _guard = self.writer.lock();
         if statements.is_empty() {
             return Ok(());
         }
@@ -450,18 +560,22 @@ impl QueryStore {
             let dir = self.root.join(&day);
             std::fs::create_dir_all(&dir)?;
             let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            write_part(&dir.join(format!("{base}+c{seq:x}.emq")), engine, &ss)?;
+            let path = dir.join(format!("{base}+c{seq:x}.emq"));
+            write_part(&path, engine, &ss)?;
+            self.committed(&path)?;
             let closed: Vec<PathBuf> =
                 self.engine_files(&day, &base)?.into_iter().filter(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(&format!("{base}+c")))).collect();
             if closed.len() > MAX_CLOSED_PARTS {
                 self.merge_parts(&closed, &dir.join(format!("{base}+c{:x}.emq", seq + 1)))?;
             }
+            self.trim()?;
         }
         Ok(())
     }
 
     /// Replaces an engine's open statements (still running).
     pub fn write_open(&self, engine: &Engine, statements: &[Statement]) -> anyhow::Result<()> {
+        let _guard = self.writer.lock();
         let base = engine_base(&engine.app_id, engine.attempt_id.as_deref());
         let name = format!("{base}+open.emq");
         let by_day = by_day(statements);
@@ -474,12 +588,16 @@ impl QueryStore {
         for (day, ss) in &by_day {
             let dir = self.root.join(day);
             std::fs::create_dir_all(&dir)?;
-            write_part(&dir.join(&name), engine, ss)?;
+            let path = dir.join(&name);
+            write_part(&path, engine, ss)?;
+            self.committed(&path)?;
+            self.trim()?;
         }
         Ok(())
     }
 
     pub fn remove_engine(&self, app_id: &str, attempt: Option<&str>) -> anyhow::Result<()> {
+        let _guard = self.writer.lock();
         let base = engine_base(app_id, attempt);
         for d in self.days()? {
             for p in self.engine_files(&d, &base)? {
@@ -490,23 +608,22 @@ impl QueryStore {
     }
 
     fn engine_files(&self, day: &str, base: &str) -> anyhow::Result<Vec<PathBuf>> {
-        let mut v = vec![];
-        let Ok(rd) = std::fs::read_dir(self.root.join(day)) else { return Ok(v) };
-        for e in rd.flatten() {
-            if is_engine_file(&e.file_name().to_string_lossy(), base) {
-                v.push(e.path());
-            }
-        }
-        v.sort();
-        Ok(v)
+        let files = self.files.lock();
+        let Some(parts) = files.days.get(day) else { return Ok(vec![]) };
+        let dir = self.root.join(day);
+        Ok(parts.range(base.to_owned()..).take_while(|(name, _)| name.starts_with(base))
+            .filter(|(name, _)| is_engine_file(name, base)).map(|(name, _)| dir.join(name)).collect())
     }
 
     fn remove_part(&self, p: &Path) -> anyhow::Result<()> {
-        self.cache.lock().forget(p);
         match std::fs::remove_file(p) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
+        self.cache.lock().forget(p);
+        let day = p.parent().unwrap().file_name().unwrap().to_string_lossy();
+        self.files.lock().remove(&day, &p.file_name().unwrap().to_string_lossy());
+        Ok(())
     }
 
     /// Rewrites several parts of one engine and day as one.
@@ -530,7 +647,8 @@ impl QueryStore {
             }
         }
         rows.sort_by_key(|(r, _)| r.submitted);
-        write_rows(to, rows, acls)?;
+        write_rows(to, rows, acls, &|_| None)?;
+        self.committed(to)?;
         for p in parts {
             if p != to {
                 self.remove_part(p)?;
@@ -541,11 +659,15 @@ impl QueryStore {
 
     /// Delete whole days older than `keep_days`.
     pub fn apply_retention(&self, keep_days: i64, now_ms: i64) -> anyhow::Result<usize> {
+        let _guard = self.writer.lock();
         let cutoff = day_of(now_ms - keep_days * 86_400_000);
         let mut n = 0;
         for d in self.days()? {
             if d < cutoff {
-                std::fs::remove_dir_all(self.root.join(&d))?;
+                for path in self.day_files(&d) {
+                    self.remove_part(&path)?;
+                }
+                let _ = std::fs::remove_dir(self.root.join(&d));
                 n += 1;
             }
         }
@@ -553,15 +675,12 @@ impl QueryStore {
     }
 
     pub fn days(&self) -> anyhow::Result<Vec<String>> {
-        let mut v = vec![];
-        for e in std::fs::read_dir(&self.root)?.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.len() == 10 && e.path().is_dir() {
-                v.push(n);
-            }
-        }
-        v.sort();
-        Ok(v)
+        Ok(self.files.lock().days.keys().cloned().collect())
+    }
+
+    fn day_files(&self, day: &str) -> Vec<PathBuf> {
+        let dir = self.root.join(day);
+        self.files.lock().days.get(day).map(|parts| parts.keys().map(|n| dir.join(n)).collect()).unwrap_or_default()
     }
 
     fn meta(&self, p: &Path) -> anyhow::Result<Arc<PartMeta>> {
@@ -575,9 +694,9 @@ impl QueryStore {
         f.read_exact(&mut hdr)?;
         anyhow::ensure!(&hdr[0..4] == MAGIC || &hdr[0..4] == MAGIC_V3, "not a statement part (or an older format): {}", p.display());
         let mlen = u64::from_le_bytes(hdr[4..12].try_into()?) as usize;
-        let mut mb = vec![0u8; mlen];
-        f.read_exact(&mut mb)?;
-        let mut meta: PartMeta = rmp_serde::from_slice(&zstd::decode_all(&mb[..])?)?;
+        anyhow::ensure!(mlen as u64 <= md.len().saturating_sub(12), "truncated statement metadata");
+        let z = zstd::Decoder::new(f.take(mlen as u64))?;
+        let mut meta: PartMeta = rmp_serde::from_read(std::io::BufReader::new(z))?;
         meta.data_start = 12 + mlen as u64;
         meta.shared_acls = meta.acls.clone().map(Arc::new);
         let meta = Arc::new(meta);
@@ -606,18 +725,7 @@ impl QueryStore {
             days.insert(day_of(t));
             t += 86_400_000;
         }
-        let mut out = vec![];
-        for d in days {
-            if let Ok(rd) = std::fs::read_dir(self.root.join(&d)) {
-                for e in rd.flatten() {
-                    if e.file_name().to_string_lossy().ends_with(".emq") {
-                        out.push(e.path());
-                    }
-                }
-            }
-        }
-        out.sort();
-        out
+        days.into_iter().flat_map(|day| self.day_files(&day)).collect()
     }
 
     /// Search statements submitted in `[from, to)`, at most 24 hours wide.
@@ -863,10 +971,12 @@ impl QueryStore {
             for p in files {
                 let meta = self.meta(&p)?;
                 // file names are sanitized ids, which can collide: match the real id
-                if let Some(r) = meta.rows.iter().find(|r| r.row.key == key && r.row.app_id == app_id && r.row.attempt_id.as_deref() == attempt) {
+                if let Some((i, r)) = meta.rows.iter().enumerate().find(|(_, r)| r.row.key == key && r.row.app_id == app_id && r.row.attempt_id.as_deref() == attempt) {
                     let raw = Self::read_block(&p, &meta, &meta.blocks[r.block as usize])?;
                     let text = String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).to_string();
-                    return Ok(Some((hydrate(&meta, r), text)));
+                    let mut row = hydrate(&meta, r);
+                    row.profile = meta.profiles.get(&(i as u32)).cloned();
+                    return Ok(Some((row, text)));
                 }
             }
         }
@@ -901,9 +1011,8 @@ impl QueryStore {
             if best.len() == limit && distance >= best.last_key_value().unwrap().0.0 {
                 break;
             }
-            let Ok(rd) = std::fs::read_dir(self.root.join(day)) else { continue };
-            for e in rd.flatten() {
-                let Ok(m) = self.meta(&e.path()) else { continue };
+            for path in self.day_files(&day) {
+                let Ok(m) = self.meta(&path) else { continue };
                 let Some(first) = m.rows.first() else { continue };
                 if !visible(&first.row.app_id, first.row.attempt_id.as_deref(), m.acls.as_ref()) {
                     continue;
@@ -942,15 +1051,8 @@ impl QueryStore {
     }
 
     pub fn stats(&self) -> anyhow::Result<(usize, usize, u64)> {
-        let (mut days, mut parts, mut bytes) = (0, 0, 0);
-        for d in self.days()? {
-            days += 1;
-            for e in std::fs::read_dir(self.root.join(&d))?.flatten() {
-                parts += 1;
-                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
-        Ok((days, parts, bytes))
+        let files = self.files.lock();
+        Ok((files.days.len(), files.oldest.len(), files.bytes))
     }
 }
 
@@ -1070,6 +1172,7 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
         cost_usd: s.run_time_ms as f64 * engine.usd_per_core_ms,
         sql_head: head(&s.sql),
         acls: None,
+        profile: None,
         block: 0,
         off: 0,
         len: 0,
@@ -1077,12 +1180,12 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
 }
 
 fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result<()> {
-    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()))
+    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), &|_| None)
 }
 
 /// Writes a part: metadata for every row, then the SQL in zstd blocks of
 /// about `BLOCK_BYTES`, each with a Bloom filter of its trigrams.
-fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, S)>, acls: Option<AppAcls>) -> anyhow::Result<()> {
+fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, S)>, acls: Option<AppAcls>, profile: &dyn Fn(&[i64]) -> Option<String>) -> anyhow::Result<()> {
     let mut rows = vec![];
     let mut blocks: Vec<Block> = vec![];
     let mut data: Vec<u8> = vec![];
@@ -1098,7 +1201,11 @@ fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, 
         cur.clear();
         Ok(())
     };
+    let mut profiles = BTreeMap::new();
     for (row, sql) in items {
+        if let Some(value) = profile(&row.execution_ids) {
+            profiles.insert(rows.len() as u32, value);
+        }
         let sql = sql.as_ref();
         if !cur.is_empty() && cur.len() + sql.len() > BLOCK_BYTES {
             flush(&mut cur, &mut blocks, &mut data)?;
@@ -1110,7 +1217,7 @@ fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, 
     flush(&mut cur, &mut blocks, &mut data)?;
     // block offsets are relative to the data section, which follows the header
     let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
-    rmp_serde::encode::write(&mut encoder, &PartMeta { rows, blocks, acls, data_start: 0, shared_acls: None })?;
+    rmp_serde::encode::write(&mut encoder, &PartMeta { rows, blocks, acls, profiles, data_start: 0, shared_acls: None })?;
     let encoded = encoder.finish()?;
     let tmp = path.with_extension("emq.tmp");
     {
@@ -1207,6 +1314,29 @@ mod tests {
         let bytes = rmp_serde::to_vec(&V3 { rows: vec![], blocks: vec![] }).unwrap();
         let m: PartMeta = rmp_serde::from_slice(&bytes).unwrap();
         assert!(m.acls.is_none());
+    }
+
+    #[test]
+    fn disk_budget_and_profiles_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("emq-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = 1_796_900_000_000i64;
+        let eng = Engine { app_id: "spark".into(), attempt_id: None, name: "db".into(), spark_user: "etl".into(), usd_per_core_ms: 0.0, acls: Default::default() };
+        let old = st("a", t, "SELECT 1", "alice");
+        let new = st("b", t + 86_400_000, "SELECT 2", "alice");
+        let qs = QueryStore::new(&dir).unwrap();
+        qs.write_profiled(&eng, &[old, new], &|_| Some("summary".into())).unwrap();
+        let (days, parts, bytes) = qs.stats().unwrap();
+        assert_eq!((days, parts), (2, 2));
+        drop(qs);
+        let qs = QueryStore::new(&dir).unwrap().with_disk_budget(bytes - 1).unwrap().with_cache_bytes(0);
+        assert_eq!(qs.disk_usage().1, 1);
+        assert!(qs.get("spark", None, "a").unwrap().is_none());
+        assert_eq!(qs.get("spark", None, "b").unwrap().unwrap().0.profile.as_deref(), Some("summary"));
+        assert_eq!(qs.cached_bytes(), 0);
+        assert_eq!(qs.apply_retention(1, t + 4 * 86_400_000).unwrap(), 1);
+        assert_eq!(qs.stats().unwrap(), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

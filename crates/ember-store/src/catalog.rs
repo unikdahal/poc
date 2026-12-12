@@ -279,11 +279,8 @@ impl Catalog {
     /// Indexed log fingerprint of an attempt, to skip unchanged logs.
     pub fn indexed_fingerprint(&self, app_id: &str, attempt_id: &str) -> Option<String> {
         let c = self.read();
-        c.query_row(
-            "SELECT log_fingerprint FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2",
-            params![app_id, attempt_id],
-            |r| r.get(0),
-        )
+        let mut stmt = c.prepare_cached("SELECT log_fingerprint FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2").ok()?;
+        stmt.query_row(params![app_id, attempt_id], |r| r.get(0))
         .optional()
         .ok()
         .flatten()

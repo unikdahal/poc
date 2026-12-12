@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Crash real JVMs. Run after mvn package, with CELEBORN_HOME set to the binary release."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+os.chdir(ROOT)
+TARGET = ROOT / "target"
+CP = (TARGET / "runtime.cp").read_text().strip()
+CE = Path(os.environ["CELEBORN_HOME"]).resolve()
+JAVA = str(Path(os.environ["JAVA_HOME"]) / "bin/java")
+OPENS = "@" + str(ROOT / "bin/java17.options")
+WORK = Path(tempfile.mkdtemp(dir=TARGET, prefix="crash-"))
+CHILDREN = []
+PORTS = set()
+
+
+def port():
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            value = sock.getsockname()[1]
+            if value not in PORTS:
+                PORTS.add(value)
+                return value
+
+
+def start(name, cmd):
+    with (WORK / name).open("wb") as out:
+        process = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
+                                   start_new_session=True, cwd=WORK)
+    CHILDREN.append(process)
+    return process
+
+
+def stop_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=10)
+
+
+def lines(process, name, timeout=240):
+    end = time.monotonic() + timeout
+    with (WORK / name).open(errors="replace") as log:
+        while time.monotonic() < end:
+            line = log.readline()
+            if line:
+                if line.startswith("HA "):
+                    print(line.strip()[:175], flush=True)
+                yield line
+            elif process.poll() is not None:
+                return
+            else:
+                time.sleep(0.01)
+    raise TimeoutError(name)
+
+
+def services():
+    db, master = port(), port()
+    os.environ.update(
+        HA_JDBC_URL=f"jdbc:h2:tcp://127.0.0.1:{db}/{WORK}/runs",
+        CELEBORN_LOCAL_HOSTNAME="127.0.0.1", SPARK_LOCAL_IP="127.0.0.1",
+        SPARK_SCALA_VERSION="2.12", SPARK_HOME=str(WORK / "spark"),
+        JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2")
+    for key in ("HA_DB_USER", "HA_DB_PASSWORD"):
+        os.environ.pop(key, None)
+    jars = WORK / "spark/jars"
+    jars.mkdir(parents=True)
+    for jar in CP.split(os.pathsep) + [TARGET / "batch-ha-0.1.0.jar"]:
+        (jars / Path(jar).name).symlink_to(Path(jar).resolve())
+
+    start("db.log", [JAVA, "-Xmx128m", "-cp", CP, "org.h2.tools.Server",
+                     "-tcp", "-tcpPort", str(db), "-ifNotExists"])
+    disk = WORK / "disk"
+    disk.mkdir()
+    settings = WORK / "celeborn.conf"
+    settings.write_text(f"""celeborn.master.host 127.0.0.1
+celeborn.master.port {master}
+celeborn.master.endpoints 127.0.0.1:{master}
+celeborn.master.http.port {port()}
+celeborn.worker.host 127.0.0.1
+celeborn.worker.http.port {port()}
+celeborn.worker.storage.dirs {disk}:capacity=2g
+celeborn.worker.storage.disk.reserve.size 32m
+celeborn.worker.monitor.disk.enabled false
+""")
+    logging = WORK / "log4j2.xml"
+    logging.write_text("""<Configuration><Appenders><Console name="stdout">
+<PatternLayout pattern="%level %msg%n"/></Console></Appenders>
+<Loggers><Root level="info"><AppenderRef ref="stdout"/></Root></Loggers></Configuration>""")
+    for role in ["master", "worker"]:
+        process = start(role + ".log", [
+            JAVA, "-Xmx512m", OPENS, f"-Dlog4j.configurationFile={logging}",
+            "-cp", str(CE / (role + "-jars") / "*"),
+            f"org.apache.celeborn.service.deploy.{role}.{role.title()}",
+            "--properties-file", str(settings)])
+    if not any("Register worker successfully" in line for line in lines(process, "worker.log", 60)):
+        raise RuntimeError("Celeborn worker failed to register")
+    return master
+
+
+def job(master, name, sql=None, cluster=False):
+    path = WORK / (name + ".properties")
+    settings = dict(line.split("=", 1) for line in
+                    (ROOT / "examples/rollup.properties").read_text().splitlines()
+                    if line and not line.startswith("#"))
+    settings.update({"spark.celeborn.master.endpoints": f"127.0.0.1:{master}",
+                     "output": str(WORK / name), "leaseSeconds": "10"})
+    if cluster:
+        settings.update({"spark.master": "local-cluster[1,2,1024]",
+                         "spark.executor.memory": "512m", "spark.executor.cores": "2",
+                         "spark.executor.extraJavaOptions": OPENS})
+    if sql:
+        settings.update({"sql.rollup": sql, "spark.sql.autoBroadcastJoinThreshold": "-1",
+                         "rangeMaps": "0"})
+    path.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+    return [str(ROOT / "bin/ha"), "run", name, str(path)]
+
+
+def hide_input(name):
+    files = list((WORK / name).glob("*/seed/1/*.parquet"))
+    assert len(files) == 8, files
+    # Keep the path and schema available. None of the original bytes can be scanned.
+    for file in files:
+        file.unlink()
+        file.touch()
+
+
+def verify(output, term):
+    assert f"state=SUCCEEDED term={term}" in output
+    result = json.loads(re.search(r"^HA OUTPUT rollup (.+)$", output, re.M)[1])
+    assert result["term"] == term
+    subprocess.run([JAVA, "-Xmx256m", OPENS, "-cp",
+                    f"{TARGET}/classes:{TARGET}/test-classes:{CP}",
+                    "org.apache.spark.sql.ha.CheckOutput", result["path"]], check=True, timeout=60)
+
+
+def partial_and_full(master):
+    cmd = job(master, "ranges", cluster=True)
+    live = start("active.log", cmd)
+    count = 0
+    for line in lines(live, "active.log"):
+        if line.startswith("HA START"):
+            driver = int(line.split("pid=")[1])
+        if line.startswith("HA SEALED"):
+            count += 1
+            if count == 1:
+                os.kill(driver, signal.SIGKILL)
+            if count == 4:
+                stop_group(live)
+                hide_input("ranges")
+                break
+    first = (WORK / "active.log").read_text()
+    assert count == 4 and first.count("HA START") == 2
+    assert "CometNativeScan" in first and "CometHashAggregate" in first
+    assert "Registered executor" in first and "HA SKIP step=seed" in first
+    assert first.count("HA HIT") == 1
+    assert re.findall(r"HA SEALED .* first=(\d+) maps=2", first) == ["0", "2", "4", "6"]
+
+    replacement = start("replacement.log", cmd)
+    output = "".join(lines(replacement, "replacement.log"))
+    assert replacement.returncode == 0 and "HA START term=3" in output
+    assert output.count("HA HIT") == 4 and "HA PRODUCE" not in output
+    assert "RetainedInput" in output and "CometNativeScan" not in output
+    verify(output, 3)
+    duplicate = subprocess.check_output(cmd, text=True, cwd=WORK, timeout=30)
+    assert "HA START" not in duplicate and "state=SUCCEEDED term=3" in duplicate
+
+
+def join(master):
+    cmd = job(master, "joined", "SELECT s.k AS k, SUM(s.id) AS total, COUNT(*) AS n "
+              "FROM seed s JOIN range(0,200000,1,8) r ON s.id=r.id GROUP BY s.k")
+    process = start("join.log", cmd)
+    count = 0
+    for line in lines(process, "join.log"):
+        if line.startswith("HA START"):
+            driver = int(line.split("pid=")[1])
+        if line.startswith("HA SEALED"):
+            count += 1
+            if count == 3:
+                os.kill(driver, signal.SIGKILL)
+                hide_input("joined")
+    before, after = (WORK / "join.log").read_text().split("HA START term=2")
+    last = re.findall(r"HA SEALED key=(\w+)", before)[-1]
+    assert count == 3 and f"HA HIT key={last}" in after and "HA PRODUCE" not in after
+    assert process.returncode == 0 and "SortMergeJoin" not in after
+    verify(after, 2)
+
+
+def corruption(master):
+    cmd = job(master, "damaged")
+    config = Path(cmd[-1])
+    config.write_text(config.read_text().replace("rangeMaps=2", "rangeMaps=4")
+                      + "spark.celeborn.client.fetch.maxRetriesForEachReplica=1\n")
+    process = start("damage.log", cmd)
+    count = 0
+    for line in lines(process, "damage.log"):
+        if line.startswith("HA START"):
+            driver = int(line.split("pid=")[1])
+        if line.startswith("HA SEALED"):
+            count += 1
+            if count == 2:
+                os.kill(driver, signal.SIGKILL)
+                app = next((WORK / "damaged").glob("ha*")).name
+                folder = WORK / "disk/celeborn-worker/shuffle_data" / app / "1"
+                file = next(f for f in folder.iterdir() if f.stat().st_size > 0)
+                file.write_bytes(bytes(file.stat().st_size))
+    failure = (WORK / "damage.log").read_text()
+    assert process.returncode != 0 and "state=REPLAY_BLOCKED term=2" in failure
+    assert "HA INVALIDATE" in failure and "HA OUTPUT rollup" not in failure
+    cmd[1] = "allow-replay"
+    replay = start("replay.log", cmd)
+    output = "".join(lines(replay, "replay.log"))
+    assert replay.returncode == 0 and output.count("HA PRODUCE") == 1
+    assert "shuffle=3 first=0 maps=4" in output and "shuffle=2 maps=4" in output
+    verify(output, 3)
+
+
+if __name__ == "__main__":
+    print(f"Logs in {WORK}", flush=True)
+    try:
+        endpoint = services()
+        partial_and_full(endpoint)
+        join(endpoint)
+        corruption(endpoint)
+    finally:
+        for child in reversed(CHILDREN):
+            if child.poll() is None:
+                stop_group(child)
+    print("Recovery drills passed", flush=True)
+    if "--keep" not in sys.argv:
+        shutil.rmtree(WORK)

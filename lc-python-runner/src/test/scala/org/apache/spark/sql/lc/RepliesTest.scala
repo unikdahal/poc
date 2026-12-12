@@ -40,4 +40,23 @@ class RepliesTest {
   @Test def invalidText(): Unit = reject(frame(0, 1) :+ 0xff.toByte, "UTF-8")
   @Test def forbiddenNull(): Unit =
     reject(Array[Byte](0, 0, 0, 1, 0), "Unexpected null", nullable = false)
+
+  @Test def nullStringStorage(): Unit = {
+    val allocator = new RootAllocator(1024 * 1024)
+    val schema = new StructType().add("result", new StructType().add("value", StringType))
+    val root = VectorSchemaRoot.create(CometBridge.schema(schema), allocator)
+    try {
+      val bytes = frame(0, 1) :+ 0xff.toByte
+      bytes(4) = 0
+      val result = root.getVector(0).asInstanceOf[StructVector]
+      Replies.read(new DataInputStream(new ByteArrayInputStream(bytes)), 1, result, allocator)
+      val field = result.getChildrenFromFields.get(0)
+      assertTrue(field.isNull(0))
+      assertEquals(0, field.getDataBuffer.getByte(0).toInt)
+    } finally {
+      root.close()
+      assertEquals(0L, allocator.getAllocatedMemory)
+      allocator.close()
+    }
+  }
 }

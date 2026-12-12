@@ -62,7 +62,21 @@ private[lc] object Replies {
               last = next
               i += 1
             }
-            List(valid, offsets, receive(last))
+            val values = receive(last)
+            // Arrow permits nonempty spans under nulls. Java skips these spans during
+            // UTF-8 validation. Scrub their bytes before handing buffers to native code.
+            if (nulls != 0) {
+              var row = 0
+              while (row < rows) {
+                if (BitVectorHelper.get(valid, row) == 0) {
+                  val begin = offsets.getInt(row * 4L)
+                  val end = offsets.getInt((row + 1) * 4L)
+                  values.setZero(begin.toLong, (end - begin).toLong)
+                }
+                row += 1
+              }
+            }
+            List(valid, offsets, values)
           case _ => throw new IllegalArgumentException("Unsupported response vector")
         }
         vector.loadFieldBuffers(new ArrowFieldNode(rows, nulls), fields.asJava)

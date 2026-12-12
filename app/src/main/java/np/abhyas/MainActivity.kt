@@ -40,7 +40,10 @@ class MainActivity : CanvasActivity() {
                     dialog?.dismiss()
                     finishSet(s)
                     toast("Time is up. Your mock was submitted.")
-                } else clock?.text=timeLeft(s)
+                } else clock?.apply{
+                    text=timeLeft(s)
+                    if(s.end-now<=5*MINUTE)setTextColor(colors.red)
+                }
             }
             handler.postDelayed(this,1000)
         }
@@ -104,8 +107,9 @@ class MainActivity : CanvasActivity() {
         prefs.edit().putString("progress",gson.toJson(p)).apply()
     }
     internal fun toast(s:String)=Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
+    internal fun popup()=AlertDialog.Builder(this,if(colors.dark)android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
     internal fun ask(title:String,detail:String,yes:String,action:()->Unit) {
-        dialog=AlertDialog.Builder(this).setTitle(title).setMessage(detail)
+        dialog=popup().setTitle(title).setMessage(detail)
             .setNegativeButton("Cancel",null).setPositiveButton(yes){_,_->action()}.show()
     }
     internal var activeMode=""
@@ -208,24 +212,6 @@ class MainActivity : CanvasActivity() {
         }
     }
     internal fun missed()=cards.filter {p.records[it.id]?.missed==true}
-    internal fun plan() {
-        heading("$firstDay – ${firstDay.plusDays(22)}","Your 23 days")
-        caption("Days 1–15 cover four subsections each. Read each primer, do the core set, then repeat with new questions. Revisit due cards during breaks. Save full mocks for uninterrupted time.")
-        body.button("Syllabus coverage",false){open{coverage()}}
-        for(d in 1..23) {
-            val date=firstDay.plusDays(d-1L).format(DateTimeFormatter.ofPattern("d MMM",Locale.ENGLISH))
-            body.tile("${if(d==day) "Today  ·  " else ""}Day $d   /   $date",planName(d)+if(d<=15)"   ·   ${topicsFor(d).count{study.seen(study.topic(it))>0}}/4 started" else ""){open{
-                heading("Day $d   ·   $date",planName(d))
-                if(d<=15) topicsFor(d).forEach {topicTile(it)}
-                else caption(when(d){
-                    18,21,22 -> "Reserve two hours. Flag guesses. Review every error after submitting, then rest."
-                    23 -> "Recall key formulas without looking. Review bookmarks and stop early for sleep."
-                    else -> "Complete a short set. Explain the solution aloud, then try another set after a break."
-                })
-                body.button(if(d<=15)"Practise all four topics" else "Open session"){planAction(d)}
-            }}
-        }
-    }
     internal fun topicTile(t:String) {
         body.tile("$t   ${study.bank.topics.getValue(t).title}",status(study.topic(t))){open{detail(t)}}
     }
@@ -276,96 +262,6 @@ class MainActivity : CanvasActivity() {
     internal fun questionTile(c:Card) {
         val status=when {p.records[c.id]?.missed==true -> "Revisit"; c.id in p.records -> "Seen";else->"New"}
         body.tile(c.stem,"${c.topic}   ·   ${c.kind}   ·   $status"){start("Single question",listOf(c))}
-    }
-    internal fun review() {
-        heading("Spaced repetition","Review")
-        val due=study.due(now)
-        val saved=cards.filter {it.id in p.saved}
-        val errors=missed()
-        body.box(true) {
-            button("Flash recall",false,1f){start("Flash recall",study.session(cards.filter{it.kind=="Concept"},8,now),true)}
-            space()
-            button("Build a set",false,1f){builder()}
-        }
-        if(errors.isNotEmpty())body.tile("Repair a mistake","Try a different example of a missed calculation, or recall a missed idea."){start("Repair practice",study.recovery(8,now))}
-
-        caption("Missed answers return in 10 minutes, guesses in an hour. Confident answers return after 1, 3, 7, 14 and 21 days.")
-        if(due.isEmpty()) {
-            val next=p.records.values.minOfOrNull{it.due}
-            body.tile("Nothing due",next?.let{"Next review  ·  ${date(it)}"}?:"Start a set to schedule reviews.")
-        } else body.button("Review due   ·   ${due.size}"){start("Due review",due.take(12))}
-        fun collection(name:String,list:List<Card>) {
-            body.tile("$name   ·   ${list.size}","Browse or practise selected questions"){open {
-                heading("Collection",name)
-                if(list.isEmpty())caption("No questions here yet.")
-                else {
-                    body.button("Practise up to 10"){start(name,list.shuffled().take(10))}
-                    list.forEach { c->
-                        p.notes[c.id]?.let {caption(it)}
-                        questionTile(c)
-                    }
-                }
-            }}
-        }
-        collection("Missed or unsure",errors)
-        collection("Saved",saved)
-        collection("My notes",cards.filter{it.id in p.notes})
-        p.recent?.let{s->body.tile("Last practice   ·   ${s.score}/${s.ids.size}",s.title){open{summary(s)}}}
-        body.kicker("Practice by type")
-        for(kind in listOf("Case","Numerical","Code","Diagram","Concept")) {
-            val list=cards.filter {it.kind==kind}
-            body.tile(kind,status(list)){practice(kind,list,10)}
-        }
-        body.tile("Field notes","Refresh a method and solve an example"){open{notebook()}}
-        body.kicker("Learning signals")
-        val solid=p.records.values.count{it.streak>=2 && !it.missed}
-        body.tile("$solid recalled on separate reviews","Requires two confident correct attempts separated by the scheduled interval. ${p.records.size} distinct questions attempted.")
-        body.kicker("Topics to revisit")
-        val weak=study.weak()
-        if(weak.isEmpty()) caption("Your first answers will build a topic profile.")
-        else {
-            caption("Ordered by accuracy with extra weight on unresolved mistakes and guesses. Unseen topics are excluded.")
-            weak.take(10).forEach{topicTile(it)}
-        }
-    }
-    internal fun exams() {
-        heading("100 MCQs   ·   ${p.minutes} minutes","Mock exams")
-        caption("One mark per correct answer. No deductions in this simulation. Feedback stays hidden until submission. The clock keeps running if you leave.")
-        val exam=p.exam
-        if(exam!=null) {
-            body.button("Resume   ·   ${timeLeft(exam)} remaining"){play(exam)}
-            body.button("Submit current paper",false){submitDialog(exam)}
-        } else {
-            body.box(fill=colors.pine,pad=17,gap=15) {
-                label("QUICK DIAGNOSTIC",12,colors.lime,true)
-                label("20 questions · 24 minutes",20,Color.WHITE,true,gap=5)
-                label("One foundation and one applied question per chapter. Check your baseline before a full paper.",15,0xffe0f1ea.toInt(),gap=6)
-                button("Start diagnostic",false){
-                    ask("Start the diagnostic?","The clock keeps running after you leave. Answers appear at submission.","Start"){
-                        val s=study.checkpoint(now);p.exam=s;save();play(s)
-                    }
-                }
-            }
-            body.kicker("Full papers")
-            fun option(name:String,description:String,split:List<Int>) {
-                body.tile(name,description){
-                    ask("Start $name?","Allow ${p.minutes} uninterrupted minutes. Flag uncertain answers and revisit them from the grid.","Start"){
-                        val s=study.mock(split,now)
-                        p.exam=s;save();play(s)
-                    }
-                }
-            }
-            option("Model layout","One per subsection, then 40 more in chapter order. Chapter counts follow the published example.",modelSplit)
-            option("Balanced mock","Ten per chapter, shuffled. Every subsection appears at least once.",evenSplit)
-        }
-        body.tile("How the paper is set","Model counts, scoring assumptions and sources"){open{sources()}}
-        body.kicker("Mock history")
-        if(p.mocks.isEmpty())caption("Completed papers and their answer reviews will appear here.")
-        else {
-            val full=p.mocks.filter{it.full}
-            if(full.isNotEmpty())caption("Best ${full.maxOf{it.score}}/100   ·   ${full.count {it.score>=p.target}} at ${p.target}+   ·   ${full.size} full papers")
-            p.mocks.forEach {s->body.tile("${s.score}/${s.ids.size}   ·   ${s.title}",date(s.finished)){open{summary(s)}}}
-        }
     }
     internal fun mixed()=start("Quick five",study.mixed(5,now))
     internal fun practice(title:String,list:List<Card>,limit:Int)=start(title,study.session(list,limit,now))
@@ -422,50 +318,17 @@ class MainActivity : CanvasActivity() {
         mainTab(if(s.mock)3 else 2)
         open{summary(s)}
     }
-    internal fun summary(s:Session) {
-        heading(s.title,"${s.score} / ${s.ids.size} correct")
-        val retry=s.retry
-        resultStats(s)
-        val gaps=if(s.mock)"${s.blanks} blank" else "${s.picks.values.count{it<0}} revealed"
-        caption("$gaps   ·   ${retry.size} to revisit   ·   ${date(s.finished)}")
-        if(retry.isNotEmpty()) body.button("Retry missed & uncertain"){start("Corrections",retry.map{study.byId.getValue(it)})}
-        val groups=s.ids.groupBy {study.byId.getValue(it).chapter}
-        body.kicker("By chapter")
-        groups.toSortedMap().forEach { (i,ids)->
-            val hit=ids.count{s.picks[it]==0}
-            body.label("$hit / ${ids.size}   ·   ${chapters[i-1]}",15,bold=true,gap=12)
-            body.meter(100*hit/ids.size)
-        }
-        body.kicker("Answer review")
-        s.ids.sortedBy {it !in retry}.forEach { id->
-            val c=study.byId.getValue(id)
-            val k=s.picks[id]?:-1
-            val name=when(k){-1->if(s.mock)"Unanswered" else "Teach me";0->"Correct";else->"Incorrect"}
-            body.tile("Q${s.ids.indexOf(id)+1}   ·   $name${if(id in s.flags || id in s.unsure)"   ★" else ""}",c.stem){
-                inspect(s,c)
-            }
-        }
-    }
-    internal fun inspect(s:Session,c:Card) {
-        open {
-            heading("Section ${c.topic}",study.bank.topics.getValue(c.topic).title)
-            prompt(c)
-            visual(c)
-            explained(c,s,false)
-            body.button(if(c.id in p.saved)"Remove from saved" else "Save for later",false){
-                if(!p.saved.add(c.id))p.saved.remove(c.id)
-                save();render()
-            }
-            body.button("Review the lesson",false){open{detail(c.topic)}}
-        }
-    }
     internal fun note(c:Card) {
-        val field=EditText(this).apply {setText(p.notes[c.id]);hint="What clue will you remember?"}
-        dialog=AlertDialog.Builder(this).setTitle("My memory cue").setView(field)
+        val field=EditText(this).apply {
+            setText(p.notes[c.id]);hint="What clue will you remember?"
+            setTextColor(colors.ink);setHintTextColor(colors.soft);minLines=2;pad(18,12)
+            filters=arrayOf(android.text.InputFilter.LengthFilter(1500))
+        }
+        dialog=popup().setTitle("My memory cue").setView(field)
             .setPositiveButton("Save"){_,_->
                 val msg=field.text.toString().trim().take(1500)
                 if(msg.isEmpty())p.notes.remove(c.id) else p.notes[c.id]=msg
-                save();render()
+                save();redraw()
             }.setNegativeButton("Cancel",null).show()
     }
     internal fun settings() {

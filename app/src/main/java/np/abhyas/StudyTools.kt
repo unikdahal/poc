@@ -13,7 +13,7 @@ import java.time.LocalDate
 private val reasons=listOf("Concept gap","Formula or units","Misread","Calculation","Time pressure","Guessed")
 internal fun MainActivity.classify(c:Card) {
     body.tile(p.mistakes[c.id]?.let{"Tagged   ·   $it"}?:"What tripped you up?", "Tag this question to spot patterns in Progress."){
-        dialog=AlertDialog.Builder(this).setTitle("Mistake type")
+        dialog=popup().setTitle("Mistake type")
             .setItems((reasons+"Clear tag").toTypedArray()){_,i->
                 if(i==reasons.size)p.mistakes.remove(c.id) else p.mistakes[c.id]=reasons[i]
                 save();redraw()
@@ -42,12 +42,12 @@ internal fun MainActivity.scratch(c:Card) {
         button("Done",true,1f){dialog?.dismiss()}
     }
     val sheet=ScrollView(this).apply{addView(panel)}
-    dialog=AlertDialog.Builder(this).setView(sheet).show()
+    dialog=popup().setView(sheet).show()
 }
 
 internal fun MainActivity.preferences(){
     fun choose(title:String,choices:List<Int>,update:(Int)->Unit) {
-        dialog=AlertDialog.Builder(this).setTitle(title).setItems(choices.map{it.toString()}.toTypedArray()){_,i->
+        dialog=popup().setTitle(title).setItems(choices.map{it.toString()}.toTypedArray()){_,i->
             update(choices[i]);save();redraw()
         }.show()
     }
@@ -61,7 +61,7 @@ internal fun MainActivity.preferences(){
         choose("Minutes per paper",listOf(75,90,100,110,120,135,150,180)){p.minutes=it}
     }
     body.tile("Plan begins   ·   $firstDay","Move the 23-day calendar without losing answers."){
-        DatePickerDialog(this,{_,y,m,d->
+        DatePickerDialog(this,if(colors.dark)android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert,{_,y,m,d->
             p.startDate=LocalDate.of(y,m+1,d).toEpochDay();save();render()
         },firstDay.year,firstDay.monthValue-1,firstDay.dayOfMonth).show()
     }

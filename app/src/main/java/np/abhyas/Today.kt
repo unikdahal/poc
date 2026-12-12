@@ -99,7 +99,7 @@ internal fun MainActivity.home() {
             if(due.isEmpty())builder() else start("Due now",due.take(10))
         }
     }
-    section(if(topics.isNotEmpty())"Today’s lessons" else "Today’s plan","23-day plan"){open{plan()}}
+    section(if(topics.isNotEmpty())"Today’s lessons" else "Today’s plan","23-day plan"){openPlan()}
     if(topics.isEmpty())body.tile(planName(day),"Day $day of 23"){planAction(day)}
     else body.box(fill=colors.surface){
         topics.forEachIndexed { i,t->

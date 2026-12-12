@@ -27,6 +27,12 @@ class AppTest {
         assertEquals(study.cards.size,study.byId.size)
         assertTrue(study.cards.size>=800)
         assertTrue(study.cards.all {it.answers.size==4 && it.answers.all{a->a.why.isNotBlank()}})
+        for(t in topicKeys) {
+            val guided=study.guided(t,1234)
+            assertEquals(3,guided.size)
+            assertTrue(guided.all {it.kind=="Concept" && it.topic==t})
+            assertTrue(study.topic(t).size>=12)
+        }
         repeat(12) {
             for(split in listOf(modelSplit,evenSplit)) {
                 val s=study.mock(split,1234)

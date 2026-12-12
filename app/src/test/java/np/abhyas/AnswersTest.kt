@@ -32,6 +32,10 @@ class AnswersTest {
             validate("7.1-postfix",(n+2)*4)
             validate("7.2-path",minOf(n+5,n+2))
             validate("9.2-minimax",maxOf(minOf(n,n+5),minOf(n+3,n+1)))
+            validate("7.2-hash",((14*n-2)%13+2)%13)
+            validate("9.3-bayes",100*n/(n+(25-n)))
+            validate("10.2-npv",165*n*10/11-100*n)
+            validate("10.2-depreciation",(1000*n*n+2000-2000)/n)
             validate("10.3-cpm",maxOf(n,n+2)+3)
             validate("10.3-pert",(n+4*(n+1)+n+8)/6)
         }

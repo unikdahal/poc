@@ -62,12 +62,27 @@ class ScreenTest {
         val s=a.study.mock(modelSplit,System.currentTimeMillis())
         a.study.p.exam=s
         click("Mocks");click("Resume")
+        click("A    ")
+        assertEquals(1,s.picks.size)
+        assertNull(text("WHY THE OTHERS"))
         click("Flag");click("Grid");screen(a,"grid")
         a.onBackPressed()
         click("Next")
         assertEquals(1,s.index)
         assertTrue(s.ids.first() in s.flags)
-        assertTrue(s.picks.isEmpty())
+        assertEquals(1,s.picks.size)
+        // The activity must grade a timed-out paper when returning from background.
+        controller.pause()
+        a.study.p.exam=s.copy(end=System.currentTimeMillis()-1)
+        controller.resume()
+        assertNull(a.study.p.exam)
+        assertEquals(1,a.study.p.mocks.size)
+        assertNotNull(text("99 blank"))
+        screen(a,"result")
+        a.onBackPressed()
+        click("Today");click("Settings");click("Dark theme")
+        a.onBackPressed()
+        screen(a,"dark")
         controller.pause().stop().destroy()
     }
 }

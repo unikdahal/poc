@@ -30,6 +30,7 @@ class Palette(private val dark:Boolean) {
 
 class Ridge(context:Context):View(context) {
     private val p=Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path=Path()
     override fun onDraw(c:Canvas) {
         val w=width.toFloat()
         val h=height.toFloat()
@@ -37,7 +38,7 @@ class Ridge(context:Context):View(context) {
         c.drawCircle(w*.77f,h*.33f,h*.21f,p)
         fun mountain(col:Int,vararg xy:Float) {
             p.color=col
-            val path=Path()
+            path.reset()
             path.moveTo(0f,h)
             for(i in xy.indices step 2) path.lineTo(xy[i]*w,xy[i+1]*h)
             path.lineTo(w,h);path.close()

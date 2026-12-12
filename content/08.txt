@@ -62,6 +62,11 @@ Use case diagram|Which diagram summarizes actor goals and the system boundary?|I
 Sequence diagram|Which diagram places participants across the top and orders messages downward on lifelines?|Vertical order shows a scenario. A system sequence diagram can treat the system as one black box.
 State machine diagram|Which diagram shows an application moving from draft to submitted on an event?|States, guarded transitions and actions capture lifecycle behaviour of one entity.
 Activity diagram|Which diagram uses decisions, forks and joins to represent workflow and parallel actions?|Control tokens model sequencing and concurrency across responsibilities.
+@Use-case relationships|A use case describes an external goal. Keep the user’s observable steps separate from the internal objects that implement them.
+Include relationship|Every payment must perform the shared identify-account behaviour. How can several use cases reuse that required sequence in UML?|A dashed «include» arrow points from the including use case toward the behaviour always invoked at that inclusion point.
+Extend relationship|An optional discount process can augment a complete checkout scenario at a named extension point. Which UML link fits?|A dashed «extend» arrow points from the conditional addition toward the independently meaningful base case.
+Precondition|A session must already be authenticated before the use case begins. Where should this assumption be recorded?|It describes what must hold at entry. Steps for obtaining the session can belong to a separate use case.
+Alternative flow|The requested session is full, so the use case offers another date. Where should this branch of the written scenario appear?|Describe its triggering condition and where it rejoins or ends the normal path. It can remain in the same use case.
 #8.5 Object-oriented design
 @Class relationships|Design turns domain concepts into software responsibilities. Read the end symbols and multiplicities on UML links before choosing code.
 Generalization|What relationship uses a solid line with a hollow triangle pointing to a more general classifier?|A subtype specializes its parent and should honour its behavioural contract.
@@ -89,3 +94,8 @@ Precondition|What must the caller establish before an operation is invoked under
 Postcondition|What states the promised result after an operation succeeds?|A successful withdrawal reduces the balance by the specified amount.
 Class invariant|What property must hold across all externally observable stable states of valid objects?|Constructors establish it and public operations preserve it, including documented error paths.
 Exception translation|What technique wraps a storage exception as a domain error while preserving the original cause?|Callers handle a meaningful abstraction and diagnostic details remain available for investigation.
+@Updating the design|Follow one requirement from an analysis diagram to a method signature. Keep the model and implementation consistent when either changes.
+Method parameter|A collaboration message reads reserve(date). Which part of the receiver’s method declares the supplied date?|Arguments carry input for a particular call. A stored field is needed only when the object must remember the value later.
+Return type|Where should a method signature describe the type of a confirmation value sent back to its caller on success?|The operation’s result type constrains its normal output. A thrown exception uses a separate path.
+Private helper|A class repeats a calculation in three methods but no client needs to call it. What is the narrowest ordinary class-level operation to extract?|A private method removes duplicate behaviour without adding a public promise that later changes must preserve.
+Interface implementation|A class must supply all operations promised by an abstract service contract while hiding its internal strategy. Which design link should code realize?|A concrete class implements the interface with compatible methods and honours its contract. A reference to a service alone cannot provide that implementation.

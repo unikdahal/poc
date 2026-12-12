@@ -72,6 +72,11 @@ Two-phase locking|Which protocol separates lock acquisition from release and for
 Deadlock|What occurs when transactions form a circular wait for incompatible locks?|A wait-for cycle can require aborting a victim. Consistent lock order prevents circular waits.
 Write-ahead logging|Which rule requires a change’s log record to be stable before the changed data page reaches disk?|Before-images permit undo and after-images permit redo. Commit records must be durable before success is acknowledged.
 Checkpoint|What periodically records recovery state to reduce work after a crash?|Recovery can use saved active-transaction and dirty-page information instead of blindly scanning everything.
+@Concurrency failures|Draw two transactions side by side and order the reads, writes and commits. Identify whether an uncommitted value, an existing row or a set of matching rows changed.
+Dirty read|T1 updates a price without committing. T2 reads it, then T1 rolls back. What did T2 observe?|T2 used data that never became permanent. Read committed prevents this by hiding uncommitted versions.
+Non-repeatable read|A transaction rereads the same row by key and sees a changed value committed by another transaction. What occurred?|The row stayed identifiable but its value changed between reads. No uncommitted data was needed.
+Phantom read|Repeating the same range query shows a new matching row inserted and committed by a concurrent transaction. What occurred?|The set of qualifying rows changed. Protecting only the original rows can leave gaps where new rows appear.
+Lost update|Two transactions both read 10 and each writes back 11 after adding one. What explains the missing increment?|One stale calculation overwrites the other. A properly serialized read-modify-write or an atomic database increment preserves both changes.
 #7.5 Processes and synchronization
 @Process states|An operating system manages CPU time, memory and devices. A process owns an address space. Its threads share that space but have separate stacks and registers.
 Ready|Which state means runnable and waiting only for CPU allocation?|A short-term scheduler selects a runnable thread from this queue.

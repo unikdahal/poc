@@ -157,11 +157,11 @@ def exercises(add):
           (n+5,'B has the smaller heuristic alone but a greater total cost estimate.'),
           (n,'The path cost of A excludes its estimated remaining distance.'),(1,'Greedy best-first considers h alone.'),
           fig=f'Node    g     h\n A     {n:2}     2\n B     {n+4:2}     1',kind='Diagram')
-        q('9.3','bayes',f'Among 100 items, {n} are defective. A detector flags all defective items and exactly {n*3} good items. What percent of flagged items are defective?',
+        q('9.3','bayes',f'Among 100 items, {n} are defective. A detector flags all defective items and exactly {25-n} good items. What percent of flagged items are defective?',
           'Conditional probability changes the denominator to the group that satisfies the evidence.',
-          25,f'{n} true flags out of {4*n} total gives {n}/{4*n} = 1/4. Convert to 25%.',
+          4*n,f'{n} true flags plus {25-n} false flags give 25 flags. The required share is {n}/25 × 100 = {4*n}%.',
           (100,'All defective items are flagged. That is the reverse conditional.'),
-          (75,'This is the share of false alarms among flags.'),(n,'This is the prior share among all items.'))
+          (100-4*n,'This is the share of false alarms among flags.'),(n,'This is the prior share among all items.'))
         q('9.6','activation',f'For x₁ = {n} and x₂ = 2, evaluate the indicated neuron’s output.',
           'Form the weighted sum, add the bias once, then apply max(0,z).',
           3*n-3,f'z = 3 × {n} − 2 − 1 = {3*n-3}. It is positive, so ReLU keeps it.',
@@ -173,12 +173,12 @@ def exercises(add):
           2*n,f'{n} × 200 = {200*n} cm. Divide by 100 cm per metre to get {2*n} m.',
           (200*n,'That is the real length in centimetres.'),(n/2,'This reverses the scale after unit conversion.'),
           (20*n,'There are 100 centimetres per metre, not ten.'))
-        q('10.2','npv',f'Invest Rs {100*n} now and receive Rs {110*(n+1)} after one year at a 10% discount rate. NPV in rupees?',
+        q('10.2','npv',f'Invest Rs {100*n} now and receive Rs {165*n} after one year at a 10% discount rate. NPV in rupees?',
           'Discount the future inflow by dividing by 1 + i and subtract the initial outflow at time zero.',
-          100,f'Present inflow = {110*(n+1)}/1.10 = {100*(n+1)}. Net = {100*(n+1)} − {100*n} = 100.',
-          (100*(n+1),'This is the gross present inflow before investment cost.'),
-          (110+10*n,'This subtracts cash amounts at different dates without discounting.'),
-          (-100,'The signs of inflow and outflow were reversed.'))
+          50*n,f'Present inflow = {165*n}/1.10 = {150*n}. Net = {150*n} − {100*n} = {50*n}.',
+          (150*n,'This is the gross present inflow before investment cost.'),
+          (65*n,'This subtracts cash amounts at different dates without discounting.'),
+          (-50*n,'The signs of inflow and outflow were reversed.'))
         q('10.3','pert',f'Activity estimates in days are optimistic {n}, most likely {n+1}, pessimistic {n+8}. Classic PERT expected time?',
           'Use (a + 4m + b)/6. Give the most likely outcome four times the weight of either extreme.',
           n+2,f'({n} + 4 × {n+1} + {n+8}) / 6 = {6*n+12}/6 = {n+2} days.',
@@ -287,12 +287,12 @@ def exercises(add):
           (2*n,'This counts terminal symbols, not applications of rules.'),
           (2*n+1,'A pair is inserted together in one production, not in two.'),
           fig='S → aSb\nS → ε',kind='Diagram')
-        q('7.2','hash',f'Insert key {11*n+2} with h(k) = k mod 11 and linear probing. Slots 2 and 3 are occupied and all others empty. Where does it go?',
+        q('7.2','hash',f'Insert key {13*n+n-2} with h(k) = k mod 13 and linear probing. Slots {n-2} and {n-1} are occupied and all others empty. Where does it go?',
           'First compute the remainder, then probe successive slots modulo the table length until an empty slot is found.',
-          4,f'{11*n+2} = 11 × {n} + 2. Slots 2 and 3 are busy so use slot 4.',
-          (2,'This is the initial hash location, already occupied.'),
-          (3,'The first retry is also occupied.'),
-          (6,'Adding a square step is a form of quadratic probing, not linear probing.'))
+          n,f'{13*n+n-2} = 13 × {n} + {n-2}. Slots {n-2} and {n-1} are busy so use slot {n}.',
+          (n-2,'This is the initial hash location, already occupied.'),
+          (n-1,'The first retry is also occupied.'),
+          (n+2,'Adding a square step is a form of quadratic probing, not linear probing.'))
         q('8.3','coverage',f'A test suite exercises {n+6} distinct outcomes among 20 branch outcomes. Branch coverage in percent?',
           'Count distinct outcomes reached, divide by all branch outcomes, then multiply by 100. Repeating an outcome does not increase coverage.',
           (n+6)*5,f'{n+6} / 20 × 100 = {(n+6)*5}%.',
@@ -311,9 +311,9 @@ def exercises(add):
           n-.5,f'wnew = {n} − 0.25 × 2 = {n-.5}.',
           (n+.5,'Adding moves uphill for a positive derivative.'),(n-2,'This assumes a unit learning rate.'),
           (n-.25,'This ignores the gradient magnitude.'))
-        q('10.2','depreciation',f'A machine costs Rs {n*10000+2000}, salvage Rs 2,000, useful life {n} years. Straight-line depreciation per year in rupees?',
+        q('10.2','depreciation',f'A machine costs Rs {n*n*1000+2000}, salvage Rs 2,000, useful life {n} years. Straight-line depreciation per year in rupees?',
           'Only the depreciable base is spread over the useful life. Subtract the end value before dividing.',
-          10000,f'({n*10000+2000} − 2,000) / {n} = 10,000 per year.',
-          (n*10000,'This is the entire depreciable amount, not the annual expense.'),
+          1000*n,f'({n*n*1000+2000} − 2,000) / {n} = {1000*n} per year.',
+          (n*n*1000,'This is the entire depreciable amount, not the annual expense.'),
           (2000,'The residual value remains at disposal.'),
-          (8000,'Subtracting the entire salvage from an already depreciated annual figure double counts it.'))
+          (1000*n+2000,'Salvage stays at disposal. Adding it back to each annual charge overstates the expense.'))

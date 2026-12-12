@@ -49,7 +49,7 @@ report=['# Offline bank',f'{len(cards)} questions across {len(set(c["family"] fo
 for t,v in topics.items():
     group=[c for c in cards if c['topic']==t]
     families=len(set(c['family'] for c in group))
-    assert families>=8 and len(v['lessons'])>=2
+    assert len(group)>=12 and families>=8 and len(v['lessons'])>=2
     report.append(f'{t} {v["title"]} | {len(group)} | {families}')
 print('\n'.join(report))
 (out.parent.parent/'coverage.md').write_text('\n'.join(report))

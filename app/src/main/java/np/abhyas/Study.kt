@@ -126,11 +126,18 @@ class Study(val bank:Bank,val p:Progress) {
     }
     fun mock(split:List<Int>,now:Long):Session {
         val used=p.mocks.flatMap { it.ids }.toSet()
-        fun pool(items:List<Card>)=items.shuffled().sortedBy { (if(it.id in used) 2 else 0)+(if(it.id in p.records) 1 else 0) }
+        val pastFamilies=used.mapNotNull {byId[it]?.family}.toSet()
+        fun priority(c:Card)=(if(c.id in used) 4 else 0) +
+            (if(c.family in pastFamilies) 2 else 0) + (if(c.id in p.records) 1 else 0)
+        fun pool(items:List<Card>):List<Card> {
+            // Give each method a single draw, even when it has eight sets of numbers.
+            val candidates=items.shuffled().sortedBy(::priority).distinctBy {it.family}
+            return candidates.shuffled().sortedBy(::priority)
+        }
         val base=topicKeys.map { pool(topic(it)).first() }
         val excluded=base.map { it.family }.toSet()
         val extra=split.flatMapIndexed { i,weight ->
-            pool(cards.filter { it.chapter==i+1 && it.family !in excluded }).distinctBy { it.family }.take(weight-6)
+            pool(cards.filter { it.chapter==i+1 && it.family !in excluded }).take(weight-6)
         }
         val all=if(split==modelSplit) base+extra else (base+extra).shuffled()
         check(all.size==100 && all.distinctBy { it.family }.size==100)

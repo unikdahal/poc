@@ -55,7 +55,7 @@ def exercises(add):
         q('2.3','counter',f'How many distinct states can a full {n}-bit binary counter visit before repeating?',
           'Independent flip-flops each store two possibilities. Multiply the possibilities, including zero.',
           2**n,f'Count from 0 to {2**n-1} inclusive. That is 2^{n} states.',
-          (2**n-1,'This is the largest state label, excluding zero from the count.'),(2*n,'States multiply rather than add.'),
+          (2**n-1,'This is the largest state label, excluding zero from the count.'),(n,'That is the number of storage bits. Each stores two possible values.'),
           (2**(n-1),'That count would use one fewer bit.'))
         q('2.4','asm',f'What decimal value is in A after this 8085 fragment for B = {n}?',
           'H suffixes mark hexadecimal literals. ADD B updates A and DCR subtracts one.',

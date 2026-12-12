@@ -1,0 +1,66 @@
+#4.1 CPU design and control
+@Instruction cycle|An instruction combines an opcode with operand information. The datapath moves and transforms bits while control decides which signals become active each cycle.
+ALU|Which block performs addition, comparison and bitwise operations?|The arithmetic logic unit computes results and often produces condition flags.
+Control memory|In a microprogrammed CPU, where are the internal words that specify control signals kept?|Microinstructions encode datapath actions and may include branch information. A hardwired controller uses logic instead.
+Microsequencer|What selects the next control-store address using condition bits and microinstruction fields?|It steps through the internal routine that implements an instruction.
+Instruction register|Which register holds the fetched machine instruction during decoding?|Its opcode directs the controller. The program counter tracks a fetch address.
+@Execution strategies|Latency is time for one result. Throughput counts completed results per unit time. Overlap can improve one while leaving the other unchanged.
+Pipelining|What overlaps fetch of one instruction with execution of an earlier instruction?|An ideal single-issue pipeline finishes one instruction per cycle after filling. Hazards introduce stalls.
+SIMD|What uses one instruction to apply the same operation across many data lanes?|Vector addition can compute multiple elements simultaneously.
+RISC load/store design|Which style restricts ordinary memory access to explicit loads and stores and does arithmetic on registers?|Simple formats ease decoding. Many CISC designs also permit memory arithmetic operands.
+Indexed addressing|What effective-address calculation adds an index register to a base or displacement?|Changing the index walks an array without rewriting instruction addresses.
+#4.2 Computer arithmetic and memory
+@Cache placement|A block is the transfer unit. Divide the byte address by block size to get the block number, retaining the remainder as the offset.
+Direct mapped|In which organization does each memory block have exactly one possible cache line?|Line = block number mod line count. Two hot blocks can repeatedly evict each other.
+Fully associative|Which organization allows a block to occupy any line without a set index?|Every tag may need comparison, trading hardware cost for placement freedom.
+Set associative|Which design indexes one of multiple sets then checks multiple ways within it?|With W ways, sets = total lines / W. Replacement occurs within the chosen set.
+LRU|Which victim policy evicts the resident block whose most recent access is oldest?|It uses access history. Placement determines eligible lines before a victim is selected.
+@Writes and words|A cache keeps copies of slower storage. Decide when to propagate a store and how to interpret a fixed-width word.
+Write-through|Which policy forwards each cache store to the next memory level?|Lower levels stay current but traffic increases. A buffer can hide some delay.
+Write-back|Which policy uses dirty bits and defers propagation until eviction or flush?|Repeated writes can be combined. Dirty data must be preserved before replacement.
+Sign extension|Which operation copies the high bit when widening a two’s complement integer?|Negative values need leading ones to retain their value.
+Logical right shift|Which operation inserts zeros from the left while moving bits toward lower positions?|For unsigned values a one-place shift computes floor division by two.
+#4.3 I/O and multiprocessors
+@Transfers|A peripheral connects through a controller with status, data and command registers. Ask who checks readiness and who moves each word.
+Programmed polling I/O|Which mode keeps the CPU looping on a ready bit before it copies a byte?|Simple polling can waste processor cycles while waiting.
+Interrupt-driven I/O|Which mode uses a device event to invoke a CPU routine that copies the next byte?|The CPU can do other work between events but still moves the data in this mode.
+Burst DMA|Which mode holds the memory bus for a block once transfer permission is granted?|The controller transfers consecutive words, potentially delaying CPU memory accesses.
+Cycle stealing DMA|Which mode temporarily takes individual bus cycles interleaved with CPU activity?|It distributes the delay rather than holding the bus for a full block.
+@Cooperation|Multiprocessors must exchange data and order accesses. An interconnect carries requests while synchronization controls when threads proceed.
+Crossbar|Which switching matrix can connect several processors to different memory banks at once?|Separate paths permit concurrency, at the cost of many switching points.
+Cache coherence|What property keeps different cached copies of one memory location consistent under writes?|Coherence orders writes to each location. It does not make a sequence of operations atomic.
+Barrier|What primitive makes a worker wait until all participating workers reach the same phase boundary?|It coordinates a group before the next phase starts.
+Test-and-set|Which atomic instruction returns a previous lock value while setting it in one indivisible operation?|Only one contender sees an initially clear bit. It can implement a spinlock.
+#4.4 Embedded hardware and software
+@Implementation choices|An embedded system performs a dedicated function under cost, energy and timing constraints. Specialization can improve efficiency while reducing flexibility.
+Microcontroller|Which component integrates a programmable CPU, memory and peripheral timers on one chip?|Firmware can change behaviour while retaining a compact general platform.
+Single-purpose datapath|Which design directly wires arithmetic units and a state controller for one fixed algorithm with no instruction fetch?|Parallel units increase throughput. Sharing a multiplier saves area at the cost of more cycles.
+ASIP|Which programmable processor has instructions tailored to an application domain such as audio?|An application-specific instruction set keeps software flexibility while accelerating frequent operations.
+FPGA|Which fabric lets a designer reconfigure logic blocks and routing after manufacture?|A bitstream changes the hardware arrangement. A fixed ASIC generally cannot be reconfigured this way.
+@Development flow|A powerful host often builds code for a smaller target. Trace where the program executes and what each tool consumes.
+Cross-compiler|Which tool running on x86 produces machine code for an ARM board?|Its target instruction set differs from the host architecture.
+Linker|Which tool resolves external symbols and places sections according to a memory map?|It combines object files and libraries into an image suitable for the target layout.
+Simulator|Which tool models target instruction execution in software without the board?|A model helps before hardware exists. Peripheral timing accuracy depends on the model.
+Hardware debugger|Which tool can halt a physical target at a breakpoint and inspect registers through a debug probe?|It gives access to actual processor state, although stopping can perturb timing.
+#4.5 Real-time systems and control
+@Deadlines|Real-time correctness includes when a result arrives. A periodic task releases jobs repeatedly. CPU utilization for one task is execution time divided by period.
+Hard real time|Which classification treats any missed required deadline as a system failure?|Worst-case response time matters more than average speed.
+Soft real time|Which class tolerates a late video frame with reduced quality?|Occasional lateness reduces utility without necessarily invalidating the entire service.
+Rate monotonic|Which fixed-priority scheduler favours the task with the shortest period?|Rates are inverses of periods. Priority stays fixed across jobs.
+Earliest deadline first|Which dynamic policy runs the ready job with the soonest absolute deadline?|Jobs of the same task may have different priorities over time.
+@Control paths|A controller chooses an action. A sensor can measure the result. An operating system coordinates tasks and abstracts the hardware interface.
+Open loop|Which control type runs a heater by timer without measuring resulting temperature?|There is no output feedback to correct for disturbances.
+Closed loop|Which control type compares measured temperature against a target and adjusts heating?|Feedback uses the difference, called the error, to influence the next action.
+Device driver|Which software layer translates generic I/O operations into device-specific register actions?|It encapsulates hardware details and often handles device interrupts.
+Priority inheritance|What temporarily boosts a lock holder when a higher-priority task blocks on its lock?|It limits priority inversion by helping the holder finish its critical section sooner.
+#4.6 VHDL and digital hardware
+@VHDL structure|Hardware description statements can describe circuits that operate concurrently. Inside a process, statements execute in order when the process wakes.
+entity|What VHDL unit declares a module’s external ports and generic parameters?|It is the interface contract and can have several implementations.
+architecture|Which unit supplies the internal implementation of an entity?|It can connect components structurally or specify behaviour with processes and expressions.
+signal|What VHDL object uses <= to schedule an update visible to connected processes?|Without explicit delay, a signal update is normally visible after a delta cycle.
+variable|What local process object receives an immediate update through := ?|Later sequential statements in that invocation see the new value immediately.
+@Synthesizable logic|A combinational output depends only on current inputs. Keeping a value across time requires storage. Numeric interpretation comes from the chosen type.
+Combinational logic|What is normally inferred by a complete process(all) assigning every output on every path without feedback or clock events?|No prior output is needed. Include every read signal in the sensitivity set.
+Latch|What unintended storage may arise if a data-dependent branch in an unclocked process leaves an output unchanged?|A level-sensitive device retains the old output when its enable is false.
+Clocked register|What hardware normally implements q <= d inside if rising_edge(clk) then?|Data is stored at the edge. Placing these elements between logic stages creates a pipeline.
+Signed overflow|What occurs if a four-bit signed addition of 0111 and 0001 retains only 1000?|The mathematical result 8 exceeds +7. Widen operands before addition using numeric_std.resize.

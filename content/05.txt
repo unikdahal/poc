@@ -1,0 +1,66 @@
+#5.1 Network models and media
+@Layer boundaries|A message is encapsulated as it moves down a protocol stack. Routers forward packets between networks while switches move frames across a local link.
+Hub|Which device repeats incoming bits to the other ports without learning addresses?|A physical repeater shares one collision domain. It never inspects a MAC table.
+Layer 2 switch|Which multiport bridge learns source MAC addresses to filter future frames?|It looks up the destination MAC and floods unknown unicasts within the VLAN.
+Router|Which device normally selects a next hop by longest IP prefix match?|It connects IP networks and replaces the link-layer header at each hop.
+Optical fibre|Which guided medium transports light through a dielectric core and resists electromagnetic interference?|Fibre carries optical signals. Copper twisted pairs instead reduce noise through balanced signalling.
+@Encapsulation|OSI separates seven layers. The common four-layer TCP/IP description combines the upper OSI functions in its application layer and the lower two in link.
+Physical|Which OSI layer specifies signalling and bit timing on a medium?|It maps bits onto electrical, optical or radio symbols.
+Data link|Which OSI layer groups bits into frames for one hop?|It handles local delivery and often frame error detection.
+Network|Which OSI layer addresses packets across interconnected links?|IP provides logical addressing and forwarding between networks.
+Transport|Which OSI layer provides end-to-end process communication using port numbers?|TCP and UDP let multiple applications share one IP address.
+#5.2 Link protocols and errors
+@Medium access|A shared channel needs a rule for taking turns. A token grants permission while contention protocols let stations compete.
+CSMA/CD|Which rule listens, transmits and detects collisions on shared half-duplex Ethernet?|IEEE 802.3 historically used collision detection and backoff. Switched full duplex has no such collisions.
+CSMA/CA|What does ordinary IEEE 802.11 contention use to reduce simultaneous transmissions?|Wireless stations defer and use randomized backoff because collisions are hard to detect while sending.
+Token bus|Which IEEE 802.4 scheme passes permission around a logical ring on a bus?|Logical order determines the next owner even though the physical medium is a bus.
+Token ring|Which IEEE 802.5 technology gives a station permission when a special frame arrives around the ring?|The token circulates and controls access without ordinary contention.
+@Reliable links|Redundant bits can detect corruption or locate errors. A separate flow-control rule prevents overwhelming a receiver.
+CRC|Which check divides a bit polynomial by a generator using XOR and appends the remainder?|A nonzero receiver remainder signals corruption. This check alone generally does not repair the frame.
+Hamming code|Which classic block code locates a single flipped bit using a parity syndrome?|Check positions at powers of two identify the error index. Distance three permits one correction.
+Stop-and-wait|Which protocol permits only one outstanding data frame before acknowledgement?|It bounds buffering but can waste a long propagation interval.
+PPP|Which serial point-to-point framing protocol uses LCP to establish and configure its link?|PPP can carry several network protocols using their network control protocols.
+#5.3 IP addressing and routing
+@Address resolution|An IP address identifies a network-layer interface. To deliver locally the sender also needs a link-layer destination, often the next router.
+ARP|What learns the local Ethernet address associated with a known IPv4 next-hop address?|A local request and reply build a cache. Remote traffic uses the gateway MAC.
+RARP|Which legacy protocol requested an IPv4 address using a known hardware address?|It reversed the mapping and was largely displaced by BOOTP and DHCP.
+ICMP|Which companion to IP carries time-exceeded and destination-unreachable messages?|These are diagnostic and error reports. Echo request and reply are also defined.
+IPv6|Which Internet protocol uses a 40-byte base header, extension headers and 128-bit addresses?|It uses multicast instead of broadcast and neighbour discovery instead of ARP. Dual stack supports transition.
+@Routing choices|Routers can learn distances from neighbours, reconstruct network topology or exchange paths under policy. Classless routes use prefix lengths instead of fixed address classes.
+RIP|Which distance-vector protocol treats a hop count of 16 as unreachable?|Each router advertises distances. The usable limit of 15 hops suits small networks.
+OSPF|Which interior protocol floods link-state advertisements and runs a shortest-path-first calculation?|Routers in an area build a topology database and apply Dijkstra’s algorithm.
+BGP|Which protocol advertises paths between autonomous systems using attributes such as AS_PATH?|Policy can override simple shortest-distance preferences.
+Multicast routing|What forwarding approach replicates a packet at branches leading to subscribed receivers?|A distribution tree avoids one source copy per receiver and avoids indiscriminate flooding.
+#5.4 Transport and sockets
+@Transport service|A socket endpoint is identified by protocol, address and port in this context. A TCP connection uses a local and a remote endpoint.
+TCP|Which protocol offers an ordered reliable byte stream without preserving write boundaries?|Sequence numbers, acknowledgements and retransmission repair loss. Applications supply their own message framing.
+UDP|Which protocol preserves datagram boundaries but makes no delivery guarantee?|Its small header carries ports, length and checksum. Reliability can be added by the application.
+SYN, SYN-ACK, ACK|What sequence establishes an ordinary active-to-passive TCP connection?|The handshake synchronizes initial sequence numbers in both directions.
+FIN|Which TCP flag indicates an orderly end to one direction of data transmission?|The peer acknowledges it and may still send data until closing its own direction.
+@Windows|A sender obeys two limits. One protects the receiver and the other protects the route. The smaller limit bounds outstanding data.
+Receive window|Which advertised field reflects available buffer space at the destination?|Receiver flow control can shrink this limit to zero until space becomes available.
+Congestion window|What sender-maintained limit represents the network capacity the TCP sender currently believes it can use?|The sender adjusts cwnd using acknowledgements and congestion signals.
+Slow start|Which classic TCP phase grows the window approximately exponentially per round trip under ideal acknowledgement conditions?|Growth roughly doubles per RTT until a threshold or congestion event.
+Demultiplexing|What receiver operation hands an incoming segment to the applicable socket?|Protocol and endpoint fields identify the recipient. Multiplexing combines outgoing flows.
+#5.5 Internet applications
+@Application protocols|Name lookup, web requests, mail relay and mailbox access are separate services. Default ports are conventions and may be configured differently.
+DNS|Which distributed naming service stores A, AAAA and MX records?|A maps to IPv4, AAAA to IPv6 and MX identifies mail exchangers. Ordinary queries commonly use port 53.
+HTTPS|What carries HTTP semantics over an authenticated encrypted channel, normally at port 443?|TLS protects transport. Plain HTTP commonly uses port 80.
+SMTP|Which protocol transfers outgoing mail between mail servers, traditionally on TCP port 25?|It pushes mail to the next server. Mail submission commonly uses port 587.
+IMAP|Which protocol keeps mailbox folders on a server and synchronizes message state across clients?|It accesses stored mail. Delivery between servers is a different operation.
+@Tools and architecture|A server listens for requests. In a peer-to-peer design a participant can both request and provide resources. Tools differ by the data they expose.
+FTP|Which classic file transfer protocol normally opens a control connection to TCP port 21 and uses separate data connections?|Ordinary FTP lacks encryption. WinSCP can instead use SFTP over SSH and PuTTY is a terminal client.
+SNMP|Which protocol exposes managed objects and counters for tools such as MRTG and PRTG?|Managers poll agents or receive notifications. Counter differences over time estimate traffic rates.
+Wireshark|Which tool dissects captured packet headers and payloads for protocol study?|It displays individual captured frames where visible, unlike a time series of interface totals.
+Packet Tracer|Which learning tool simulates a topology of routers, switches and hosts?|Simulation allows comparing packet movement and configurations without physical devices.
+#5.6 Security principles
+@Security goals|Separate reading a message from changing it, pretending to send it or preventing its delivery. Each threatens a different property.
+Confidentiality|Which property is compromised by unauthorized disclosure even if every byte remains unchanged?|Encryption limits who can recover plaintext. It requires appropriate key protection.
+Integrity|Which property asks whether data has been altered without authorization?|Authenticated checks can detect changes. A bare hash supplied with untrusted data is insufficient on its own.
+Availability|Which property suffers if legitimate users cannot reach a functioning service?|Redundancy, backups and capacity planning help maintain access.
+Authentication|Which process establishes that a peer is who it claims to be?|Credentials or certificates support identity checks. Authorization then determines permissions.
+@Protection layers|Public-key tools use related but distinct keys. A signature binds data to a signing key, while encryption is used to limit reading.
+Digital signature|Which mechanism lets a recipient verify a message using the sender’s trusted public key?|The sender signs with a private key. RSA signature schemes use secure encoding. A signature by itself does not hide the message.
+OpenPGP|Which message format can protect email content after it leaves a transport connection?|Hybrid encryption protects content with a session key and wraps that key for recipients.
+TLS|Which modern successor to SSL typically secures a TCP application connection?|It authenticates peers as configured and establishes protected records. Legacy WEP was a separate, obsolete wireless link scheme.
+IPsec|Which suite protects IP packets and can create a site-to-site network tunnel?|It operates at the network layer. A firewall instead enforces traffic policy and need not encrypt packets.

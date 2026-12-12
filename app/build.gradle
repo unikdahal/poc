@@ -1,0 +1,39 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'np.abhyas'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'np.abhyas.nec'
+        minSdk 26
+        targetSdk 35
+        versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+        versionName '1.0'
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    testOptions { unitTests.includeAndroidResources = true }
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/study')
+}
+tasks.register('studyContent', Exec) {
+    inputs.dir rootProject.file('content')
+    outputs.dir layout.buildDirectory.dir('generated/study')
+    commandLine 'python3', rootProject.file('content/bank.py'), layout.buildDirectory.dir('generated/study').get().asFile
+}
+tasks.named('preBuild').configure { dependsOn 'studyContent' }
+dependencies {
+    implementation 'com.google.code.gson:gson:2.11.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}

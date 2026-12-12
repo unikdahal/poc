@@ -1,0 +1,127 @@
+package np.abhyas
+
+import java.time.LocalDate
+import java.util.Random
+import kotlin.math.min
+
+val chapters = listOf("Electrical & electronics", "Digital logic & processors", "C and C++",
+    "Architecture & embedded systems", "Networks & security", "Computation & graphics",
+    "Algorithms, databases & OS", "Software engineering & OOAD", "AI & neural networks",
+    "Projects & engineering practice")
+val firstDay: LocalDate = LocalDate.of(2026, 12, 12)
+val topicKeys = (1..10).flatMap { c -> (1..6).map { s -> "$c.$s" } }
+val modelSplit = listOf(10,10,11,10,11,11,10,10,11,6)
+val evenSplit = List(10) { 10 }
+const val MINUTE = 60_000L
+const val DAY = 1440 * MINUTE
+const val MOCK_TIME = 120 * MINUTE
+data class Lesson(val name:String, val body:String)
+data class Topic(val title:String, val lessons:List<Lesson>)
+data class Choice(val text:String, val why:String)
+data class Card(val id:String,val topic:String,val family:String,val kind:String,val stem:String,
+                val figure:String,val note:String,val answers:List<Choice>) {
+    val chapter get() = topic.substringBefore('.').toInt()
+}
+data class Bank(val topics:Map<String,Topic>, val cards:List<Card>)
+
+data class Record(var attempts:Int=0, var correct:Int=0, var streak:Int=0,
+                  var due:Long=0, var last:Long=0, var missed:Boolean=false) {
+    fun grade(now:Long, hit:Boolean, unsure:Boolean) {
+        attempts++
+        if (hit) correct++
+        missed = !hit || unsure
+        // Repeating a familiar card early should never promote it to a longer interval.
+        if (!missed && now < due && streak > 0) return
+        streak = if (missed) 0 else min(streak+1, 5)
+        last=now
+        due=now+when {
+            !hit -> 10 * MINUTE
+            unsure -> 60 * MINUTE
+            else -> listOf(0,1,3,7,14,21)[streak] * DAY
+        }
+    }
+}
+data class Session(val title:String, val ids:List<String>, val end:Long=0,
+                   var index:Int=0, val seed:Long=Random().nextLong(),
+                   val picks:MutableMap<String,Int> = mutableMapOf(),
+                   val flags:MutableSet<String> = mutableSetOf(),
+                   val unsure:MutableSet<String> = mutableSetOf(),
+                   var finished:Long=0) {
+    val mock get() = end>0
+    val score get() = picks.values.count { it==0 }
+    val id get() = ids[index]
+    fun order():List<Int> = (0..3).shuffled(Random(seed xor id.hashCode().toLong()))
+}
+data class Progress(
+    val records:MutableMap<String,Record> = mutableMapOf(),
+    val saved:MutableSet<String> = mutableSetOf(),
+    val notes:MutableMap<String,String> = mutableMapOf(),
+    val mocks:MutableList<Session> = mutableListOf(),
+    val daily:MutableMap<String,Int> = mutableMapOf(),
+    var practice:Session?=null, var exam:Session?=null, var recent:Session?=null,
+    var conceal:Boolean=false, var dark:Boolean=false
+) {
+    fun grade(id:String,pick:Int,unsure:Boolean,now:Long) {
+        records.getOrPut(id){Record()}.grade(now,pick==0,unsure)
+        val date=LocalDate.now().toString()
+        daily[date]=(daily[date]?:0)+1
+    }
+    fun submit(s:Session, now:Long) {
+        if(s.finished!=0L) return
+        if(s.mock) {
+            s.ids.forEach { grade(it,s.picks[it]?:-1,it in s.flags,now) }
+            mocks.add(0,s)
+            exam=null
+        } else {
+            recent=s
+            practice=null
+        }
+        s.finished=now
+    }
+}
+class Study(val bank:Bank,val p:Progress) {
+    val cards=bank.cards
+    val byId=cards.associateBy { it.id }
+    val groups=cards.groupBy { it.topic }
+    fun topic(t:String)=groups.getValue(t)
+    fun seen(list:List<Card>)=list.count { it.id in p.records }
+    fun accuracy(list:List<Card>):Int? {
+        val results=list.mapNotNull { p.records[it.id] }
+        val attempts=results.sumOf { it.attempts }
+        return if(attempts==0) null else 100*results.sumOf { it.correct }/attempts
+    }
+    fun weak()=topicKeys.filter { seen(topic(it))>0 }.sortedBy { t ->
+        val r=topic(t).mapNotNull { p.records[it.id] }
+        (1.0+r.sumOf { it.correct })/(2+r.sumOf { it.attempts }) - 0.25*r.count { it.missed }/r.size
+    }
+    fun due(now:Long)=cards.filter { (p.records[it.id]?.due?:Long.MAX_VALUE)<=now }
+        .sortedBy { p.records.getValue(it.id).due }
+    fun fresh(list:List<Card>):List<Card> {
+        val familySeen=p.records.keys.mapNotNull { byId[it]?.family }.toSet()
+        return list.filter { it.id !in p.records }.shuffled()
+            .sortedBy { it.family in familySeen }.distinctBy { it.family }
+    }
+    fun session(list:List<Card>,limit:Int,now:Long):List<Card> {
+        val due=due(now).filter { it in list }
+        val new=fresh(list)
+        val old=list.shuffled().sortedBy { p.records[it.id]?.last ?: Long.MAX_VALUE }
+        return (due.take((limit+1)/2)+new+due+old).distinctBy { it.family }.take(limit)
+    }
+    fun mixed(limit:Int,now:Long):List<Card> {
+        val pool=weak().take(4).flatMap { topic(it) }
+        val focus=session(pool,limit/3,now)
+        return (due(now).take(limit/3)+focus+session(cards,limit,now)).distinctBy { it.family }.take(limit).shuffled()
+    }
+    fun mock(split:List<Int>,now:Long):Session {
+        val used=p.mocks.flatMap { it.ids }.toSet()
+        fun pool(items:List<Card>)=items.shuffled().sortedBy { (if(it.id in used) 2 else 0)+(if(it.id in p.records) 1 else 0) }
+        val base=topicKeys.map { pool(topic(it)).first() }
+        val excluded=base.map { it.family }.toSet()
+        val extra=split.flatMapIndexed { i,weight ->
+            pool(cards.filter { it.chapter==i+1 && it.family !in excluded }).distinctBy { it.family }.take(weight-6)
+        }
+        val all=if(split==modelSplit) base+extra else (base+extra).shuffled()
+        check(all.size==100 && all.distinctBy { it.family }.size==100)
+        return Session(if(split==modelSplit) "Model layout" else "Balanced mock",all.map { it.id },now+MOCK_TIME)
+    }
+}

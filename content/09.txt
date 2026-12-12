@@ -1,0 +1,81 @@
+#9.1 Agents and environments
+@Agent choices|An agent perceives through sensors and acts through actuators. A rational choice maximizes expected performance given available information. PEAS also names performance measure and environment.
+Simple reflex|Which agent chooses from condition-action rules using only the current percept?|A thermostat using only current temperature can react without memory.
+Model based|Which reflex agent maintains an internal estimate of hidden state using previous actions and observations?|An internal model helps when sensors show only part of the environment.
+Goal based|Which agent searches for a sequence satisfying a target condition without ranking successful outcomes by preference?|A goal distinguishes success from failure, enabling planning toward a destination.
+Utility based|Which agent compares uncertain outcomes by their expected numerical desirability?|Utility can trade off speed, cost and comfort even when all alternatives reach the goal.
+@Environment axes|The 1956 Dartmouth project helped establish AI as a field. Human-like behaviour and rational action are distinct perspectives. Classify a task along independent axes.
+Deterministic|Which term means current full state and action uniquely determine the next state?|A stochastic transition instead assigns probabilities to possible successors.
+Partially observable|Which term describes sensors that hide task-relevant state such as an opponent’s cards?|Uncertainty can come from missing information even without random dynamics.
+Dynamic|What property applies when the world can change while the agent is deliberating?|A static puzzle waits for a move. Real traffic continues moving during computation.
+Multi-agent|What classification captures several decision makers whose actions affect each other’s results?|The agents can cooperate or compete. The count alone says nothing about observability.
+#9.2 Search and game playing
+@State spaces|Specify initial state, actions, transition, goal test and path cost. A frontier holds generated nodes that have not yet been expanded.
+Breadth-first search|Which uninformed search expands the shallowest frontier nodes using a FIFO queue?|It is optimal with equal positive step costs but can store a very wide frontier.
+Depth-first search|Which basic strategy uses a LIFO frontier to pursue the most recent branch?|It can use little path memory but get stuck on infinite paths. A depth limit cuts off long branches.
+Iterative deepening|Which method repeats depth-limited search with bounds 0, 1, 2 and so on?|It finds the shallowest goal with depth-first memory behaviour under finite branching.
+Bidirectional search|Which method works forward from the start and backward from a known goal until frontiers meet?|With suitable reverse moves two depths near d/2 can be cheaper than one search to depth d.
+@Heuristics|g is cost already paid and h estimates remaining cost. An admissible heuristic never overestimates the true cheapest remaining cost.
+Greedy best first|Which frontier search selects the smallest h alone?|Estimated closeness can hide a very expensive path already travelled.
+A*|Which strategy ranks candidates by g + h?|With consistent h and standard graph search it finds an optimal path under usual nonnegative cost assumptions. Zero h gives uniform cost.
+Hill climbing|Which local method repeatedly moves to an improving neighbour without retaining a full frontier?|Local maxima, ridges and plateaus can trap it.
+Simulated annealing|Which local search can accept a worse move with probability decreasing as temperature falls?|Early randomness can escape a local optimum. Cooling makes later choices more selective.
+@Constraints and games|Constraint satisfaction assigns values to variables from domains subject to restrictions. In a two-player zero-sum game one player maximizes the other’s loss.
+Minimum remaining values|Which CSP heuristic chooses the unassigned variable with the fewest legal options?|Failing early can expose an impossible branch before exploring many dependents.
+Forward checking|Which CSP method prunes incompatible values from unassigned neighbours immediately after assigning a variable?|An empty domain tells the solver to backtrack.
+Minimax|Which rule alternates maximum and minimum backups of terminal utilities against an optimal opponent?|At a MIN node take the worst result for MAX, then choose the best guaranteed root action.
+Alpha–beta pruning|Which optimization discards game subtrees that cannot change the current minimax decision value?|Stop when lower bound α reaches or exceeds upper bound β. Good move ordering saves work.
+#9.3 Logic and probability
+@Representation|A representation maps objects and relationships to symbols. Syntax governs valid expressions while semantics assigns meanings or truth conditions.
+Semantic network|Which representation uses labelled edges such as is-a between concept nodes?|Following links supports relational queries and inheritance of properties.
+Frame|Which representation organizes a concept into slots with values or defaults?|An individual can override inherited defaults such as a bird’s ability to fly.
+Propositional logic|Which formal language treats whole statements as atoms combined by ¬, ∧, ∨ and implication?|An interpretation assigns truth values. A tautology is true under every assignment.
+First-order logic|What adds predicates, variables and quantifiers such as ∀ and ∃ over objects?|It distinguishes every student passing from at least one student passing. Negating ∀x P(x) gives ∃x ¬P(x).
+@Inference|An argument is valid if no interpretation makes all premises true and its conclusion false. Probabilistic reasoning instead updates degrees of belief.
+Modus ponens|Which rule derives Q from P and P → Q?|When the antecedent is true, the implication requires its consequent. The reverse inference is invalid.
+Unification|What seeks a substitution making P(x,a) and P(b,a) identical?|Assign x = b. This prepares complementary predicate literals for resolution.
+Resolution refutation|Which method adds the negated goal to clauses and seeks the empty clause?|Resolve complementary literals. Deriving contradiction proves entailment from the original premises.
+Bayesian network|Which representation factors a joint probability into local conditional distributions along a directed acyclic graph?|Each node conditions on its parents. Evidence updates beliefs via conditional probability and Bayes’ rule.
+#9.4 Expert systems, language and vision
+@Expert systems|Separate stored knowledge from reasoning about it. Declarative knowledge states facts, while procedural knowledge describes how to act.
+Knowledge base|Which component holds reusable domain facts and production rules?|Expert knowledge persists across individual consultations.
+Inference engine|Which component matches rule premises and fires applicable conclusions?|Forward chaining starts from facts while backward chaining starts from a goal.
+Working memory|Where are case-specific findings and intermediate facts stored during one consultation?|It holds the current problem state, distinct from the persistent rule collection.
+Knowledge acquisition|What process elicits expertise, encodes it and checks it against sample cases?|Interviews and validation with specialists help detect missing or inconsistent rules.
+@Language processing|Natural language understanding maps utterances to meaning. Generation expresses a meaning as text. Context is often needed to resolve ambiguity.
+Tokenization|Which stage divides text into words, subwords or punctuation units?|These units become inputs to later processing. Contractions and compound words complicate boundaries.
+Syntactic parsing|Which step determines grammatical relationships such as subject and object?|Structure alone may leave several interpretations of an ambiguous word.
+Named entity recognition|What task labels spans such as Hyderabad as a location in context?|It detects entity mentions and assigns categories.
+Sentiment analysis|Which task decides whether a review expresses a positive or negative opinion?|Polarity depends on context. Negation and sarcasm can reverse surface cues.
+@Vision and robotics|A robot senses the environment, interprets observations, chooses actions and drives actuators. A vision system turns pixels into task-relevant structure.
+Image acquisition|What stage converts light from a scene into a digital array of samples?|Camera sensors and digitization create the initial image.
+Segmentation|What operation partitions an image into meaningful regions or assigns a class to each pixel?|It can separate a part from its background before measuring it.
+Feature extraction|What operation computes descriptors such as edges, corners or texture for later recognition?|Features summarize useful patterns rather than assigning a final object identity.
+Actuation|What converts a computed control command into physical motion?|A motor supplies movement while a sensor returns observations for feedback.
+#9.5 Learning algorithms
+@Learning signals|Identify what feedback the learner receives. A label is a desired output for one example while a reward can arrive many actions later.
+Supervised learning|Which learning setup fits a function from paired inputs and target outputs?|Classification predicts categories and regression predicts numerical targets.
+Unsupervised learning|What setup discovers clusters from examples without target labels?|It uses structure such as similarity to find groups or compressed representations.
+Reinforcement learning|Which setup learns a policy by interacting with an environment for cumulative reward?|Actions change future observations and the learner balances exploration and exploitation.
+Semi-supervised learning|What setup jointly uses a small labelled training set and a large unlabelled set for the same prediction task?|It attempts to exploit additional structure when labels are costly.
+@Induction|Induction generalizes from examples. A model’s assumptions affect how it generalizes to unseen inputs.
+Decision tree|Which model recursively splits examples by feature tests until a leaf predicts an outcome?|Information gain measures the reduction in label entropy. Pruning can reduce overfitting.
+Naive Bayes|Which classifier multiplies feature likelihoods given the class and then weights by the class prior?|It assumes conditional independence given the class. Normalize to obtain posterior probabilities.
+Fuzzification|Which step converts a crisp temperature into degrees of membership in warm and hot sets?|Membership measures compatibility with a vague concept. It need not be a probability distribution.
+Defuzzification|Which Mamdani step converts an aggregated fuzzy output to one numerical command?|A centroid takes the centre of area. Sugeno systems commonly combine rule outputs by weighted average instead.
+@Evolutionary search|Encode a candidate as a chromosome. Evaluate a population and form new generations. Population size and mutation probability are tuning parameters.
+Fitness function|What scores each encoded solution against the optimization goal?|A higher score can represent lower cost after a suitable transformation.
+Selection|What chooses parents, for example by tournaments or roulette-wheel sampling?|Fitter individuals may get more opportunities to reproduce.
+Crossover|Which operation creates offspring by combining segments of two parent chromosomes?|It recombines existing building blocks, for example at one cut point.
+Mutation|Which operator randomly changes individual genes such as flipping one bit?|It introduces variation and can restore values lost from the population.
+#9.6 Neural networks
+@Neurons|A biological neuron receives synaptic inputs. A simple artificial analogue computes z = Σwᵢxᵢ + b then applies an activation. Nonlinearity lets stacked layers express richer maps.
+McCulloch–Pitts unit|What early binary neuron uses a fixed threshold logic rule without learning weights from examples?|It models firing as an all-or-none event.
+Perceptron|Which classic binary linear classifier updates weights on a misclassified example using its target and prediction?|One linear boundary can separate AND but cannot separate XOR in its original plane.
+Adaline|Which adaptive linear neuron trains against its continuous linear output using squared error before thresholding?|Its delta rule uses target minus linear response, unlike the binary perceptron update.
+Hopfield network|Which recurrent network with symmetric weights is associated with content-addressable memory?|Updating units asynchronously under standard conditions decreases or preserves energy toward a stable pattern.
+@Training|A multilayer perceptron has hidden layers and a forward prediction path. Training compares predictions with targets and adjusts weights to reduce a loss.
+Gradient descent|Which optimizer subtracts the learning rate times the loss gradient from parameters?|A very small step slows progress while a large one can overshoot.
+Backpropagation|What computes gradients from the output toward earlier layers using the chain rule?|It supplies derivatives to an optimizer. Computing a gradient and applying an update are different operations.
+Hebbian learning|Which local rule strengthens a connection when pre- and postsynaptic units are active together?|A simple update is proportional to their activity product without a labelled error.
+ReLU|Which activation returns max(0,z)?|Negative inputs give zero and positive inputs pass unchanged. Its positive derivative is one.

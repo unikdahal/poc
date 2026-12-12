@@ -1,0 +1,71 @@
+#2.1 Numbers, gates and Boolean algebra
+@Representations|Each digit has positional weight base raised to its position, starting at zero on the right. A bit is a logical level represented by a permitted voltage range.
+Binary|Which radix makes 101 equal to decimal five?|Base two gives 4 + 0 + 1. A bit has two possible values.
+Octal|Which notation groups a binary fraction into sets of three bits outward from the point?|Base eight has digits 0 through 7 because 2³ = 8.
+Hexadecimal|Which notation writes the byte 11111111 as FF?|Four bits encode one base-sixteen digit. F represents fifteen.
+Packed BCD|What decimal encoding represents 59 as 0101 1001?|Each decimal digit receives its own four bits. Codes 1010 to 1111 are invalid for a single digit.
+@Logic gates|Write all input combinations before simplifying. A bubble at a gate output represents inversion.
+AND|Which two-input gate gives one only on input 11?|A product requires every factor to be one.
+OR|Which two-input gate gives zero only on input 00?|An inclusive sum accepts either or both asserted inputs.
+XOR|Which two-input gate detects inequality?|Exactly one input must be high. This is the sum bit of a half adder.
+NOR|Which gate produces the complement of the inclusive sum?|By De Morgan, ¬(A+B) = ¬A·¬B. Tying its inputs together makes an inverter.
+@Simplification|A truth table lists all assignments. A Karnaugh map reorders them so horizontal or vertical neighbours, including wraparound, differ by one bit.
+Minterm|Which product containing every variable once selects exactly one truth-table row?|Use a complemented literal for each zero bit. OR selected rows for canonical sum of products.
+Maxterm|Which sum containing every variable once is false on exactly one row?|Use a complemented literal for each one bit. AND the zero-row sums for product of sums.
+Absorption|Which law reduces X + XY directly to X?|If X is true the sum is true, and if X is false both terms vanish.
+K-map grouping|Which technique removes changing variables by covering adjacent ones in rectangular powers of two?|A group of four eliminates two varying inputs. Diagonal cells alone are not adjacent.
+#2.2 Combinational and arithmetic circuits
+@Data routing|Combinational logic depends on current inputs alone. Count the input wires, output wires and selection bits to identify a routing block.
+Multiplexer|What selects one of several input signals for a single output?|With n select lines the selector can address 2ⁿ inputs.
+Demultiplexer|What routes one data input to a chosen output line?|Select bits choose the destination. The other outputs remain inactive.
+Decoder|What turns a binary address into one active word line when enabled?|An n-bit input identifies one of up to 2ⁿ outputs.
+Priority encoder|What returns the binary index of the highest priority active request?|Priority resolves simultaneous requests which a simple one-hot encoder cannot distinguish.
+@Binary arithmetic|Add a column and pass the carry left. In two’s complement subtraction, invert the subtrahend and add one before adding it to the minuend.
+Half adder|What adds two bits with no incoming carry and produces sum and carry?|XOR makes sum and AND makes carry.
+Full adder|Which block adds two operand bits plus a carry from a lower position?|Sum is three-input parity. Carry is one when at least two inputs are one.
+Unsigned carry out|Which flag indicates that unsigned addition exceeded the available width?|An extra high bit is lost when the register wraps.
+Signed overflow|What occurs when two positive two’s complement operands add to a negative bit pattern?|Equal-sign operands producing the opposite sign exceed the signed range. Carry alone is insufficient.
+#2.3 Storage and counters
+@Memory elements|A latch can track an input while enabled. An edge-triggered flip-flop samples at a clock transition and stores the bit until the next active edge.
+NOR SR latch|Which active-high storage element forbids asserting set and reset together?|Both outputs would become zero and release can produce an uncertain state.
+D flip-flop|Which edge-triggered device copies a single data input to Q?|The next state is D sampled at the active edge, subject to setup and hold times.
+JK flip-flop|Which two-control flip-flop toggles for 11 and holds for 00?|The extra feedback defines the former forbidden case. Master–slave stages can prevent race-around.
+T flip-flop|Which single-control device complements Q on an active edge when its input is one?|Tie T high to divide the clock frequency by two.
+@Registers and counters|A register stores a word. Shifting moves bits one position on each clock. A counter follows a prescribed sequence of states.
+SIPO register|Which register collects a serial bit stream and exposes all stored bits simultaneously?|Serial in, parallel out assembles a word one bit per clock.
+PISO register|What loads an entire word and sends it on a single data line over several clocks?|Parallel in, serial out reduces the data wire count.
+Ripple counter|Which counter clocks each successive stage from a preceding output?|Asynchronous transitions accumulate propagation delay and can produce transient states.
+Synchronous counter|Which counter applies the same clock edge to every stage?|Combinational logic computes enable conditions before the common edge.
+#2.4 Microprocessor and assembly
+@Processor registers|During fetch the processor reads an instruction from memory, then decodes its operation and locates the operands.
+Program counter|Which register normally points to the next instruction to fetch?|Sequential fetch advances it and a branch can replace it with a target address.
+Stack pointer|Which register locates the top of the call stack?|Calls save return information and returns retrieve it using the stack convention.
+Accumulator|Which 8085 register receives the result of ADD B?|A takes A + B. B is an operand and usually remains unchanged.
+Flag register|Where does an 8085 record zero, sign, parity, auxiliary carry and carry?|Status bits allow later conditional instructions to react to arithmetic results.
+@8085 instructions|Read the destination first in 8085 MOV instructions. M denotes the byte addressed by the HL pair and H after a numeral denotes hexadecimal.
+MVI A,32H|Which instruction loads the literal hexadecimal 32 into A?|Immediate data is encoded in the instruction itself.
+MOV A,M|Which instruction reads A from the location pointed to by HL?|Register-indirect addressing gets the memory address from a register pair.
+LDA 2032H|Which instruction reads A directly from address 2032H?|A direct load encodes the actual memory address as an operand.
+STA 2032H|Which instruction writes the accumulator byte to address 2032H?|A store transfers data from the processor into memory.
+#2.5 Memory and I/O interfaces
+@Interfaces|Parallel links move several bits on separate lines. Serial links send symbols in sequence. Timing may be shared or recovered from a frame.
+8255 PPI|Which programmable chip offers three 8-bit parallel I/O ports A, B and C?|Its CPU data bus is eight bits wide. Port C can also provide handshaking.
+UART|Which block converts parallel bytes into asynchronous serial frames with start and stop bits?|Endpoints agree on a baud rate without a continuous shared clock.
+RS-232|Which traditional serial standard specifies single-ended electrical signalling between terminal and communication equipment?|It describes the physical interface. Logic-level UART signals may require level conversion.
+DMA controller|Which unit can become bus master to move a buffer between a peripheral and RAM?|The CPU sets up address and count, then hardware performs transfers and can interrupt on completion.
+@Storage hierarchy|Fast small stores near the CPU reduce average access time. Think separately about speed and whether data survives loss of power.
+SRAM|Which volatile memory uses bistable cells without periodic refresh?|Fast flip-flop-like cells are commonly used for cache.
+DRAM|Which common main memory stores bits as leaking charge and needs refresh?|Dense capacitor cells make large working memories economical.
+EPROM|Which traditional programmable ROM is erased by ultraviolet illumination?|A quartz window allows light to erase stored charge before reprogramming.
+EEPROM|Which traditional nonvolatile ROM allows electrical rewriting of individual bytes?|Electrical erasure avoids removing the chip. Flash generally erases larger blocks.
+#2.6 Interrupt handling
+@Interrupt sequence|An event requests attention, the CPU saves return state, runs a handler and resumes. Distinguish how the request arrives from how the handler is located.
+Polling|Which strategy repeatedly reads device status in a software loop?|The processor spends cycles checking even when the device is idle.
+Interrupt vector|What identifies a handler entry point through a predefined address or table?|The processor uses the vector to find executable service code.
+ISR|What code actually handles an accepted interrupt and acknowledges the device?|An interrupt service routine preserves necessary context and returns control promptly.
+Interrupt mask|What control allows software to temporarily suppress selected ordinary interrupt requests?|A mask affects eligibility. It does not generally clear the underlying event.
+@8085 priority|Among the 8085 hardware requests, TRAP has highest priority, followed by RST 7.5, 6.5, 5.5 and finally INTR.
+TRAP|Which 8085 hardware interrupt is non-maskable and vectored to 0024H?|It requires an edge and a maintained level, and is reserved for urgent events.
+RST 7.5|Which maskable 8085 request is positive-edge triggered and latched at vector 003CH?|Its latch remembers a rising edge even after the pin falls.
+RST 6.5|Which level-sensitive 8085 input vectors to 0034H?|Its priority lies below RST 7.5 and above RST 5.5.
+INTR|Which 8085 input requires external hardware to supply an instruction on acknowledgement?|It is maskable, lowest in hardware priority and has no fixed internal vector.

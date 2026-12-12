@@ -1,0 +1,44 @@
+name: NEC • Android
+on:
+  push:
+    branches: [nec-android-preparation]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Validate study content, run Android tests and assemble
+        run: gradle --stacktrace --continue :app:testDebugUnitTest :app:assembleRelease :app:lintRelease
+      - name: Verify signed APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/Abhyas-NEC.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --verbose --print-certs dist/Abhyas-NEC.apk
+          cd dist && sha256sum Abhyas-NEC.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Abhyas-NEC-Android
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: validation
+          path: |
+            app/build/reports/
+            app/build/test-results/
+            app/build/coverage.md

@@ -1,0 +1,76 @@
+#3.1 C fundamentals
+@Tokens and control|A compiler breaks source into tokens such as identifiers, literals and operators. Conditions treat zero as false and nonzero as true.
+&&|Which C operator skips its right operand when the left one is zero and returns a logical result?|Logical AND short-circuits, so p && *p avoids dereferencing a null p.
+&|Which binary C operator preserves only bit positions set in both integer operands?|Bitwise AND combines individual bits. In unary position the symbol takes an address.
+==|Which C operator compares two integers for equality?|A comparison produces int 1 or 0 without assigning to either variable.
+=|Which C operator stores a right-hand value in a modifiable left operand?|An assignment expression also yields the stored value. Writing if(x=1) makes the condition true.
+@Calls and loops|Trace a function with a separate row for each call. For a loop, write the initialization, test and update in execution order.
+do … while|Which C loop runs its body once before the first condition check?|The test comes after the body, so even an initially false test permits one iteration.
+continue|Which statement skips the remaining loop body but still reaches the update of a for loop?|Control continues with the next iteration machinery of the nearest enclosing loop.
+Direct recursion|What occurs when a function calls itself by name?|Each call gets fresh automatic locals. A base case stops further calls.
+Indirect recursion|What describes f calling g and g calling f again?|The call cycle passes through another function. Trace both functions until a stopping case.
+@Arrays and I/O|A C string is a char sequence ending with a zero byte. A two-dimensional array stores whole rows consecutively.
+strlen(s)|For a valid C string s, what counts bytes before the first null terminator?|The terminator occupies space but is excluded from the length.
+sizeof s|For char s[20] declared in this block, what gives its full storage in bytes even if it holds only "a"?|Here s is an array. In a function parameter declared char s[] it would instead be adjusted to a pointer.
+fgets(s,20,stdin)|Which operation can retain spaces while reading at most 19 characters into a 20-byte array?|On success it terminates the string and keeps a newline if it fits.
+scanf("%19s",s)|Which bounded operation skips leading whitespace and reads a single word?|The width limits the characters before the added null byte. Check the return count.
+#3.2 C pointers, structures and files
+@Pointer expressions|If p points to an array element, p + 1 steps by one complete element. Dereference only positions inside a live object.
+&x|For int x and int *p pointing into a separate array, which expression obtains the address of x?|Unary address-of yields an int pointer suitable for passing x to a modifying function.
+*p|Which expression designates the integer currently pointed to by p?|Dereferencing accesses the object. Assigning through this expression changes the caller’s object.
+p + 1|Which expression computes the next element address without changing p?|Pointer arithmetic scales by the pointed-to type. One past the array may be formed but not dereferenced.
+(*p)++|Which expression increments the pointed-to integer while leaving the pointer fixed?|Parentheses force dereference first. By contrast *p++ advances the pointer.
+@Records and files|A structure groups simultaneous fields, a union overlays alternatives, and a file stream has a current position.
+struct|Which C construct gives each named record field separate storage?|Padding may be inserted. An array of records uses a[i].field and a record pointer uses p->field.
+union|Which C record type lets several members share starting storage?|Its size accommodates the largest member and alignment. Writing a new member can replace the old representation.
+fseek|Which function repositions a seekable binary stream relative to its start, current position or end?|For fixed-size records, a byte offset can select a record without reading all earlier records.
+fread|Which function transfers a requested number of binary objects from a stream into memory?|It advances the file position and returns the count of complete objects read. Check for a short read.
+#3.3 C++ classes and objects
+@Functions|A class defines a type. An object is one instance. Namespaces group names and scope resolution such as std:: selects one scope.
+Overloading|How can print(int) and print(double) share a name within a scope?|The compiler chooses by arguments. Return type alone cannot distinguish overloads.
+Default argument|What feature permits a two-parameter function to be called with one supplied value when the trailing parameter has an initializer?|The call uses the visible default for the missing argument.
+Reference parameter|What makes void inc(int& n) able to change the caller’s integer without explicit pointer syntax?|A reference aliases the original. A returned reference must likewise refer to an object that survives.
+Inline function|Which C++ function designation permits identical definitions in multiple translation units under the one-definition rules?|It permits header definitions under the rules. The optimizer independently decides whether to expand calls.
+@Member access|Each non-static member call has an implicit object. Access control and object lifetime answer different questions.
+private|Which access level is the default for members declared with the class keyword?|Only members and friends have direct access. A derived class alone gets no special access to private data.
+friend|Which declaration grants a named nonmember function or another class access to private details?|The grant is explicit and neither inherited nor automatically reciprocal.
+static data member|Which class field is shared across instances instead of duplicated inside each object?|It belongs to the class. A static function also lacks a this pointer.
+const member function|What kind of ordinary non-static method can a const instance call without discarding qualification?|A trailing const prevents ordinary writes through this to non-mutable data members.
+@Object lifetime|Initialization happens as an object comes into existence. Destruction cleans up live resources in reverse order.
+Default constructor|Which special function can initialize a class instance with no arguments?|A constructor with defaults for every parameter can also serve this role.
+Copy constructor|Which special function normally accepts const T& to initialize a new T from another T?|This initializes a fresh object. Assignment changes an existing one.
+Destructor|Which member named ~T runs when a local T leaves scope normally?|It can release resources automatically. Destruction is central to RAII.
+delete[]|Which operation matches a successful ordinary new T[n] allocation?|Array deletion destroys the elements and releases their storage. Scalar delete mismatches this allocation.
+#3.4 Overloading and inheritance
+@Inheritance shapes|Draw arrows from a derived class to its direct bases. Base construction precedes derived construction and destruction reverses the order.
+Single inheritance|Which simplest shape has B derived directly from A with no other classes?|Each derived object contains one direct base subobject here.
+Multiple inheritance|Which general feature lets C directly derive from two unrelated classes A and B?|Multiple direct bases combine roles and can introduce ambiguous names.
+Multilevel inheritance|Which chain has C derived from B and B derived from A with no branching?|Construction proceeds A, B, C and destruction proceeds C, B, A.
+Virtual inheritance|What C++ mechanism shares one common base subobject along both paths of a diamond?|Both intermediate paths must virtually inherit that base. The most derived constructor initializes it.
+@Custom operations|C++ allows user-defined meanings for existing operators on class operands. Precedence and operand counts stay fixed.
+Unary operator overload|What kind of overload is Vec Vec::operator-() const with no explicit arguments?|The implicit object supplies the sole operand for negation.
+Binary operator overload|What kind of overload is Vec Vec::operator+(const Vec&) const?|The implicit object is the left operand and the argument is the right.
+Conversion operator|What is operator double() const inside class Length?|The target type is in the function name. This converts a Length to double.
+Converting constructor|What role does a non-explicit Length(double) play in Length L = 2.0?|It creates a class instance from the source number. Mark it explicit to restrict implicit use.
+#3.5 Polymorphism and streams
+@Dynamic binding|With a base pointer or reference, a virtual call normally uses the actual object’s final override. A nonvirtual call follows the static type.
+virtual|Which keyword on a new base member starts dynamic dispatch?|A matching derived override stays virtual even if the keyword is omitted there.
+override|Which specifier makes the compiler reject a derived method that fails to match a virtual base method?|It catches subtle parameter or const mismatches.
+final|Which method specifier disallows any further overriding in descendants?|On a class it instead prohibits further derivation.
+= 0|What suffix makes an ordinary virtual member pure in its class declaration?|A remaining pure virtual function makes a class abstract, so direct instantiation is disallowed.
+@Streams|Input streams read and output streams write. File streams attach these operations to files. Check stream state after an attempted read.
+ifstream|Which standard file stream class is intended for input only?|It derives from an input stream and supports formatted extraction and unformatted read.
+ofstream|Which standard file stream class is intended for output only?|It supports insertion and write. Closing flushes buffered output, so check for output errors.
+setw|Which manipulator sets the field width for the next typical formatted insertion?|Width usually resets after a formatted value. Flags such as fixed normally persist.
+fail()|Which stream query reports failbit or badbit after an attempted numeric extraction?|A malformed number can set failbit. Clear the state and handle the offending input before retrying.
+#3.6 Templates, STL and exceptions
+@Generic programming|Templates describe families parameterized by types or values. Standard library algorithms operate on ranges through iterators.
+Function template|What does template<class T> T twice(T x) define when followed by a body?|Calls can deduce T. Overload resolution can consider templates and ordinary functions together.
+Class template|Which feature lets Box<int> and Box<double> be distinct types from one definition?|An out-of-class member definition normally repeats the template parameters and qualifies Box<T>.
+Iterator|Which object denotes a position used to traverse a container range?|The end iterator marks one past the range. Never dereference it.
+std::sort|Which library algorithm orders a random-access range in place?|Pass begin and end iterators. A vector supplies random access while a linked list uses its own member sort.
+@Exception flow|A throw transfers control to the first matching handler. Automatic objects in exited scopes are destroyed during normal unwinding toward a handler.
+throw;|Inside an active handler, what propagates the original exception while retaining its dynamic type?|A bare rethrow preserves the current exception object. Throwing a copied base value can slice it.
+catch (...)|Which handler matches any C++ exception and must come after typed handlers?|It is a fallback. Place specific derived exceptions before general base handlers.
+noexcept|Which modern function specification promises no exception escapes when its condition is true?|An exception escaping that boundary causes termination. Earlier dynamic type lists are obsolete.
+std::terminate|What is invoked when no matching C++ exception handler can be found?|Normal execution cannot resume. The default termination handler aborts the program.

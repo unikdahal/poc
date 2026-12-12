@@ -1,0 +1,71 @@
+#1.1 Circuits and materials
+@Quantities|Imagine water in a pipe. Voltage drives charge, current counts its flow and resistance opposes it. An energy bill adds up power over time.
+Voltage|A meter across two terminals reports joules per coulomb. What does it measure?|Potential difference measures work per unit charge. Connect a voltmeter in parallel.
+Current|Which quantity counts coulombs crossing a section of wire each second?|One ampere is one coulomb per second. A series ammeter carries the branch flow.
+Power|Which quantity can be found from the product of DC terminal voltage and current?|Watts measure the rate of energy transfer. P = VI = I²R in a resistor.
+Energy|A household meter records kilowatt-hours. Which physical quantity accumulates?|Multiply constant power by elapsed time. One kWh is 3.6 million joules.
+@Circuit tests|Pick a test before classifying a device. Reversing terminals tests direction dependence. Scaling the input tests proportionality.
+Linear element|Which classification follows from additivity and proportional scaling together?|An ideal fixed resistor follows V = IR even as I changes.
+Unilateral element|Which term describes a component whose behaviour depends on the direction of current?|A diode conducts much more readily in one direction.
+Passive element|Which class can only store or dissipate supplied energy, starting unenergized?|An inductor can return stored energy but cannot supply net energy indefinitely.
+Active source|Which description fits an ideal battery continually delivering energy to a load?|The battery converts chemical energy into electrical work.
+@Circuit laws|A node joins wires at a common potential. A loop returns to where it started. Series elements share current and parallel branches share voltage.
+Kirchhoff current law|At a junction 5 A enters and 2 A leaves one branch. What principle gives 3 A in the other exit?|Charge conservation requires the incoming and outgoing totals to balance.
+Kirchhoff voltage law|Which law makes the signed rises and drops around a lumped circuit loop sum to zero?|Returning to the same node gives zero net potential change in a DC circuit.
+Ohm law|For a fixed-temperature wire, what relation makes current double when voltage doubles?|V = IR with fixed resistance. Conductors offer little resistance and insulators much more.
+Star–delta conversion|Which technique replaces a three-arm junction with a triangle while preserving terminal behaviour?|For three equal arms R the triangle sides are 3R. In reverse, divide each equal side by three.
+#1.2 Network theorems and AC
+@Equivalent networks|Look into the two load terminals after removing the load. Linear networks can be summarized by one source and a resistance.
+Thévenin equivalent|Which model uses open-circuit voltage and a series resistance?|Find V with the load removed. For R, short independent ideal voltage sources and open independent current sources. Keep dependent sources active.
+Norton equivalent|Which model places a short-circuit current source in parallel with a resistance?|The resistance equals the Thévenin resistance and Iₙ = Vₜₕ/Rₜₕ for nonzero Rₜₕ.
+Superposition|How can a linear response be calculated one independent source at a time?|Sum signed voltages or currents. Power contains a square so separately calculated powers cannot generally be added.
+Maximum power transfer|Which theorem sets a resistive load equal to the positive source resistance to optimize watts delivered?|P = Vₜₕ²Rₗ/(Rₜₕ + Rₗ)² peaks at equality. At this point half the power is lost internally.
+@Reactance|A capacitor stores electric field energy and an inductor stores magnetic field energy. Their opposing phase effects can cancel.
+Pure inductor|Whose current lags its sinusoidal voltage by a quarter cycle?|V = L di/dt. Increasing frequency increases opposition Xₗ = 2πfL.
+Pure capacitor|Whose current leads its sinusoidal voltage by a quarter cycle?|I = C dv/dt. Opposition Xc = 1/(2πfC) decreases with frequency.
+Series resonance|Which LC arrangement gives minimum input impedance at the cancellation frequency in a series RLC circuit?|Opposite reactances cancel at f = 1/(2π√LC), so only R limits current.
+Parallel resonance|Which ideal LC arrangement draws zero net source current at its resonant frequency for a fixed AC voltage?|Branch currents cancel at the input, giving ideally infinite impedance.
+#1.3 AC generation and three phases
+@Waveforms|A coil rotating in a uniform magnetic field sees changing flux linkage. Its induced voltage is sinusoidal, e = Eₘ sin(2πft) for a suitable time origin.
+Peak|Which sine-wave magnitude equals half its peak-to-peak swing about zero?|The crest is the greatest absolute instantaneous value.
+RMS|Which voltage rating directly predicts the same heating as a DC supply in a fixed resistor?|Square, average and take the square root. For a sine divide its peak by √2.
+Signed full-cycle mean|Which measure vanishes for a nonzero sine wave centred on zero?|The negative half cancels the positive half when signs are retained.
+Rectified mean|Which measure gives 2Eₘ/π for a sinusoidal voltage?|Take absolute values first, so both half cycles contribute positively.
+@Power triangle|Think of the current component aligned with voltage as doing useful work. The perpendicular component exchanges energy with reactive elements.
+Active power|What equals VᵣₘₛIᵣₘₛ cos φ under sinusoidal conditions?|P in watts is the average rate of work or heat.
+Reactive power|What uses the sine of the phase angle and is expressed in var?|Q measures oscillating energy exchange. An ideal reactive load consumes no average power.
+Apparent power|Which single-phase power rating in VA multiplies the two RMS magnitudes directly?|S = VI. The right triangle gives S² = P² + Q² for sinusoids.
+Power factor|Which dimensionless ratio reaches unity for a purely resistive load?|P/S = cos φ for sinusoids. In balanced three-phase service P = √3 Vline Iline cos φ.
+#1.4 Diodes, transistors and CMOS
+@Devices|Start with the terminals. A diode has two. A bipolar transistor has emitter, base and collector. A MOSFET controls a channel through an insulated gate.
+PN diode|Which two-terminal junction is normally used for one-way rectification?|Forward bias lowers the junction barrier. A silicon forward drop of 0.7 V is an approximation, not a constant.
+BJT|Which device has a forward-active relation I꜀ ≈ βIᵦ?|A small base current accompanies a larger collector current. Bias sets the operating point.
+Enhancement NMOS|Which device forms an electron channel when gate-to-source voltage exceeds a positive threshold?|An electric field induces conduction. The insulated gate takes little steady current.
+CMOS inverter|Which circuit pairs complementary pull-up and pull-down transistors to invert a bit?|A low input enables PMOS and a high input enables NMOS. Static power is low because one path is normally off.
+@Transistor models|Bias establishes a DC operating point. A small AC variation nearby can be approximated by a tangent to the device curve.
+Common emitter|Which BJT stage takes base input and collector output with a shared emitter?|More base drive increases collector current and drops collector voltage across its resistor, inverting the signal.
+Common collector|Which BJT buffer is also called an emitter follower?|Emitter voltage tracks base voltage with gain near one and low output resistance.
+Common base|Which BJT stage takes emitter input and collector output with a shared base?|Input resistance is low and current gain α is slightly below one.
+Large-signal model|Which description is needed to follow a transistor from cutoff through active operation into saturation?|A tangent approximation near one bias point misses large nonlinear changes.
+#1.5 Oscillators and waveform generation
+@Oscillation|Positive feedback reinforces a signal returning in phase. For sustained sinusoidal oscillations the loop magnitude settles to one with net phase 0° modulo 360°.
+RC phase shift|Which sine generator uses cascaded resistor-capacitor sections to complement an inverting stage?|Three sections can supply another 180°. RC networks are useful at audio frequencies.
+Colpitts|Which LC oscillator samples feedback with a capacitive divider?|Two series capacitors set the effective tank capacitance alongside an inductor.
+Hartley|Which LC oscillator obtains feedback from a tapped coil or two inductors?|The inductive divider distinguishes it from the capacitive Colpitts arrangement.
+Quartz crystal|Which frequency reference exploits mechanical resonance through the piezoelectric effect?|High Q gives a narrow resonance and helps stabilize clock frequency.
+@Wave shaping|An amplifier with positive feedback can act like a switch. Charging a capacitor steadily creates a ramp between switching thresholds.
+Integrator|Which ideal op-amp block converts a symmetric zero-mean square wave to a triangular wave?|A constant input produces constant output slope −Vin/(RC).
+Differentiator|Which block gives narrow opposite-polarity pulses at the two edges of a square input?|It responds to rate of change, so flat portions give nearly zero output.
+Schmitt trigger|Which block uses two switching thresholds to clean a noisy slow input?|Positive feedback creates hysteresis so small fluctuations do not repeatedly toggle the output.
+Astable multivibrator|Which circuit has no stable state and repeatedly switches without external triggers?|A timing network drives autonomous transitions, commonly yielding a rectangular wave.
+#1.6 Amplifiers and op-amps
+@Output stages|Classify a transistor by how much of a full sine cycle it conducts. Bias trades idle power for a smoother handover.
+Class A|Which class conducts for all 360° in normal linear operation?|Continuous bias avoids crossover at the cost of standing dissipation.
+Class B|Which ideal class conducts for exactly 180° per device?|Push-pull devices alternate halves. Ideal sinusoidal efficiency reaches π/4, about 78.5%. A transformer can combine opposite halves.
+Class AB|Which class deliberately makes complementary devices overlap slightly near zero?|A bias between the bases maintains small idle current, reducing crossover distortion. Power transistors need thermal management.
+Class C|Which output class conducts for less than half a cycle and commonly drives a tuned load?|Short current pulses excite a resonant tank which selects the desired frequency.
+@Op-amp decisions|With strong negative feedback and unsaturated output an ideal op-amp holds its inputs at nearly equal voltages while drawing negligible input current.
+Inverting amplifier|Which stage uses a grounded positive input and a resistor-fed negative input for gain −Rf/Rin?|The summing node is at virtual ground. Input current must flow through the feedback resistor.
+Non-inverting amplifier|Which stage applies signal to the positive input and uses a feedback divider for gain 1 + Rf/Rg?|The divider makes the negative input follow a fraction of the output.
+Voltage follower|Which unity-gain buffer connects output directly to the negative terminal?|Negative feedback makes output track input while isolating the source from the load.
+Open-loop comparator|Which configuration drives toward a supply limit according to the sign of the input difference?|Without linear negative feedback even a tiny differential voltage can saturate the output.

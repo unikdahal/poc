@@ -1,0 +1,76 @@
+#8.1 Processes and requirements
+@Life cycles|Choose a process by uncertainty, cost of change and need for evidence. Iterative development revisits work and incremental development delivers usable slices.
+Agile|A team releases small increments and reprioritizes a backlog with customers every fortnight. Which approach fits?|Frequent feedback helps when needs change. Iteration alone need not include customer-driven reprioritization.
+V-model|Which model explicitly pairs specification and design stages with corresponding test levels?|Plan acceptance tests from requirements and unit tests from detailed design before implementation.
+Prototyping|Users cannot explain a new workflow until they try a disposable screen mock-up. What approach addresses this uncertainty?|An early working representation uncovers assumptions. A throwaway prototype need not become production code.
+Big Bang model|Which informal model starts building with minimal structured planning and uncertain outcomes?|Little up-front structure can suit a tiny experiment but makes large commitments risky.
+@Requirements|Elicit needs through interviews and observation, analyze conflicts, document measurable statements, then validate them with stakeholders and track changes.
+Functional requirement|Which category describes the ability to issue a receipt after payment?|It specifies an observable capability. User needs can be refined into detailed system behaviour.
+Performance requirement|Which category requires 95% of searches to finish within two seconds at a specified load?|This measurable quality constraint is nonfunctional. Include load and percentile so it is testable.
+Interface specification|Which document defines a partner endpoint’s fields, types and error codes?|It describes a boundary contract, including exchange formats and protocols.
+Traceability matrix|What links requirements to their origin, design components and verification cases for impact analysis?|Follow the links when a requirement changes to find affected artifacts and missing tests.
+#8.2 Software design
+@Modularity|A design allocates responsibilities and defines interfaces. Keep related work together and minimize how much one module must know about another.
+High cohesion|A module contains only closely related invoice calculations. Which property is strong?|Cohesion measures relatedness within a module. One reason to change helps maintenance.
+Low coupling|Replacing the database requires changes only in an adapter behind a stable contract. What property is illustrated?|Few dependencies cross module boundaries, limiting change propagation.
+Information hiding|What design rule keeps a volatile representation inaccessible behind operations?|Clients rely on observable behaviour instead of internal choices.
+Reference architecture|What reusable high-level organization outlines common components and relationships for a whole application domain?|It guides concrete system designs without prescribing every deployment detail.
+@Architecture|Follow where data lives and who initiates work. Processor placement concerns deployment while control style concerns execution.
+Client–server|Which organization has clients requesting services from designated providers over a network?|A service boundary can support many clients. Server capacity and availability matter.
+Pipe and filter|Which style sends each transformation’s output stream into the next independent stage?|A compiler pipeline can separate scanning, parsing and later transformations.
+Event driven|Which control style activates handlers when external events arrive instead of following one fixed call sequence?|A dispatcher decouples producers from consumers. Real-time designs still need bounded response.
+Component-based design|What approach assembles replaceable units through explicit provided and required interfaces?|Components can be deployed on multiple processors or wrapped as remote objects. Across organizations the contracts must be agreed.
+#8.3 Testing, estimates and quality
+@Test levels|Identify the boundary under test and who judges success. A test case needs preconditions, inputs and expected outputs.
+Unit testing|A developer checks one price calculation with a fake tax service. Which level isolates the smallest behaviour?|Substituting dependencies localizes faults to the unit under test.
+Integration testing|Two separately working modules disagree on the date format of a message. Which level targets this fault?|Interaction tests expose mismatched assumptions across interfaces.
+System testing|A test exercises the complete integrated application against its system specification. Which level is this?|It examines end-to-end functional and quality requirements of the whole system.
+Acceptance testing|Business representatives run agreed scenarios to decide whether to take delivery. What level is this?|Users or customers judge fitness against acceptance criteria.
+@Test design|Black-box tests use specifications. White-box tests use internal structure. Automation makes frequent checks economical but still needs a correct oracle.
+Boundary value analysis|Which approach chooses 17, 18 and 19 around a minimum permitted age of 18?|Off-by-one errors cluster at transitions between valid and invalid partitions.
+Equivalence partitioning|Which technique groups inputs expected to behave alike and selects a representative from each group?|A representative reduces redundancy. Include invalid classes as well.
+Branch coverage|Which metric measures the fraction of decision outcomes exercised?|Executing every statement may still miss a false outcome. Even complete branch coverage cannot prove correctness.
+Regression testing|Which activity reruns existing checks after a fix to find broken earlier behaviour?|Retesting confirms the specific fix while regression checks side effects elsewhere.
+@Planning and assurance|Estimate effort separately from calendar duration. Quality assurance plans define standards, reviews, metrics and responsibilities across the process.
+COCOMO|Which algorithmic model estimates effort using software size and calibrated cost drivers?|A basic form is a × KLOCᵇ person-months. Average staff is effort divided by duration.
+Formal technical review|What structured peer activity examines a work product for defects before execution?|An inspection uses roles and checklists. Mathematical proof is a different formal approach.
+Statistical SQA|Which approach classifies defect counts to prioritize frequent causes using Pareto analysis?|Aggregate defect data helps target process changes. Normalize rates when comparing different-sized products.
+CMMI|Which improvement framework describes process maturity and capability levels?|It supports organizational improvement. ISO 9001 instead specifies quality management system requirements.
+@Configuration management|Define controlled items and baselines. CASE tools automate engineering work such as diagramming, version comparison and traceability.
+Baseline|What approved snapshot becomes the reference for subsequent controlled changes?|It identifies agreed artifact versions so later differences can be audited.
+Change control|Which activity evaluates impact and authorizes or rejects proposed modifications?|A change request records rationale, cost, risk and decision.
+Version control|Which mechanism tracks revisions, branches and merges of source files?|History identifies who changed a file and enables reconstruction of an earlier revision.
+Release management|Which activity packages approved builds with dependencies and notes for distribution?|A release identifies exactly which revisions were shipped to users.
+#8.4 Object-oriented analysis
+@Domain analysis|Model the problem before choosing classes in code. Identify external roles, goals, domain concepts, attributes and links from requirements.
+Actor|In a UML use case, what represents an external role such as an applicant or payment gateway?|It is outside the system boundary. One person can play several roles.
+Use case|What describes a goal such as registering for an examination through a sequence of interactions?|The main success path and alternatives capture observable behaviour from the actor’s perspective.
+Attribute|How should an exam date be represented when it has only value semantics on an Exam concept?|It is a descriptive property. A concept with independent identity may instead merit a separate class.
+Association|What expresses that a Student enrols in a Course in a conceptual model?|It connects concepts. Multiplicities constrain how many instances can participate.
+@Behaviour models|UML offers several perspectives. Ask whether the unknown is a user goal, time order, a state transition or a flow of activities.
+Use case diagram|Which diagram summarizes actor goals and the system boundary?|It shows externally visible services without detailing their implementation.
+Sequence diagram|Which diagram places participants across the top and orders messages downward on lifelines?|Vertical order shows a scenario. A system sequence diagram can treat the system as one black box.
+State machine diagram|Which diagram shows an application moving from draft to submitted on an event?|States, guarded transitions and actions capture lifecycle behaviour of one entity.
+Activity diagram|Which diagram uses decisions, forks and joins to represent workflow and parallel actions?|Control tokens model sequencing and concurrency across responsibilities.
+#8.5 Object-oriented design
+@Class relationships|Design turns domain concepts into software responsibilities. Read the end symbols and multiplicities on UML links before choosing code.
+Generalization|What relationship uses a solid line with a hollow triangle pointing to a more general classifier?|A subtype specializes its parent and should honour its behavioural contract.
+Composition|What relationship uses a filled diamond at the owning whole and gives a part at most one composite owner at a time?|The owner manages part lifetime. Parts still attached when it is destroyed are destroyed with it.
+Shared aggregation|Which UML whole-part notation has a hollow diamond with weak ownership semantics?|Shared aggregation does not impose the strong lifetime rule of composition.
+Dependency|What does a dashed open arrow between classes indicate when one merely uses the other as a temporary parameter?|A supplier change may affect the client even without a persistent field.
+@Assigning behaviour|Elaborate a use-case step into cooperating objects. In communication diagrams, formerly collaboration diagrams, numbered messages indicate order.
+Information Expert|Which responsibility principle puts total calculation on an order that knows all its lines?|Put behaviour near the needed data to reduce unnecessary knowledge transfer.
+Controller|Which pattern receives a system event and coordinates the use case without doing every domain calculation itself?|It separates interface handling from application coordination.
+Strategy|Which pattern encapsulates interchangeable algorithms such as different discount policies behind one contract?|The context delegates to a selected policy object, avoiding a growing conditional.
+Observer|Which pattern lets several views subscribe to changes in a model?|The subject notifies registered dependents through a common interface.
+#8.6 Mapping designs to code
+@Implementation|Read a class rectangle as name, attributes and operations. For a message from A to B, B needs a suitable method and A needs visibility of B.
+Instance field|Where does a persistent per-object attribute such as each account’s balance normally map?|Each instance carries its own state. A static field would share a value across accounts.
+Collection of references|How can a navigable association from one Order to zero or more existing Line objects be represented in code?|A list or set holds the many end. Choose ordering and uniqueness to match the model.
+Receiver method|What code element should implement a validate() message delivered to a Form object?|The receiving class supplies the operation. Update the class definition when new messages are discovered.
+Constructor injection|What technique supplies a required repository through a service’s initialization parameters?|The service can retain the reference as attribute visibility while depending on an interface.
+@Failure paths|Specify what callers can rely on when an operation fails. Preserve useful context and avoid partial updates.
+Precondition|What must the caller establish before an operation is invoked under a contract?|For example, a withdrawal amount must be positive before processing starts.
+Postcondition|What states the promised result after an operation succeeds?|A successful withdrawal reduces the balance by the specified amount.
+Class invariant|What property must hold across all externally observable stable states of valid objects?|Constructors establish it and public operations preserve it, including documented error paths.
+Exception translation|What technique wraps a storage exception as a domain error while preserving the original cause?|Callers handle a meaningful abstraction and diagnostic details remain available for investigation.

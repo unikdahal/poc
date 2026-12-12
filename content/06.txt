@@ -1,0 +1,66 @@
+#6.1 Finite automata and regular languages
+@Models|A state summarizes everything about the past that matters for future inputs. A finite automaton has a fixed number of these summaries.
+DFA|Which standard recognizer requires exactly one transition per state and alphabet symbol, with no empty moves?|The transition function maps each pair to one state. A missing transition can be completed with a dead state.
+NFA|Which finite recognizer can branch into several states on one symbol and accepts if any complete path succeeds?|Subset construction represents all possible current states as one deterministic state. Both recognize exactly regular languages.
+Regular expression|Which classical notation builds languages using union, concatenation and Kleene star?|Star allows zero or more copies. These operations characterize finite-state languages.
+Regular pumping lemma|Which necessary condition requires a short nonempty part of every sufficiently long regular-language word to be repeatable?|A repeated state creates a loop. To disprove regularity defeat every allowed split of a chosen long word.
+@Minimization|Start at the initial state and follow possible paths. To merge reachable states, test whether any future suffix can make just one of the pair accept.
+Unreachable state|What can be removed immediately because no input from the start ever visits it?|Removing an inaccessible state cannot affect accepted strings.
+Equivalent states|What do we call two states accepting exactly the same set of continuations?|No suffix distinguishes them. Merge them in a minimal DFA.
+Distinguishing suffix|What witness shows that two states must remain separate in a minimal DFA?|Reading this string from the pair ends in one accepting and one nonaccepting state.
+Trap state|What is a nonaccepting state whose every symbol transition returns to itself?|Once entered it cannot lead to acceptance. A reachable trap may be needed in a complete DFA.
+#6.2 Grammars and pushdown automata
+@Productions|A context-free rule replaces one nonterminal with a string of terminals and nonterminals. Begin at S and expand until only terminals remain.
+Chomsky normal form|Which normal form primarily restricts productions to A → BC or A → a?|A binary tree results. A special start rule for the empty word may be allowed.
+Greibach normal form|Which normal form begins each nonempty production with a terminal followed by zero or more variables?|Each leftmost production consumes one terminal, apart from an allowed empty-word exception.
+BNF|Which grammar notation uses angle-bracket names and a definition symbol such as ::= ?|Backus–Naur form writes syntax rules. It does not impose a particular normal form.
+Ambiguous grammar|How is a grammar classified when one word has two distinct parse trees?|Two different leftmost derivations also witness ambiguity. A leftmost and rightmost traversal of one tree do not.
+@Parsing and memory|A stack supports nested structure. Push when opening a group and pop when closing. Unbounded nesting needs more than fixed finite state.
+Pushdown automaton|Which nondeterministic machine with a single stack characterizes the context-free languages?|An NPDA can simulate grammar expansion. Deterministic PDAs recognize a smaller class.
+Top-down parsing|Which strategy builds the parse from the start symbol toward the token sequence?|A predictive parser commonly builds a leftmost derivation, expanding the leftmost variable first.
+Bottom-up parsing|Which strategy reduces token substrings into grammar variables until reaching the start symbol?|Shift-reduce parsing reconstructs a rightmost derivation in reverse.
+CFL pumping lemma|What necessary condition pumps two portions together in a decomposition uvxyz?|Words uvⁱxyⁱz must remain in the language for all i ≥ 0 under a suitable bounded split. CFLs are closed under union but not general intersection.
+#6.3 Turing machines and complexity
+@Computation|A Turing machine can read, write and move on unbounded tape. A configuration includes the state, tape contents and head position.
+Recognizer|Which role requires acceptance on members but permits an infinite loop on nonmembers, without requiring a decision?|The language consists exactly of accepted strings. A recognizer may fail to halt elsewhere.
+Decider|What stronger role requires a correct yes or no and halting on every input?|All decidable languages are recognizable. General halting is undecidable.
+Enumerator|What produces the strings of a language as output instead of testing a supplied candidate?|It may print in arbitrary order with repeats. Enumerable languages are recognizable.
+Universal machine|Which machine interprets the encoding of another machine together with its input?|It simulates the encoded program. Multiple tracks or tapes change organization without increasing computability.
+@Limits|Separate what can be computed from how many steps or cells it costs. A machine computing a function may leave its result on the tape.
+Church–Turing thesis|What proposition identifies effectively calculable functions with Turing-computable functions?|It connects an informal idea to a formal model and is not a theorem about two formal systems.
+Mapping reduction|What turns x into f(x) so that x belongs to A exactly when f(x) belongs to B?|A solver for B would solve A. Reducing a known hard A to B is the useful direction for proving B hard.
+Time complexity|Which resource counts worst-case computation steps as a function of input length?|Exponential growth can make a decidable task impractical. Polynomial time defines P for deterministic decision algorithms.
+Space complexity|Which resource counts the amount of working storage visited as input size grows?|Tape cells can be reused. A computation may take many steps in little space.
+#6.4 Graphics systems
+@Displays|A raster image samples a scene on a grid. A display pipeline transforms geometry, generates fragments and stores colour values for presentation.
+Frame buffer|Which memory holds pixel values for a displayed image?|For an uncompressed single buffer multiply pixel count by bits per pixel and divide by eight for bytes.
+Raster scan|Which traditional display method sweeps successive horizontal lines across a fixed grid?|The refresh controller reads pixel values in screen order.
+Vector display|Which traditional display steers a beam along the actual line segments of a drawing?|A display list specifies strokes. Dense scenes take more drawing work.
+GPU|Which processor specializes in highly parallel vertex and fragment calculations?|It can transform coordinates and shade many samples concurrently, reducing CPU workload.
+@Graphics workflow|Separate input devices, software interfaces and output devices. A graphics standard lets programs describe operations independently of a particular device.
+Digitizing tablet|Which input device maps stylus position on a surface into drawing coordinates?|It captures locations and may also report pressure.
+Plotter|Which traditional hard-copy device drives a pen along drawing paths?|It produces physical line work from geometric instructions.
+OpenGL|Which cross-platform graphics API exposes resources such as shaders, buffers and textures?|It specifies a rendering interface implemented by drivers.
+GKS|Which early ISO standardized two-dimensional graphics interface is the Graphical Kernel System?|It provides device-independent primitives such as polylines and text.
+#6.5 2D transformations and clipping
+@Geometry|Write a 2D point as the column (x,y,1). Homogeneous matrices include translation and a product AB applies B first.
+Translation|Which operation adds the same displacement to both endpoints of a segment?|Adding (tx,ty) preserves length, direction and relative position.
+Rotation|Which proper rigid transform about the origin maps (x,y) to (−y,x)?|A positive quarter turn in a y-up plane moves the positive x-axis to positive y.
+Reflection|Which rigid transform across the x-axis maps (x,y) to (x,−y)?|A mirror reverses orientation while preserving length.
+Horizontal shear|Which operation maps (x,y) to (x + ky,y)?|Rows slide by amounts proportional to height. Parallel lines remain parallel, but angles generally change.
+@Viewing|Choose a window in world coordinates, discard invisible geometry and map the visible region to a screen viewport.
+Cohen–Sutherland|Which line clipping method uses four-bit region codes and bitwise tests?|OR zero means both endpoints inside. Nonzero AND means a shared outside half-plane, so reject.
+Liang–Barsky|Which line clipping method narrows the valid parameter interval of P(t) = P₀ + tD?|Each window inequality updates an entering or leaving bound. Reject when entry exceeds exit.
+Viewport mapping|What operation linearly maps world-window limits to a selected rectangle of pixels?|Normalize by window width, multiply by viewport width and add its origin. Screen y may need reversal.
+Nonuniform scaling|Which operation multiplies x and y by different factors relative to the origin?|Unequal factors can map circles to ellipses. Translate a fixed point to the origin before scaling about it.
+#6.6 3D transformations and projection
+@Projection|Viewing converts world points into camera coordinates. Projection then maps depth onto a plane. Parallel projectors share direction while perspective rays meet at an eye.
+Orthographic|Which parallel projection sends rays perpendicular to the image plane?|Projecting along z onto the xy plane discards z without changing x or y.
+Oblique|Which parallel projection uses rays inclined to the image plane?|Depth contributes an offset on the image while projectors stay parallel.
+Perspective|Which projection causes equally sized distant objects to appear smaller?|For a camera looking along positive z, projected x = fx/z. Division by depth creates foreshortening.
+View transformation|What changes world coordinates into the camera’s local coordinate frame before projection?|It applies the inverse camera pose so the eye becomes the reference.
+@3D matrices|Represent a point by (x,y,z,1) and a direction by (x,y,z,0). The last coordinate makes translations affect points only.
+Z-axis rotation|Which right-handed operation sends (1,0,0) to (0,1,0) while keeping z fixed and preserving orientation?|A +90° rotation about z acts like the familiar 2D quarter turn on x and y.
+Reflection in xy|Which operation maps every point to (x,y,−z)?|The xy plane stays fixed and handedness reverses.
+Uniform scaling|Which origin-centred operation triples all three coordinates?|A common factor three multiplies lengths by three, areas by nine and volumes by 27.
+X shear by depth|Which operation adds kz to x while leaving y and z unchanged?|The offset depends on depth. A translation would add the same amount to every x.

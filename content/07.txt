@@ -1,0 +1,106 @@
+#7.1 Lists, stacks and trees
+@Abstract types|An abstract data type specifies allowed operations. An array or linked structure supplies an implementation. Time measures work and space measures storage.
+Stack|Which structure removes the most recently inserted item first?|Last in, first out models nesting. For postfix evaluation pop the right operand before the left.
+Queue|Which structure removes items in insertion order?|First in, first out uses a rear for enqueue and a front for dequeue.
+Dynamic array|Which contiguous list supports constant-time indexing but may copy its elements when it grows?|A known base and fixed stride permit address calculation. Geometric growth makes end insertion amortized constant time.
+Singly linked list|Which linear representation stores a next pointer per node without a back link?|Given the predecessor, splice by changing links. Finding the predecessor from the head can be linear.
+@Tree traversal|Depth is edge distance from the root. Height is the longest downward edge path to a leaf. Each recursive traversal chooses when to visit the parent.
+Preorder|Which traversal visits parent, left subtree, right subtree?|Visiting a node before its children suits copying a hierarchy.
+Inorder|Which traversal lists distinct binary search tree keys in increasing order?|Left subtree, root, right subtree follows the search ordering.
+Postorder|Which traversal processes left and right children before their parent?|Children disappear first when deleting a tree. Expression trees give postfix notation this way.
+Level order|Which traversal visits all nodes of depth d before those of depth d + 1?|A queue holds the frontier, making this breadth-first traversal.
+@Bounds and balance|Use upper bounds to limit growth, lower bounds for unavoidable work, and tight bounds when both match. Bounds concern functions, not automatically best or worst cases.
+Big O|Which conventional symbol states an asymptotic upper bound alone?|Beyond a threshold f(n) ≤ c g(n) for some positive c and nonnegative functions.
+Big Ω|Which conventional symbol states an asymptotic lower bound alone?|Eventually f(n) ≥ c g(n) for a positive c.
+Big Θ|Which conventional symbol requires both upper and lower bounds of the same order?|Constant multiples sandwich growth. For example 3n + 8 grows as Θ(n).
+AVL invariant|What limits the absolute height difference of every node’s two subtrees to one?|Rotations restore balance after insert or delete and preserve BST ordering, keeping search logarithmic.
+@Pointer updates|Draw nodes as boxes before changing links. Save the remaining chain before overwriting the only pointer to it.
+Circular doubly linked list|In which nonempty representation does the head’s previous link point directly to the tail and vice versa?|The two ends connect in both directions. Stop after returning to the start.
+Head insertion|Which singly linked operation sets new.next = head, then head = new?|The old first node becomes second. This also works for a null head.
+Bypass deletion|How can a known node after p be removed from a singly linked chain in constant time?|Save the victim, set p.next to victim.next and reclaim storage when appropriate.
+Inorder successor|What is the smallest key in the right subtree used to replace a two-child BST node?|Follow the right child once, then go left as far as possible. Remove the replacement from its old position.
+#7.2 Sorting, search and graphs
+@Comparison sorts|Track what is guaranteed after each pass. A stable sort preserves the order of equal keys.
+Insertion sort|Which algorithm slides larger entries right to insert the next key into a sorted prefix?|On already sorted input it does linear comparisons. Reverse order causes quadratic shifts.
+Selection sort|What repeatedly finds the minimum remaining item and swaps it into the next position?|Ordinary selection scans the suffix even on sorted input, using quadratic comparisons but few swaps.
+Bubble sort|Which exchange method repeatedly swaps adjacent out-of-order pairs along a pass?|One extreme value reaches the end each full forward pass. An early exit can exploit a sorted pass.
+Merge sort|Which divide-and-conquer sort combines sorted halves by comparing their front items?|Standard merge sort does Θ(n log n) work and suits external runs too large for RAM.
+@Search strategies|Choose based on access patterns. An ordered array enables halving. A hash table maps a key to a bucket. A priority queue exposes an extreme key.
+Binary search|Which algorithm repeatedly discards half of a sorted array?|Compare against the midpoint. Random access gives logarithmic time versus linear sequential search.
+Separate chaining|Which hash collision method keeps a collection of keys at each bucket?|A division hash uses key mod m. Colliding keys coexist in a list or similar structure.
+Binary heap|Which complete tree maintains parent priority over its children without requiring sorted siblings?|The root gives an extreme in constant time. Remove it and sift down in O(log n), as in heapsort.
+Radix sort|Which method processes key digits using stable passes from least significant to most significant?|Stable counting passes preserve earlier digit order. Shell sort instead compares values at narrowing gaps.
+@Graph exploration|A graph contains vertices and edges. An adjacency matrix uses quadratic space. Lists are economical for sparse graphs.
+BFS|Which traversal gives shortest hop counts from a source in an unweighted graph?|A FIFO frontier expands vertices layer by layer.
+DFS|Which traversal follows one branch as far as possible before backtracking?|Recursion or an explicit stack remembers unfinished paths.
+Topological sort|Which ordering must place u before v for every directed edge u → v?|It exists exactly for a directed acyclic graph. Remove zero-indegree vertices or reverse DFS finish order.
+Warshall algorithm|Which method computes all-pairs reachability by allowing one more intermediate vertex per round?|Update reach[i,j] with reach[i,k] AND reach[k,j] combined by OR with its old value.
+@Weighted graphs|A spanning tree connects all vertices without cycles. Minimizing its total cost is different from minimizing each distance from a source.
+Prim|What grows one minimum spanning tree from a chosen vertex by adding the cheapest crossing edge?|Choose the lightest connection from the current tree to an outside vertex.
+Kruskal|What scans edges in increasing weight, accepting an edge when it connects different components?|A disjoint-set structure detects cycles. Stop after n − 1 accepted edges in a connected graph.
+Borůvka|Which MST method chooses a cheapest outgoing edge per component in parallel rounds?|Combine components repeatedly, resolving ties consistently and avoiding cycles.
+Dijkstra|What finalizes the smallest tentative source distance and relaxes outgoing edges for nonnegative weights?|The key is the full distance from the source. Negative edges invalidate the usual greedy proof.
+#7.3 Data models, normalization and SQL
+@Relations|A schema defines structure while an instance is the data now. Entity types become relations, attributes become columns and keys identify occurrences.
+Candidate key|Which minimal attribute set uniquely identifies a tuple?|Dropping any attribute loses uniqueness. One candidate can be designated primary.
+Foreign key|Which constraint requires a non-null reference to match a referenced unique key in the usual single-column case?|It enforces referential integrity across rows or tables.
+Weak entity|What ER entity relies on an identifying owner key together with a partial key?|A dependent’s name may identify it only within one employee’s family.
+Domain constraint|What restricts an individual column to allowed values such as integers 1 through 5?|Types and CHECK expressions restrict values. NOT NULL is needed separately if nulls are disallowed.
+@Normal forms|X → Y means rows that agree on X must agree on Y. A prime attribute belongs to some candidate key. Decompose losslessly to reduce update anomalies.
+1NF|Which first step removes repeating groups in favour of one atomic value per field?|Atomicity is interpreted with respect to the domain. It does not remove partial dependencies.
+2NF|Which next form specifically removes partial dependence of non-prime attributes on part of a candidate key?|Start in 1NF and require full dependency on each candidate key.
+3NF|Which form allows a nontrivial dependency X → A with X not a superkey only when A is prime?|This eliminates common transitive dependencies on non-key attributes while permitting a prime-attribute exception.
+BCNF|Which stricter form requires every determinant of a nontrivial functional dependency to be a superkey?|It removes the prime-attribute exception. A lossless decomposition may sacrifice dependency preservation.
+@SQL operations|A query specifies a result. The optimizer can choose different equivalent plans by estimating row counts and I/O costs.
+CREATE TABLE|Which DDL statement defines a new base relation and its constraints?|DDL changes structure. DML such as UPDATE changes stored rows.
+INNER JOIN|Which operation pairs rows from two inputs only when the join condition is true?|An unmatched row disappears. A left outer join would preserve unmatched left rows.
+View|Which named query offers a virtual relation and can hide underlying schema changes?|An ordinary view stores a definition. Abstraction helps data independence.
+Trigger|What runs automatically on specified database events such as inserting a row?|It performs an action. A declarative assertion instead states a condition that should hold.
+@Query planning|Translate a query into relational operations, then consider legal rewrites and physical implementations. Estimate the size of intermediate results.
+Selection|Which relational algebra operation keeps rows satisfying a predicate?|Pushing a safe filter below an inner join may shrink its input.
+Projection|Which relational algebra operation keeps specified attributes?|Classical set projection removes duplicates. SQL SELECT needs DISTINCT for that behaviour.
+Cartesian product|What produces every possible pair of rows from two relations?|With m and n rows the result contains mn pairs before filtering.
+Physical data independence|What allows changing an index or storage layout without rewriting logical queries?|The external and logical descriptions need not depend on physical access paths.
+#7.4 Transactions and recovery
+@ACID|A transaction groups actions into a logical unit. Picture a transfer that debits an account and credits another.
+Atomicity|What guarantee prevents a transaction from leaving only its debit after an abort?|All effects commit together or are undone together.
+Consistency|Which property says a correct transaction takes a valid database to another valid state?|Constraints such as balanced totals must hold at required boundaries.
+Isolation|Which property concerns how concurrent transactions observe one another’s intermediate work?|Serializable isolation gives results equivalent to some serial order. Weaker levels allow some anomalies.
+Durability|What makes an acknowledged commit survive a later crash under the system’s failure assumptions?|Persistent log records or equivalent stable storage support recovery.
+@Concurrency|Conflicts involve the same item in different transactions with at least one write. A cycle in the precedence graph rules out conflict serializability.
+Two-phase locking|Which protocol separates lock acquisition from release and forbids taking new locks after the first release?|A growing phase and shrinking phase guarantee conflict serializability but can still deadlock.
+Deadlock|What occurs when transactions form a circular wait for incompatible locks?|A wait-for cycle can require aborting a victim. Consistent lock order prevents circular waits.
+Write-ahead logging|Which rule requires a change’s log record to be stable before the changed data page reaches disk?|Before-images permit undo and after-images permit redo. Commit records must be durable before success is acknowledged.
+Checkpoint|What periodically records recovery state to reduce work after a crash?|Recovery can use saved active-transaction and dirty-page information instead of blindly scanning everything.
+#7.5 Processes and synchronization
+@Process states|An operating system manages CPU time, memory and devices. A process owns an address space. Its threads share that space but have separate stacks and registers.
+Ready|Which state means runnable and waiting only for CPU allocation?|A short-term scheduler selects a runnable thread from this queue.
+Running|Which state means instructions are currently executing on a core?|Preemption can return the task to ready even before it blocks.
+Blocked|Which state describes a process waiting for an unfinished disk read?|A completion event can make it ready. Adding CPU time alone cannot satisfy the wait.
+Terminated|Which state follows completion or forced exit?|Execution has ended, even if some exit information remains for a parent.
+@Scheduling|Turnaround is finish minus arrival. Waiting counts time in the ready queue. Response measures time to first service.
+FCFS|Which nonpreemptive policy serves jobs in arrival order?|A long first job can make many short ones wait, called the convoy effect.
+SJF|Which nonpreemptive policy chooses the smallest predicted next CPU burst?|With known bursts and all jobs initially present it minimizes mean waiting time.
+Round robin|Which policy rotates runnable tasks after a bounded time quantum?|Short slices improve responsiveness but increase switching overhead. A very long quantum approaches FCFS.
+Shortest remaining time|Which preemptive policy can interrupt a job when a shorter remaining job arrives?|It compares remaining bursts and can delay long jobs under a stream of arrivals.
+@Coordination|A race occurs when timing changes the outcome. Protect shared updates inside a critical section or coordinate through messages.
+Mutex|Which ownership-based lock should be released by the same thread that acquired it?|One owner at a time protects a critical section against concurrent modification.
+Counting semaphore|Which synchronization object can represent the number of empty slots in a bounded buffer?|Wait consumes a permit and signal returns one. Separate mutual exclusion protects buffer updates.
+Monitor|Which high-level construct encapsulates shared state, mutually exclusive procedures and condition variables?|Condition waits release the lock while waiting. Recheck the predicate upon resuming.
+Message passing|Which coordination style uses send and receive operations instead of direct shared-variable access?|It works across address spaces and can be blocking or asynchronous.
+#7.6 Memory, files and administration
+@Virtual memory|A virtual address consists of page number and offset. A page table maps pages to physical frames. Translation preserves the offset.
+TLB|Which small cache stores recent virtual-to-physical translations?|A miss can be handled by consulting a valid page-table entry without disk access.
+Page fault|What exception can bring a valid nonresident page into memory on demand?|The OS checks validity, obtains a frame, loads data and can restart the instruction.
+Internal fragmentation|What describes unused bytes inside an allocated block such as a partly filled last page?|Rounding a request up to whole units wastes space within the allocation.
+External fragmentation|What describes enough free bytes spread among holes too small for a required contiguous region?|Compaction can combine holes. Fixed-size paging avoids this particular placement problem for frames.
+@Replacement|When frames are full, choose a victim. An access already in memory is a hit. Dirty victims can incur extra write I/O.
+FIFO|Which policy evicts the page loaded earliest even if it was just referenced?|Age is measured since arrival. More frames can paradoxically cause more faults under this policy.
+LRU|Which policy evicts the page whose last reference is furthest in the past?|A hit refreshes recency. It exploits temporal locality.
+Optimal replacement|Which benchmark evicts the page whose next use is furthest in the future?|Complete future knowledge makes it a theoretical lower bound for fault count.
+Clock|Which approximation scans circularly, clearing reference bits and skipping recently used pages?|A hand selects the first eligible page lacking a second chance.
+@File systems|A directory maps names to file metadata. An absolute path starts at the root while a relative path starts from a current directory.
+Contiguous allocation|Which layout stores a file as one consecutive range described by start and length?|Sequential disk reads have good locality and indexing is simple, but growth can need relocation.
+Linked allocation|Which layout stores a pointer to the next block in each data block?|Growth is easy but reaching block k may require following all earlier links.
+Indexed allocation|Which layout collects a file’s data block addresses in a separate lookup structure?|Random access is easier than walking a chain, at the cost of index storage.
+Orderly shutdown|Which administration operation stops services, flushes writes and unmounts filesystems before power-off?|This lets pending changes reach storage. Startup instead loads the kernel and initializes services and accounts.

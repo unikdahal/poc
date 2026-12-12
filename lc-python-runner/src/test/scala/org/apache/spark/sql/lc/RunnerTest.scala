@@ -286,4 +286,19 @@ class RunnerTest {
       from range(0, 3, 1, 1)""")
     assertEquals(List(Row(3L), Row(4L), Row(5L)), result)
   }
+
+  @Test def sharedViewChecksTenantBinding(): Unit = {
+    val other = spark.newSession()
+    Registry.install(other, "tenant-2", Map("m.echo" -> functions("m.echo")))
+    spark.sql("select lc_python_runner(m.echo(id)).x as x from range(2)")
+      .createOrReplaceGlobalTempView("lc_shared_binding")
+    try {
+      assertEquals(List(Row(0L), Row(1L)), rows("select x from global_temp.lc_shared_binding"))
+      val ex = assertThrows(classOf[AnalysisException], () => {
+        other.sql("select x from global_temp.lc_shared_binding").queryExecution.analyzed
+        ()
+      })
+      assertTrue(ex.getMessage, ex.getMessage.contains("cannot cross tenant"))
+    } finally spark.catalog.dropGlobalTempView("lc_shared_binding")
+  }
 }

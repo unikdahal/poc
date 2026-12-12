@@ -19,6 +19,14 @@ class RunnerExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit = {
     extensions.injectParser((session, delegate) => new RunnerParser(session, delegate))
     extensions.injectPostHocResolutionRule(_ => ExtractCalls)
+    // A global temporary view can carry an already analyzed plan from another session.
+    // Validate its resolved bindings too, even if this query contained no runner syntax.
+    extensions.injectCheckRule(session => plan => {
+      plan.collectWithSubqueries { case e: Evaluate => e.binding }.foreach { binding =>
+        if (Registry.resolve(session, binding.name) != binding)
+          fail("A Python invocation cannot cross tenant or registration boundaries")
+      }
+    })
     extensions.injectPlannerStrategy(_ => RunnerStrategy)
   }
 }

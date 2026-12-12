@@ -81,6 +81,7 @@ class Sandbox(unittest.TestCase):
 
     def test_oom_contained(self):
         p = self.probe("oom", False)
+        print(f"worker exit after memory pressure: {p.returncode}", flush=True)
         self.assertIn(b"before memory pressure", p.stderr)
         self.assertTrue(p.returncode == 137 or b"MemoryError" in p.stderr, p.stderr)
         self.probe("limits")

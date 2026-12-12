@@ -9,6 +9,8 @@ Everything runs on GitHub-hosted runners. All data is synthetic (TPC-H generated
 
 ## Layout
 
+The independent [sandboxed Spark Python runner](lc-python-runner/README.md) has its own build, deployment guide and GitHub Actions workflow.
+
 | Path | What |
 | --- | --- |
 | `docker/sail/` | Builds the Sail CLI image from a pinned `lakehq/sail` commit |

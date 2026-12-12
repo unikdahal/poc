@@ -27,7 +27,7 @@ object Registry {
       require(!sessions.containsKey(session), "Use a fresh session for each tenant")
       sessions.put(session, functions.map { case (name, spec) =>
         require(name.matches("[A-Za-z_][A-Za-z_0-9]{0,127}\\.[A-Za-z_][A-Za-z_0-9]{0,127}"))
-        name -> Binding(tenant, name, spec)
+        name -> Binding(tenant, name, spec.copy(output = StructType(spec.output.fields.clone())))
       })
     }
 

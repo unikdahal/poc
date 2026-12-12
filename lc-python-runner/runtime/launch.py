@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Unprivileged executor client. The supervisor owns the container and its lifetime."""
 import os
 import select

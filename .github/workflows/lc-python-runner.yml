@@ -55,6 +55,8 @@ jobs:
           java-version: '17'
           cache: maven
           cache-dependency-path: lc-python-runner/pom.xml
+      - name: Disable swap on the disposable Kubernetes node
+        run: sudo swapoff -a
       - name: Install pinned kind and gVisor binaries
         run: |
           cd "$RUNNER_TEMP"

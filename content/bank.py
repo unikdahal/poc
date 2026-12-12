@@ -9,14 +9,14 @@ from worked import exercises
 from lab import problems
 
 topics, cards, stems = {}, [], set()
-def add(topic, family, kind, stem, figure, note, choices, parameter=0):
+def add(topic, family, kind, stem, figure, note, choices, parameter=0, cues=None):
     assert topic in topics and stem not in stems, (topic, stem)
     stems.add(stem)
     assert len(choices) == len({str(a).strip().lower() if isinstance(a,str) else a for a, _ in choices}) == 4, (stem, choices)
     assert all(str(a).strip() and len(b) >= 15 for a, b in choices), stem
     cards.append(dict(id=family+'-'+str(sum(c['family']==family for c in cards)), topic=topic,
                       family=family, kind=kind, stem=stem, figure=figure, note=note, parameter=parameter,
-                      answers=[dict(text=str(a), why=b) for a,b in choices]))
+                      answers=[dict(text=str(a), why=b, cue=(cues or {}).get(a)) for a,b in choices]))
 
 for ch in range(1,11):
     rows = []
@@ -38,7 +38,7 @@ for ch in range(1,11):
                 for i,(answer,question,reason) in enumerate(rows):
                     choices=[(answer,reason)]+[(x,z) for x,y,z in rows if x!=answer]
                     add(topic,topic+'-c'+str(len(topics[topic]['lessons']))+str(i),
-                        'Concept',question,'',note,choices)
+                        'Concept',question,'',note,choices,cues={x:y for x,y,_ in rows if x!=answer})
                 rows=[]
     assert not rows
 assert set(topics)=={f'{c}.{s}' for c in range(1,11) for s in range(1,7)}

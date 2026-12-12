@@ -204,6 +204,7 @@ class MainActivity : CanvasActivity() {
     internal fun plan() {
         heading("$firstDay – ${firstDay.plusDays(22)}","Your 23 days")
         caption("Days 1–15 cover four subsections each. Read each primer, do the core set, then repeat with new questions. Revisit due cards during breaks. Save full mocks for uninterrupted time.")
+        body.button("Syllabus coverage",false){open{coverage()}}
         for(d in 1..23) {
             val date=firstDay.plusDays(d-1L).format(DateTimeFormatter.ofPattern("d MMM",Locale.ENGLISH))
             body.tile("${if(d==day) "Today  ·  " else ""}Day $d   /   $date",planName(d)+if(d<=15)"   ·   ${topicsFor(d).count{study.seen(study.topic(it))>0}}/4 started" else ""){open{
@@ -474,7 +475,13 @@ class MainActivity : CanvasActivity() {
                             }
                             true
                         }
-                        if(done) label(c.answers[k].why,15,gap=7)
+                        if(done) {
+                            label(c.answers[k].why,15,gap=7)
+                            if(k!=0)c.answers[k].cue?.let {
+                                label("When this would fit",13,colors.teal,true,gap=9)
+                                label(it,14,colors.soft,gap=3)
+                            }
+                        }
                         else tap {
                             if(!s.canAnswer(now))return@tap
                             if(crossed)s.eliminated[c.id]?.remove(k)
@@ -574,7 +581,8 @@ class MainActivity : CanvasActivity() {
         heading(s.title,"${s.score} / ${s.ids.size} correct")
         val retry=s.retry
         resultStats(s)
-        caption("${s.blanks} blank   ·   ${retry.size} to revisit   ·   ${date(s.finished)}")
+        val gaps=if(s.mock)"${s.blanks} blank" else "${s.picks.values.count{it<0}} revealed"
+        caption("$gaps   ·   ${retry.size} to revisit   ·   ${date(s.finished)}")
         if(retry.isNotEmpty()) body.button("Retry missed & uncertain"){start("Corrections",retry.map{study.byId.getValue(it)})}
         val groups=s.ids.groupBy {study.byId.getValue(it).chapter}
         body.kicker("By chapter")
@@ -602,7 +610,7 @@ class MainActivity : CanvasActivity() {
             visual(c)
             caption(c.note)
             c.answers.forEachIndexed {i,a->
-                body.tile("${if(i==0)"✓  " else ""}${a.text}${if(s.picks[c.id]==i)"   ·   Your choice" else ""}",a.why)
+                body.tile("${if(i==0)"✓  " else ""}${a.text}${if(s.picks[c.id]==i)"   ·   Your choice" else ""}",a.why+(a.cue?.let{"\n\nWhen this would fit\n$it"}?:""))
             }
             body.button(if(c.id in p.saved)"Remove from saved" else "Save for later",false){
                 if(!p.saved.add(c.id))p.saved.remove(c.id)

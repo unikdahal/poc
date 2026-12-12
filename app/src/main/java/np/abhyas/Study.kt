@@ -17,7 +17,7 @@ const val DAY = 1440 * MINUTE
 const val MOCK_TIME = 120 * MINUTE
 data class Lesson(val name:String, val body:String)
 data class Topic(val title:String, val lessons:List<Lesson>,val guide:Lesson)
-data class Choice(val text:String, val why:String)
+data class Choice(val text:String, val why:String,val cue:String?=null)
 data class Card(val id:String,val topic:String,val family:String,val kind:String,val stem:String,
                 val figure:String,val note:String,val answers:List<Choice>,val parameter:Int=0) {
     val scenario get() = if(kind=="Case") topic+"-case" else family
@@ -131,6 +131,14 @@ class Study(val bank:Bank,val p:Progress) {
             .sortedBy { it.family in familySeen }.distinctBy { it.family }
     }
     val families = cards.groupBy {it.family}
+    fun untried():List<Card> {
+        val pending=families.values.filter { group-> group.none{it.id in p.records} }
+            .map {it.first()}.groupBy{it.topic}
+        return topicKeys.chunked(4).flatMap{ chunk->
+            val lists=chunk.map{pending[it].orEmpty()}
+            (0 until lists.maxOf{it.size}).flatMap {index->lists.mapNotNull{it.getOrNull(index)}}
+        }
+    }
     fun progress(list:List<Card>):Triple<Int,Int,Int> {
         val methods=list.groupBy{it.family}.values
         var started=0;var retained=0

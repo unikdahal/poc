@@ -87,6 +87,7 @@ internal fun MainActivity.home() {
         icon(6)
         tap {mainTab(4)}
     }
+    paceCard()
     if(dayItems.isNotEmpty()) {
         body.kicker("Today’s lessons")
         dayItems.forEach{t->
@@ -161,6 +162,7 @@ internal fun MainActivity.insights() {
         val attempts=p.records.values
         if(attempts.isNotEmpty())label("First try without help   ·   ${100*attempts.count{it.firstHit}/attempts.size}%",15,colors.teal,true,10)
     }
+    body.button("Syllabus coverage",false){open{coverage()}}
     if(due.isNotEmpty())body.button("Review ${minOf(12,due.size)} due now"){start("Due review",due.take(12))}
     body.kicker("Exam target   ·   ${p.target} / 100")
     if(full.isEmpty())body.tile("No full papers yet","Take a timed paper to track your scores separately from practice."){mainTab(3)}

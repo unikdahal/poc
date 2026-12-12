@@ -31,6 +31,12 @@ class AppTest {
         assertEquals(diagramFamilies,diagrams.map{it.family}.toSet())
         assertTrue(diagrams.all{it.parameter in 3..10 && it.figure.isNotEmpty()})
         assertTrue(study.cards.all {it.answers.size==4 && it.answers.all{a->a.why.isNotBlank()}})
+        val firstPass=study.untried()
+        assertEquals(study.families.size,firstPass.distinctBy{it.family}.size)
+        assertEquals(topicKeys.take(4),firstPass.take(4).map{it.topic})
+        assertTrue(study.cards.filter{it.kind=="Concept"}.all{c->
+            c.answers.drop(1).all{!it.cue.isNullOrBlank()} && c.answers.first().cue==null
+        })
         for(t in topicKeys) {
             assertTrue(bank.topics.getValue(t).guide.body.isNotBlank())
             assertEquals(2,study.topic(t).count{it.kind=="Case"})
@@ -74,6 +80,7 @@ class AppTest {
         p.saved.add(id)
         p.notes[id]="Remember Ω and A"
         p.grade(id,1,false,start)
+        assertTrue(study.untried().none{it.family=="1.1-series"})
         val fresh=study.recovery(1,start+MINUTE).single()
         assertNotEquals(id,fresh.id)
         assertEquals("1.1-series",fresh.family)

@@ -41,15 +41,20 @@ class ScreenTest {
         val a=controller.get()
         fun text(s:String)=views(a.root).filterIsInstance<TextView>().find{it.text.toString().contains(s)}
         fun click(s:String) {
-            var v:View=checkNotNull(text(s)){s}
-            while(!v.isClickable)v=v.parent as View
-            assertTrue(v.performClick())
+            val matches=views(a.root).filterIsInstance<TextView>().filter{it.text.contains(s)}
+                .sortedBy{it.text.toString()!=s}
+            val control=matches.firstNotNullOfOrNull{ candidate->
+                generateSequence<View>(candidate){it.parent as? View}.firstOrNull{it.isClickable}
+            }
+            assertTrue(checkNotNull(control){"No interactive control for $s"}.performClick())
         }
         for(i in 1..300) {
             shadowOf(Looper.getMainLooper()).idle()
             if(text("5 quick MCQs")!=null)break
             Thread.sleep(25)
         }
+        a.p.startDate=a.today.toEpochDay()
+        a.mainTab(0)
         screen(a,"today")
         fun aboveFold(label:String) {
             val point=IntArray(2)
@@ -60,6 +65,11 @@ class ScreenTest {
         aboveFold("Abhyas")
         aboveFold("Start 12 questions")
         aboveFold("5 quick MCQs")
+        click("Continue coverage");screen(a,"coverage")
+        click("Next 10 new methods")
+        assertEquals(10,a.p.practice!!.ids.distinct().size)
+        a.p.practice=null
+        a.mainTab(0)
         click("Build a practice set");click("Electrical & electronics");screen(a,"builder")
         click("Start 10 questions")
         assertTrue(a.p.practice!!.ids.all{a.study.byId.getValue(it).chapter==1})

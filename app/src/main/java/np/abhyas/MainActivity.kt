@@ -5,7 +5,6 @@ import androidx.activity.OnBackPressedCallback
 import android.os.SystemClock
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +26,7 @@ class MainActivity : CanvasActivity() {
     internal val today get()=LocalDate.now()
     internal val firstDay get()=LocalDate.ofEpochDay(p.startDate)
     internal val day get()=(today.toEpochDay()-firstDay.toEpochDay()+1).toInt().coerceIn(1,23)
+    private var pendingFile:Pair<Int,android.net.Uri>?=null
     internal var tab=0
     internal val pages=mutableListOf<()->Unit>()
     internal var clock:TextView?=null
@@ -66,6 +66,8 @@ class MainActivity : CanvasActivity() {
                     else -> null
                 }
                 active?.let { play(it) }
+                pendingFile?.let { (request,uri)-> transferFile(request,uri) }
+                pendingFile=null
                 handler.removeCallbacks(tick)
                 tick.run()
             }
@@ -84,6 +86,8 @@ class MainActivity : CanvasActivity() {
     override fun onResume() {
         super.onResume()
         if(timing!=null)since=SystemClock.elapsedRealtime()
+        // New reviews and plan dates can become due while the app is in the background.
+        if(::study.isInitialized && pages.size==1)redraw()
         handler.removeCallbacks(tick)
         tick.run()
     }
@@ -152,7 +156,7 @@ class MainActivity : CanvasActivity() {
         }
     }
     internal fun heading(eyebrow:String,title:String) {
-        if(pages.size>1) body.label("‹   Back",16,colors.teal,true).apply {minHeight=dp(46);tap {back()}}
+        if(pages.size>1) body.label("‹   Back",16,colors.teal,true).apply {minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL;tap {back()}}
         body.kicker(eyebrow,4)
         body.label(title,28,bold=true,gap=4)
     }
@@ -413,6 +417,7 @@ class MainActivity : CanvasActivity() {
                 if(s.mock) clock=label(timeLeft(s),18,colors.ink,true,weight=1f,center=true)
                 else label("${s.index+1} / ${s.ids.size}",16,colors.soft,true,weight=1f,center=true)
                 button(if(s.mock){if(marked)"Flagged" else "Flag"}else{if(marked)"Saved" else "Save"},false,1f,0){
+                    if(!s.canAnswer(now))return@button
                     val set=if(s.mock)s.flags else p.saved
                     if(!set.add(s.id)) set.remove(s.id)
                     save();render()
@@ -463,6 +468,14 @@ class MainActivity : CanvasActivity() {
                             bad->"   ·   Your choice";else->""}
                         val answerText=label("${'A'+order.indexOf(k)}    ${c.answers[k].text}$tag",17,
                             if(bad)colors.red else if(good||chosen)colors.teal else colors.ink,true)
+                        if(!done) {
+                            isSelected=chosen
+                            contentDescription=answerText.text.toString()+when {
+                                chosen->", selected"
+                                crossed->", eliminated. Tap to restore."
+                                else->", hold to eliminate"
+                            }
+                        }
                         if(crossed) {
                             answerText.paintFlags=answerText.paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
                             answerText.setTextColor(colors.soft)
@@ -520,7 +533,7 @@ class MainActivity : CanvasActivity() {
                         if(s.index==s.ids.lastIndex)submitDialog(s) else move(s.index+1)
                     }
                 }
-                if(pick!=null) body.button("Clear answer",false){s.picks.remove(s.id);save();render()}
+                if(pick!=null) body.button("Clear answer",false){if(s.canAnswer(now)){s.picks.remove(s.id);save();render()}}
             } else if(done) {
                 foot.button(if(s.index==s.ids.lastIndex)"See results" else "Next question   →",gap=0) {
                     if(s.index==s.ids.lastIndex)finishSet(s) else move(s.index+1)
@@ -661,6 +674,10 @@ class MainActivity : CanvasActivity() {
         if(resultCode!=RESULT_OK)return
         val uri=data?.data?:return
         if(requestCode!=101 && requestCode!=102)return
+        if(!::study.isInitialized)pendingFile=requestCode to uri
+        else transferFile(requestCode,uri)
+    }
+    private fun transferFile(requestCode:Int,uri:android.net.Uri) {
         val snapshot=if(requestCode==101) Backup.encode(p) else null
         val source=study
         Thread {

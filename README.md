@@ -2,19 +2,25 @@
 
 An independent, English-language Android study app for the Nepal Engineering Council Computer Engineering registration examination (ACtE). Android 8.0 or later. No internet permission, login, ads, backend or runtime AI. The app stores progress privately on the phone. System cloud backup is disabled.
 
-## Install and study
+## Install 1.0
 
-Download **Abhyas-NEC.apk** from the [Android release](https://github.com/unikdahal/poc/releases/tag/nec-android-v1.0) or extract the APK from the **Abhyas-NEC-Android** artifact in a successful [branch workflow](https://github.com/unikdahal/poc/actions/workflows/android.yml?query=branch%3Anec-android-preparation). Open it on your Android device. Android may ask to allow installation from the specific app that opened it. The release also supplies SHA256SUMS for integrity checks.
+[Download the signed APK](https://github.com/unikdahal/poc/releases/download/abhyas-1.0.0/Abhyas-NEC.apk) from the [1.0 release](https://github.com/unikdahal/poc/releases/tag/abhyas-1.0.0). Open it on your Android phone. If prompted, allow installation from the specific app that opened the download. The release includes SHA256SUMS. The AAB is a publishing package. Install the APK for personal use.
 
-1. On **Today**, read today’s lessons, then take the 12-question set. The 23-day plan runs 12 December 2026 through 3 January 2027 by the phone’s local calendar. Select any day manually to study ahead or catch up.
-2. On **Topics**, choose a section and open a four-question lesson. Try to predict each answer. Choose **Teach me** if you have no starting point, or mark an uncertain choice before checking. Read the reason for every alternative and write a one-sentence memory cue.
-3. For breaks, try **5 quick MCQs**. In **Settings**, turn on **Recall first** to hide choices until you have tried to retrieve the concept. Practice and timed papers have separate saved positions.
-4. Use **Review** to work through due questions, mistakes, saved questions, notes or a specific problem type. The formula notebook pairs each worked method with a fresh example when available.
-5. Set aside two hours for each full paper. Flag uncertainties. Use the grid to revisit gaps before submitting. Closing the app leaves the clock running. Expired papers are graded on return. Review the chapter breakdown and retry errors. Aim for repeated 80–90+ scores on different papers. Scores on familiar material may overstate readiness.
+This is the first release of `np.abhyas.study`. It starts with an empty study record. There is no import from previous prototypes. A dedicated signing certificate allows updates from this build pipeline. Keep a private backup of your progress before uninstalling or changing distribution channels. **Today → Settings → Export backup** saves readable JSON. Restore verifies the format, checksum and question references before asking to replace local data. See the [privacy policy](PRIVACY.md).
 
-Days 1–15 introduce four subsections per day. The remaining eight days alternate weak-area revision, tracing, numerical work, three mocks and lighter final recall. Daily sets are an entry point. Repeat them for breadth, and use the full lesson lists for systematic study.
+## Study from day one
 
-**Back up before uninstalling.** Settings → Export backup writes plain JSON to a location you choose. Keep it private. Restore replaces current progress after confirmation. The release variant is non-debuggable and signed using the GitHub runner’s generated debug certificate. Different CI runs can have different keys. Android may require uninstalling the old APK before installing a new one. Export first and restore afterwards.
+1. Open **Today → Today’s lessons → 1.1 Circuits and materials**. Read the case, predict the voltage drop and then try the change to the circuit. Work through **Learn these four** to distinguish easily confused concepts. Choose **Teach me** if the question is unfamiliar. After checking, read when each alternative would fit and write a short cue in your own words.
+2. Use **Start 12 questions** to sample the four daily sections. **Continue coverage** rotates through untried methods in batches of ten and carries unfinished material forward. The first pass requires about 57 new methods a day over 15 days. The adjustable daily attempt goal includes reviews. It measures a different thing.
+3. During short breaks, try **5 quick MCQs** or **Flash recall**. Use a hint or mark an uncertain choice to schedule it sooner. Long-press an answer to cross it out. Use **Field notes** to see the rule and the worked calculation in stages before applying it to another example.
+4. In **Review**, repair misses, revisit notes or build a set by chapter, pool, size and question type. In **Progress**, check first attempts, delayed recall, common mistake tags and weak sections. Scores on familiar questions can overstate readiness.
+5. Start a **20-question diagnostic** when you have 24 minutes. Reserve two hours by default for a full mock. Flag uncertain choices, revisit blanks from the grid and review errors after submitting. The clock keeps running when you leave. Papers that expire while the app is closed are graded on return. Full paper scores have a separate history and a configurable target.
+
+The calendar defaults to 12 December 2026 through 3 January 2027 in local time. Change the start in Settings or open any day manually. Days 1–15 introduce four subsections each. Days 16–23 alternate weak-area revision, code and diagram tracing, numerical practice, three mock sessions and lighter recall.
+
+## What is included
+
+The bank spans 60 numbered sections. It contains **1,496 questions in 854 families**. The 656 concept prompts come from 164 four-way lessons. Another 120 prompts form 60 paired application cases. The 78 worked methods supply 512 numerical, 128 code and 80 diagram questions with different inputs. Every question has four answers with explanations. Variants count once toward method coverage. A full paper draws at most one variant per method and one question per linked case.
 
 ## Exam evidence
 
@@ -38,8 +44,12 @@ The exact intervals are a short-plan heuristic. Misses return after ten minutes,
 
 ## Engineering and validation
 
-The branch has an independent root. Native Kotlin views target API 35 with minimum API 26. The GitHub Actions workflow pins Java 17 and Gradle 8.10.2. **All builds, tests, rendering and APK generation run in GitHub Actions.** No local compilation or emulator is required.
+This branch has its own Git root. The Android app uses Kotlin views and targets API 36 with minimum API 26. The [workflow](.github/workflows/android.yml) uses Java 21 and Gradle 8.11.1 with Java 17 bytecode. Builds, testing, phone renders and packaging run on GitHub Actions. Push to the dedicated branch to run the pipeline.
 
-The numbered content files hold contrast sets. Each group contains a primer plus four independently answerable prompts. An alternative’s rationale explains its real use. Worked questions encode a solution and three specific mistakes. Each family has a stable identity and variants share a family, so no mock repeats a calculation family. Preserve existing topic, group and variant order when editing content to keep progress IDs stable.
+The numbered content files hold contrast lessons. Each row includes a prompt, the correct term and reasoning. A distractor also shows a question it would answer correctly. See [guides](content/guides.txt), [worked problems](content/worked.py) and [additional calculations](content/lab.py) for other question formats. Progress references stable IDs based on file and variant order.
 
-CI validates unique stems, answer choices including numeric equivalence, explanations, coverage and mock composition. It also tests grading, review timing, selected worked keys, state serialization and native screens with Robolectric. The validation artifact includes a per-topic coverage report, lint, test results and phone renders. Structural and arithmetic tests cannot certify every explanation. No claim of physical phone testing or third-party academic review is made.
+The validation artifact includes the coverage report, release lint, test results and Robolectric phone renders. Checks cover unique prompts and choices, explanation presence, mock composition, scheduling, persistence, backup rejection, representative worked keys and all variants of the 24 additional methods. A separate Android emulator job tests interaction and restored sessions. These checks cannot certify every explanation. A subject expert should review the bank before broad distribution.
+
+Only the isolated signing job receives the protected environment credentials. It checks APK alignment, the certificate fingerprint, the target SDK, absence of internet permission and the bundle signature. The **Abhyas-NEC-Android** artifact includes the APK, Android App Bundle and checksums. The expected APK signing certificate SHA-256 is `6718979154e096d424260264fee17fa4c496dcb644a544e93e7041cdb7aa496e`.
+
+See the [publication checklist](PLAY.md) before distributing through Google Play.

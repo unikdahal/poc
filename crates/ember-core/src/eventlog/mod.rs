@@ -220,10 +220,17 @@ impl EventLogReader {
 
     /// Calls `f` for every line of the (decompressed) event log files.
     /// Returning false from `f` stops early.
-    pub fn for_each_line(&self, files: &[LogFile], mut f: impl FnMut(&str) -> bool) -> std::io::Result<()> {
-        let mut buf = Vec::with_capacity(64 * 1024);
+    pub fn for_each_line(&self, files: &[LogFile], f: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+        self.lines_with_budget(files, u64::MAX, f)
+    }
+
+    fn lines_with_budget(&self, files: &[LogFile], mut remaining: u64, mut f: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(8192);
         for file in files {
-            let mut r = BufReader::with_capacity(4 << 20, self.open_decoded(file)?);
+            if remaining == 0 {
+                break;
+            }
+            let mut r = BufReader::with_capacity(64 << 10, self.open_decoded(file)?.take(remaining));
             loop {
                 buf.clear();
                 let n = match r.read_until(b'\n', &mut buf) {
@@ -233,6 +240,7 @@ impl EventLogReader {
                 if n == 0 {
                     break;
                 }
+                remaining -= n as u64;
                 let line = String::from_utf8_lossy(&buf);
                 let line = line.trim_end_matches(['\n', '\r']);
                 if line.is_empty() {
@@ -378,7 +386,10 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
     let completed_file = reader.completed();
     let files = reader.event_files();
     let should_halt = (!completed_file && fast_in_progress) || end_chunk > 0;
-    let _ = reader.for_each_line(&files, |line| {
+    // A missing EnvironmentUpdate must not turn discovery into a full
+    // replay. Large individual lines are bounded by the decoded byte cap.
+    let budget = if lazy && should_halt { 4 << 20 } else { u64::MAX };
+    let _ = reader.lines_with_budget(&files, budget, |line| {
         st.apply(line, now, mtime);
         !(should_halt && st.id.is_some() && st.got_env)
     });

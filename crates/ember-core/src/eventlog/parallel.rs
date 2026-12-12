@@ -3,7 +3,9 @@
 //! ~80% of replay time and is independent per line; applying events must stay
 //! sequential because Spark's listener semantics are order-dependent.
 
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -76,36 +78,73 @@ impl Batch {
     }
 }
 
+// Codecs tolerate truncated Spark streams, but an exhausted S3 retry
+// must never turn a partially downloaded store into a committed index.
+struct CheckedRead {
+    input: Box<dyn Read + Send>,
+    failed: Arc<AtomicBool>,
+    remaining: u64,
+}
+
+impl Read for CheckedRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.input.read(buf);
+        match &result {
+            Ok(0) if !buf.is_empty() && self.remaining > 0 => self.failed.store(true, Ordering::Relaxed),
+            Ok(n) => self.remaining = self.remaining.saturating_sub(*n as u64),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => self.failed.store(true, Ordering::Relaxed),
+        }
+        result
+    }
+}
+
 fn read_batches(
     reader: &EventLogReader,
     files: &[LogFile],
     free: std::sync::mpsc::Receiver<Batch>,
     work: SyncSender<(Batch, SyncSender<Batch>)>,
     order: SyncSender<std::sync::mpsc::Receiver<Batch>>,
-) {
+) -> io::Result<()> {
     for file in files {
-        let Ok(raw) = reader.open_decoded(file) else { continue };
+        let failed = Arc::new(AtomicBool::new(false));
+        let source = CheckedRead {
+            input: reader.store.open_sized(&file.path, 0, file.len)?,
+            failed: failed.clone(), remaining: file.len,
+        };
+        let raw = super::codec::open(super::codec_name(file.name()).as_deref(), Box::new(source))?;
         let mut input = BufReader::with_capacity(128 << 10, raw);
         while let Ok(mut batch) = free.recv() {
             let more = batch.read(&mut input);
             // An empty batch returns its slot through the same ordered path.
             let (send, recv) = sync_channel(1);
             if order.send(recv).is_err() || work.send((batch, send)).is_err() {
-                return;
+                return Ok(());
             }
             if !more {
                 break;
             }
         }
+        if failed.load(Ordering::Relaxed) {
+            return Err(io::Error::other(format!("incomplete object read for {}", file.path)));
+        }
     }
+    Ok(())
 }
 
 /// Replays `reader` like [`super::replay`], using `threads` parser threads.
 pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated: i64, threads: usize) -> (AppStore, ReplayStats) {
+    replay_checked(reader, conf, last_updated, threads, true).expect("event log read failed")
+}
+
+pub fn replay_checked(
+    reader: &EventLogReader, conf: StatusConfig, last_updated: i64, threads: usize, collect_sql: bool,
+) -> io::Result<(AppStore, ReplayStats)> {
     let start = std::time::Instant::now();
     let files = reader.event_files();
     let threads = threads.max(1);
     let mut listener = AppStatusListener::new(conf, Some(last_updated));
+    listener.collect_statements = collect_sql;
     let mut n = 0u64;
     let mut bytes = 0u64;
 
@@ -120,7 +159,7 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
     let jobs = Mutex::new(jobs);
     let (order, results) = sync_channel(slots);
     std::thread::scope(|scope| {
-        scope.spawn(move || read_batches(reader, &files, free, submit, order));
+        let input = scope.spawn(move || read_batches(reader, &files, free, submit, order));
         for _ in 0..threads {
             crate::util::deep_thread("ember-parse")
                 .spawn_scoped(scope, || {
@@ -147,14 +186,23 @@ pub fn replay_parallel(reader: &EventLogReader, conf: StatusConfig, last_updated
             let _ = recycle.send(batch);
         }
         drop(recycle);
-    });
+        input.join().expect("reader exited")
+    })?;
     let store = listener.finish();
-    (store, ReplayStats { events: n, bytes, millis: start.elapsed().as_millis() })
+    Ok((store, ReplayStats { events: n, bytes, millis: start.elapsed().as_millis() }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premature_storage_eof_is_not_a_complete_log() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut source = CheckedRead { input: Box::new(io::empty()), remaining: 100, failed: failed.clone() };
+        assert_eq!(source.read(&mut [0u8; 32]).unwrap(), 0);
+        assert!(failed.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn bounds_short_events_and_preserves_long_and_partial_lines() {

@@ -281,9 +281,11 @@ requests, decoded plans, large SQL strings and the filesystem cache can
 still consume the remaining memory. Validate the largest engines before
 routing the whole team to the pod.
 
-1. Check `/v2/status` after the first scan. Compare `applications` with
-   the expected count. Watch `indexQueue`, `indexFailures`, `rssBytes`
-   and the pod's cgroup memory usage during peak traffic.
+1. Check `/v2/status` after `scansDone` reaches one. Compare `applications`
+   with the expected count. Watch `listingFailures`, `indexQueue`,
+   `indexFailures`, `rssBytes` and the pod's cgroup memory during peak
+   traffic. If `ember_listing_failures_total` keeps growing, check S3
+   permissions and timeouts. Ember retries failed reads on the next scan.
 2. Use `/metrics` to alert on `ember_data_disk_pressure == 1`, growth in
    `ember_query_evictions_total` and `ember_query_index_bytes` approaching
    8 GiB. Check PVC free space and inode usage separately.
@@ -295,6 +297,35 @@ routing the whole team to the pod.
    [The container workload](../tools/scale_workload.py) indexes 20,000
    small local fixtures on a disposable Actions runner. Neither test
    measures production S3 bandwidth or replays 5 TB of event bodies.
+
+### Reference measurements
+
+The [review image run](https://github.com/unikdahal/poc/actions/runs/48918860066)
+used a development build. The runner limited the local indexing workload to
+two CPUs and 5,000,000,000 bytes of memory on a 15,000,000,000-byte ext4
+volume. These figures are reproducibility checks. Real logs vary in task
+count, SQL length, compression and plan complexity.
+
+| Workload | Observed result |
+|---|---|
+| S3 protocol simulation with 10,000 plain logs and 10,000 rolling directories | 30 listing pages and 40,000 reads of 64 KiB. Restart used 30 listing pages and zero log reads. |
+| 20,000 short local logs with one Comet statement each | 34.2 s for the first index. Restart took 2.34 s and reindexed zero logs. |
+| Three metadata searches in each phase | First search 953–1,003 ms. Subsequent searches 102–120 ms. |
+| Local resource use across both phases | Up to 168 MiB sampled process RSS and 100 MiB of allocated disk space, rounded up. RSS sampling can miss brief peaks and excludes the filesystem cache. |
+
+For high event counts in one engine, [the task replay check](../tools/task_workload.py)
+streams 500,000 synthetic task starts and ends into a zstd log. With an
+Actions-built image already loaded, run the following from the repository
+root on Linux with `zstd` installed. Supply the tag of your loaded image.
+
+```bash
+python3 tools/task_workload.py podman docker.io/library/ember:review
+```
+
+The check verifies that Spark's job and stage endpoints still count all
+500,000 completed tasks while the timeline retains at most 20,000 rows.
+The task pairs repeat the same metrics and compress unusually well. Use
+a representative sample from the actual cluster to estimate bandwidth.
 
 ## Sizing
 

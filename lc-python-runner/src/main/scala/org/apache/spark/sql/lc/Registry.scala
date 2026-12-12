@@ -23,7 +23,8 @@ object Registry {
 
   def install(session: SparkSession, tenant: String, functions: Map[String, Registration]): Unit =
     sessions.synchronized {
-      require(tenant.nonEmpty && !sessions.containsKey(session), "Use a fresh session for each tenant")
+      require(tenant.matches("[A-Za-z0-9_.-]{1,96}"), "Use a bounded, opaque tenant ID")
+      require(!sessions.containsKey(session), "Use a fresh session for each tenant")
       sessions.put(session, functions.map { case (name, spec) =>
         require(name.matches("[A-Za-z_][A-Za-z_0-9]{0,127}\\.[A-Za-z_][A-Za-z_0-9]{0,127}"))
         name -> Binding(tenant, name, spec)

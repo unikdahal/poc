@@ -48,3 +48,13 @@ def sleep(batch):
 def fields(batch):
     return {"x": batch.column(0), "text": batch.column(1),
             "flag": batch.column(2), "amount": batch.column(3)}
+
+
+def scrubbed(batch):
+    import struct
+    values = batch.column(0)
+    # Even direct buffer inspection must not reveal stale fixed-width null slots.
+    for i, value in enumerate(values):
+        if not value.is_valid:
+            assert struct.unpack_from("<q", values.buffers()[1], i * 8)[0] == 0
+    return {"x": values}

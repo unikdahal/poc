@@ -41,7 +41,7 @@ private[lc] object Replies {
     try {
       val parent = allocator.buffer(bitmap)
       buffers += parent
-      parent.setOne(0, bitmap)
+      parent.setOne(0L, bitmap.toLong)
       result.loadFieldBuffers(new ArrowFieldNode(rows, 0), List(parent).asJava)
       result.getChildrenFromFields.asScala.foreach { vector =>
         val valid = receive(bitmap)

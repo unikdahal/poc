@@ -26,7 +26,11 @@ private[lc] object Worker {
 private[lc] final class Worker(binding: Binding, context: TaskContext) extends AutoCloseable {
   import Worker._
 
-  private val process = new ProcessBuilder(launcher, binding.spec.image).start()
+  private val process = {
+    val builder = new ProcessBuilder(launcher, binding.spec.image, binding.tenant)
+    builder.environment().put("LC_OWNER_PID", ProcessHandle.current().pid().toString)
+    builder.start()
+  }
   private val handle = process.toHandle
   active.add(handle)
   private val output = new BufferedOutputStream(process.getOutputStream, 65536)
@@ -57,6 +61,10 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
             System.arraycopy(bytes, 0, tail, offset, first)
             System.arraycopy(bytes, first, tail, 0, n - first)
             total += n
+            if (total > 1024 * 1024) {
+              reason = "worker exceeded diagnostic byte limit"
+              handle.destroyForcibly()
+            }
           }
           n = err.read(bytes)
         }
@@ -95,7 +103,7 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
   }
 
   def failure(cause: Throwable): IOException = {
-    // The broker closes the data pipe before it sends the exit status.
+    // Allow a failed launcher to report its status and drain diagnostics.
     if (!process.waitFor(2, TimeUnit.SECONDS)) handle.destroyForcibly()
     drainer.join(1200)
     val logs = tail.synchronized {
@@ -105,7 +113,8 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
       new String(bytes, UTF_8).replaceAll("[\\p{Cntrl}&&[^\\n\\t]]", "?")
     }
     val status = if (process.isAlive) "terminated" else process.exitValue().toString
-    new IOException(s"lc_python_runner ${binding.name} exit=$status $reason ${cause.getMessage}\n$logs", cause)
+    val detail = Option(cause.getMessage).getOrElse(cause.getClass.getSimpleName)
+    new IOException(s"lc_python_runner ${binding.name} exit=$status $reason $detail\n$logs", cause)
   }
 
   override def close(): Unit = {

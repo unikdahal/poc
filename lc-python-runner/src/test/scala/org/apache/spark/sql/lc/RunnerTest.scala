@@ -19,6 +19,7 @@ object RunnerTest {
     "m.wrong" -> Registration(image, single),
     "m.echo" -> Registration(image, single),
     "m.sleep" -> Registration(image, single),
+    "m.scrubbed" -> Registration(image, single),
     "m.fields" -> Registration(image, StructType.fromDDL("x BIGINT, text STRING, flag BOOLEAN, amount DECIMAL(8,2)")),
     "other.double" -> Registration(sys.env.getOrElse("LC_OTHER_IMAGE", "sha256:" + "b" * 64), single))
 
@@ -268,5 +269,21 @@ class RunnerTest {
       from range(10) where lc_python_runner(m.total(id), id % 2).x > 20""")
     assertEquals(1, q.queryExecution.executedPlan.collect { case _: RunnerExec => 1 }.size)
     assertEquals(List(Row(1L, 25L)), q.collect().toList)
+  }
+
+  @Test def dataMinimization(): Unit = {
+    val q = spark.sql("""select lc_python_runner(m.scrubbed(v)).x
+      from (select if(id % 2 = 0, id, null) as v, id * 4 as secret from range(40))""")
+    val e = q.queryExecution.analyzed.collectFirst { case e: Evaluate => e }.get
+    assertTrue(e.pass.isEmpty)
+    assertEquals(1, e.child.output.size)
+    assertEquals((0L until 40).map(i => if (i % 2 == 0) Row(i) else Row(null: Any)), q.collect().toList)
+  }
+
+  @Test def samePackageAndThreeLevels(): Unit = {
+    val result = rows("""select lc_python_runner(m.score(
+      lc_python_runner(m.score(lc_python_runner(m.score(id)).x)).x)).x
+      from range(0, 3, 1, 1)""")
+    assertEquals(List(Row(3L), Row(4L), Row(5L)), result)
   }
 }

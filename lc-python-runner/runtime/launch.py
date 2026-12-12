@@ -6,9 +6,9 @@ import socket
 import sys
 
 
-def main(image):
+def main(image, tenant):
     parent = os.getppid()
-    if parent == 1:
+    if os.environ.get("LC_OWNER_PID", str(parent)) != str(parent):
         return 125
     # Parent may die while the interpreter starts or between getppid and pidfd_open.
     pidfd = os.pidfd_open(parent)
@@ -16,7 +16,7 @@ def main(image):
         return 125
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
         control.connect(os.environ.get("LC_SOCKET", "/run/lc/runner.sock"))
-        socket.send_fds(control, [image.encode("ascii")], [0, 1, 2])
+        socket.send_fds(control, [(tenant + "\0" + image).encode("ascii")], [0, 1, 2])
         ready, _, _ = select.select([control, pidfd], [], [])
         if pidfd in ready:
             return 125
@@ -25,4 +25,4 @@ def main(image):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(*sys.argv[1:]))

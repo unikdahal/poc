@@ -11,7 +11,7 @@ import org.apache.comet.shaded.arrow.vector.types.pojo.Schema
 import org.apache.comet.vector.{CometDictionaryVector, CometVector}
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.ColumnarBatch
 
 private[lc] case class ReaderConfig(binding: Binding, input: StructType, output: StructType,
     args: Array[Int], keys: Array[Int], pass: Array[Int])
@@ -84,12 +84,16 @@ private[lc] final class RunnerReader(
 
   // splitAndTransfer retains Arrow buffers. A native consumer may keep them after asking
   // for the next batch. Spark's reusable vectors and dictionaries take the column-copy path.
-  private def project(indices: Array[Int], target: VectorSchemaRoot, n: Int): Unit = {
+  private def project(indices: Array[Int], target: VectorSchemaRoot, n: Int, guest: Boolean = false): Unit = {
     if (indices.isEmpty) return
     val columns = indices.map(batch.column)
     val direct = columns.zipWithIndex.forall {
       case (_: CometDictionaryVector, _) => false
-      case (c: CometVector, i) => c.getValueVector.getField.getType == target.getVector(i).getField.getType
+      case (c: CometVector, i) =>
+        // A validity or boolean bitmap slice can expose bits outside a group. Nested
+        // children and null slots may contain bytes outside the logical data as well.
+        val safe = !guest || (n % 8 == 0 && !c.hasNull && Registry.supported(c.dataType()))
+        safe && c.getValueVector.getField.getType == target.getVector(i).getField.getType
       case _ => false
     }
     if (direct) {
@@ -98,13 +102,33 @@ private[lc] final class RunnerReader(
           .splitAndTransfer(pos, n)
       }
       target.setRowCount(n)
-    } else CometBridge.copy(new ColumnarBatch(columns, batch.numRows()), pos, n, target)
+    } else {
+      CometBridge.copy(new ColumnarBatch(columns, batch.numRows()), pos, n, target)
+      if (guest) target.getFieldVectors.asScala.foreach(clearNullSlots)
+    }
+  }
+
+  // Spark can bulk-copy the physical contents of a nullable vector including unused
+  // fixed-width slots. Clear them on the owned copy before crossing the trust boundary.
+  private def clearNullSlots(vector: FieldVector): Unit = {
+    vector match {
+      case bits: BitVector if bits.getNullCount > 0 =>
+        (0 until bits.getValueCount).foreach { i =>
+          if (bits.isNull(i)) BitVectorHelper.unsetBit(bits.getDataBuffer, i)
+        }
+      case fixed: BaseFixedWidthVector if fixed.getNullCount > 0 =>
+        val width = fixed.getTypeWidth.toLong
+        (0 until fixed.getValueCount).foreach { i =>
+          if (fixed.isNull(i)) fixed.getDataBuffer.setZero(i * width, width)
+        }
+      case _ => vector.getChildrenFromFields.asScala.foreach(clearNullSlots)
+    }
   }
 
   private def send(n: Int): Unit = {
     val args = VectorSchemaRoot.create(argumentSchema, alloc)
     try {
-      project(cfg.args, args, n)
+      project(cfg.args, args, n, guest = true)
       worker.send(args)
     } finally args.close()
     pos += n

@@ -153,7 +153,25 @@ private object ExtractCalls extends Rule[LogicalPlan] {
         fail("Non-grouped column after summary")
       rebound
     }
-    Project(finalList, input)
+    // The explicit Python boundary hides lineage from Spark's generic column pruning.
+    // Walk only the nodes inserted here, preserving SQL filter dependencies along the way.
+    def prune(node: LogicalPlan, required: AttributeSet): LogicalPlan = {
+      if (node eq original) {
+        val keep = original.output.filter(required.contains)
+        if (keep.length == original.output.length) original else Project(keep, original)
+      } else node match {
+        case e: Evaluate =>
+          val pass = e.pass.filter(required.contains)
+          e.copy(pass = pass, child = prune(e.child, AttributeSet(pass ++ e.args ++ e.keys)))
+        case Filter(predicate, child) =>
+          Filter(predicate, prune(child, required ++ predicate.references))
+        case Project(columns, child) =>
+          val keep = columns.filter(c => required.contains(c.toAttribute))
+          Project(keep, prune(child, AttributeSet(keep.flatMap(_.references))))
+        case _ => node
+      }
+    }
+    Project(finalList, prune(input, AttributeSet(finalList.flatMap(_.references))))
   }
 }
 

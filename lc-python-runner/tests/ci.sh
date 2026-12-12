@@ -16,7 +16,11 @@ cat > "$RUNNER_TEMP/policy.json" <<EOF
 {"service_cidr":"10.177.15.0/24","relay_image":"$(docker image inspect lc-worker:base -f '{{.Id}}')",
  "services":{"$LC_OTHER_IMAGE":["10.177.15.2",8080]}}
 EOF
-python3 -u runtime/broker.py --policy "$RUNNER_TEMP/policy.json" --socket "$LC_SOCKET" "$LC_TEST_IMAGE" "$LC_OTHER_IMAGE" &
+cat > "$RUNNER_TEMP/tenants.json" <<EOF
+{"tenant-1":{"images":["$LC_TEST_IMAGE","$LC_OTHER_IMAGE"],"slots":6},
+ "tenant-2":{"images":["$LC_TEST_IMAGE"],"slots":1}}
+EOF
+python3 -u runtime/broker.py --tenants "$RUNNER_TEMP/tenants.json" --policy "$RUNNER_TEMP/policy.json" --socket "$LC_SOCKET" &
 broker=$!
 trap 'kill "$broker" || true; docker rm -f fixture; docker network rm lc-egress; docker ps -a --filter label=io.lc.managed=runner-v1' EXIT
 for _ in {1..100}; do

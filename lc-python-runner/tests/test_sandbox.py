@@ -9,7 +9,7 @@ import time
 import unittest
 
 IMAGE = os.environ["LC_TEST_IMAGE"]
-CLIENT = [os.environ["LC_LAUNCHER"], IMAGE]
+CLIENT = [os.environ["LC_LAUNCHER"], IMAGE, "tenant-1"]
 
 
 def request(function):
@@ -47,7 +47,7 @@ class Sandbox(unittest.TestCase):
         self.probe("network")
 
     def test_service_allowlist(self):
-        command = [CLIENT[0], os.environ["LC_OTHER_IMAGE"]]
+        command = [CLIENT[0], os.environ["LC_OTHER_IMAGE"], "tenant-1"]
         p = subprocess.run(command, input=request("allowed") + b"Q", capture_output=True, timeout=45)
         self.assertEqual(0, p.returncode, p.stderr)
         self.assertEqual(struct.pack("!i", 1) + b"\xff" + struct.pack("<q", 1), p.stdout)
@@ -55,9 +55,21 @@ class Sandbox(unittest.TestCase):
             ["docker", "network", "ls", "-q", "--filter", "label=io.lc.managed=runner-v1"]))
 
     def test_unknown_image_rejected(self):
-        p = subprocess.run(CLIENT[:1] + ["sha256:" + "0" * 64], capture_output=True, timeout=10)
+        p = subprocess.run(CLIENT[:1] + ["sha256:" + "0" * 64, "tenant-1"], capture_output=True, timeout=10)
         self.assertNotEqual(0, p.returncode)
         self.assertIn(b"unapproved image", p.stderr)
+
+    def test_tenant_quotas(self):
+        restricted = [CLIENT[0], IMAGE, "tenant-2"]
+        p = self.hanging(restricted)
+        denied = subprocess.run(restricted, input=request("limits"), capture_output=True, timeout=10)
+        self.assertIn(b"tenant worker quota reached", denied.stderr)
+        self.probe("limits")
+        p.kill()
+        p.wait(5)
+        wrong = [CLIENT[0], os.environ["LC_OTHER_IMAGE"], "tenant-2"]
+        denied = subprocess.run(wrong, input=request("limits"), capture_output=True, timeout=10)
+        self.assertIn(b"unapproved image", denied.stderr)
 
     def test_limits(self):
         self.probe("limits")

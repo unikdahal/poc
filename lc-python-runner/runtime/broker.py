@@ -118,24 +118,49 @@ def run_worker(control, image, files, name, options):
                 process.wait()
 
 
-def serve(control, images, slots, services):
+def admission(path, capacity):
+    tenants = {}
+    images = set()
+    reserved = 0
+    for tenant, config in json.loads(Path(path).read_text()).items():
+        count = config["slots"]
+        if not re.fullmatch("[A-Za-z0-9_.-]{1,96}", tenant) or type(count) is not int or count <= 0:
+            raise ValueError("invalid tenant ID or slot count")
+        allowed = set(config["images"])
+        images.update(allowed)
+        tenants[tenant] = (allowed, threading.BoundedSemaphore(count))
+        reserved += count
+    if reserved > capacity or not images:
+        raise ValueError("tenant reservations must fit the broker's slot budget")
+    for image in images:
+        if not re.fullmatch("sha256:[a-f0-9]{64}", image) or docker("image", "inspect", "-f", "{{.Id}}", image) != image:
+            raise ValueError("only locally installed, approved image IDs are accepted")
+    return tenants, images
+
+
+def serve(control, tenants, slots, services):
     with control, contextlib.ExitStack() as stack:
         stack.callback(slots.release)
         control.settimeout(5)
         files = []
         status = 125
         try:
-            data, files, flags, _ = socket.recv_fds(control, 128, 3, socket.MSG_CMSG_CLOEXEC)
+            data, files, flags, _ = socket.recv_fds(control, 192, 3, socket.MSG_CMSG_CLOEXEC)
             for fd in files:
                 stack.callback(os.close, fd)
             if len(files) != 3 or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC):
                 raise ValueError("invalid descriptor frame")
-            image = data.decode("ascii")
-            if image not in images:
-                raise ValueError("unapproved image")
+            tenant, image = data.decode("ascii").split("\0")
+            if tenant not in tenants or image not in tenants[tenant][0]:
+                raise ValueError("unapproved image or tenant")
+            limit = tenants[tenant][1]
+            if not limit.acquire(blocking=False):
+                raise ValueError("tenant worker quota reached")
+            stack.callback(limit.release)
             status = execute(control, image, files, services.get(image))
         except Exception as error:
-            traceback.print_exc()
+            if not isinstance(error, ValueError):
+                traceback.print_exc()
             if len(files) == 3:
                 with contextlib.suppress(OSError):
                     os.write(files[2], f"supervisor: {error}\n".encode())
@@ -148,16 +173,14 @@ def main():
     parser.add_argument("--socket", default="/run/lc/runner.sock")
     parser.add_argument("--policy")
     parser.add_argument("--slots", type=int, default=8)
-    parser.add_argument("images", nargs="+")
+    parser.add_argument("--tenants", required=True)
     args = parser.parse_args()
-    images = set(args.images)
-    for image in images:
-        if not re.fullmatch("sha256:[a-f0-9]{64}", image) or docker("image", "inspect", "-f", "{{.Id}}", image) != image:
-            parser.error("only locally installed, approved image IDs are accepted")
+    tenants, images = admission(args.tenants, args.slots)
     if docker("info", "-f", "{{.CgroupVersion}}") != "2":
         parser.error("cgroups v2 required")
     services = policy(args.policy, images)
-    slots = threading.BoundedSemaphore(args.slots)
+    # Keep capacity for short admission requests, including quota rejections.
+    slots = threading.BoundedSemaphore(args.slots + 32)
     with open(args.socket + ".lock", "w") as lock, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # One broker per Docker daemon. Recover from a previous supervisor crash.
@@ -175,7 +198,7 @@ def main():
                 if not slots.acquire(blocking=False):
                     connection.close()
                     continue
-                threading.Thread(target=serve, args=(connection, images, slots, services)).start()
+                threading.Thread(target=serve, args=(connection, tenants, slots, services)).start()
         finally:
             Path(args.socket).unlink(missing_ok=True)
 

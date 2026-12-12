@@ -1053,7 +1053,9 @@ impl HistoryProvider {
 
     fn load_store_raw(&self, app_id: &str, attempt: &AttemptListing, hand_off: bool) -> Option<(AppStore, Source, u64)> {
         let key: Key = (app_id.to_string(), attempt.info.attempt_id.clone());
-        if attempt.finished() && let Some(ix) = &self.index && ix.snapshots_enabled() {
+        // Snapshots omit the SQL handoff. A crash between snapshot save and
+        // catalog commit must retry the replay so the index can be rebuilt.
+        if attempt.finished() && let Some(ix) = &self.index && ix.snapshots_enabled() && ix.is_indexed(app_id, attempt) {
             // Cache hits require neither an S3 HEAD nor a rolling-prefix LIST.
             let _slot = self.replays.acquire();
             self.reclaim_if_high();

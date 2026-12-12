@@ -95,7 +95,7 @@ def exercise(root, image, n):
             print(json.dumps(dict(phase=phase, engines=n, seconds=round(elapsed, 2),
                                   sampled_peak_rss=max(peak, status["rssBytes"]), search_ms=times,
                                   query_index_bytes=status["queryIndexBytes"],
-                                  disk_used=run("du", "-sB1", str(data)).split()[0])), flush=True)
+                                  disk_used=run("sudo", "-n", "du", "-sB1", str(data)).split()[0])), flush=True)
         finally:
             subprocess.run(["docker", "logs", "--tail", "10", cid], check=False)
             run("docker", "rm", "-f", cid)

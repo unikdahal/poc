@@ -47,3 +47,36 @@ fn crashed_app_is_listed_as_spark_does_but_not_tailed() {
     assert!(!app.store.jobs.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snapshot_without_index_commit_rebuilds_sql() {
+    let dir = std::env::temp_dir().join(format!("ember-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let root = dir.join("logs");
+    std::fs::create_dir_all(&root).unwrap();
+    let app = "app-fixture-join-smj";
+    std::fs::copy(std::path::Path::new(FIXTURE).with_file_name(app), root.join(app)).unwrap();
+    let conf = Conf::load(&[
+        format!("-Dspark.history.fs.logDirectory=file://{}", root.display()),
+        format!("-Dember.data.dir={}", dir.join("data").display()),
+        "-Dember.index.maxAge=0".into(),
+        "-Dember.warehouse.enabled=false".into(),
+    ]).unwrap();
+    let ix = Arc::new(Indexer::new(&conf).unwrap());
+    let provider = || HistoryProvider::with_index(conf.clone(), Arc::new(FsStore::new(&root, root.display().to_string())), Some(ix.clone()));
+    let first = provider();
+    first.scan();
+    first.drain_index_queue();
+    let a = first.app_listing(app).unwrap().attempts[0].clone();
+    assert!(ix.load_snapshot(&a).is_some());
+    drop(first);
+    ix.catalog.remove_app(app, "").unwrap();
+    ix.queries.remove_engine(app, None).unwrap();
+    assert!(!ix.is_indexed(app, &a));
+    let restarted = provider();
+    restarted.scan();
+    restarted.drain_index_queue();
+    assert!(ix.is_indexed(app, &a));
+    assert!(ix.queries.get(app, None, "exec-0").unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

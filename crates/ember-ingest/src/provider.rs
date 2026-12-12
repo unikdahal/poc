@@ -51,6 +51,8 @@ type LogFingerprint = (u64, i64, Option<u64>);
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LogEntry {
     fingerprint: LogFingerprint,
+    #[serde(default)]
+    finalized: Option<bool>,
     app_id: Option<String>,
     attempt_id: Option<String>,
 }
@@ -302,7 +304,7 @@ impl HistoryProvider {
             SavedListing {
                 version: LISTING_VERSION,
                 log_dir: self.conf.log_directory(),
-                logs: logs.iter().map(|(p, e)| (p.clone(), LogEntry { fingerprint: e.fingerprint, app_id: e.app_id.clone(), attempt_id: e.attempt_id.clone() })).collect(),
+                logs: logs.iter().map(|(p, e)| (p.clone(), LogEntry { fingerprint: e.fingerprint, finalized: e.finalized, app_id: e.app_id.clone(), attempt_id: e.attempt_id.clone() })).collect(),
                 apps: apps.values().cloned().collect(),
             }
         };
@@ -496,7 +498,8 @@ impl HistoryProvider {
                 let path = r.root_path().to_string();
                 seen.insert(path.clone());
                 match logs.get(&path) {
-                    Some(e) if e.fingerprint == r.fingerprint() => {}
+                    Some(e) if e.fingerprint == r.fingerprint()
+                        && (r.last_index().is_none() || e.finalized == Some(r.completed())) => {}
                     _ => changed.push(r),
                 }
             }
@@ -598,14 +601,15 @@ impl HistoryProvider {
                     let app = apps.entry(id.clone()).or_insert_with(|| AppListing { id: id.clone(), name: name.clone(), attempts: vec![] });
                     app.name = name;
                     app.attempts.retain(|a| a.info.attempt_id != attempt_id && a.log_path != path);
+                    let finalized = Some(attempt.final_log);
                     app.attempts.push(attempt);
                     app.attempts.sort_by_key(|a| std::cmp::Reverse(a.info.start_time));
                     // invalidate the loaded UI for this attempt
                     self.cache.lock().retain(|(k, _)| !(k.0 == id && k.1 == attempt_id));
-                    logs.insert(path, LogEntry { fingerprint: fp, app_id: Some(id.clone()), attempt_id });
+                    logs.insert(path, LogEntry { fingerprint: fp, finalized, app_id: Some(id.clone()), attempt_id });
                 }
                 None => {
-                    logs.insert(path, LogEntry { fingerprint: fp, app_id: None, attempt_id: None });
+                    logs.insert(path, LogEntry { fingerprint: fp, finalized: None, app_id: None, attempt_id: None });
                 }
             }
         }
@@ -847,7 +851,11 @@ impl HistoryProvider {
                     self.load_for_index(&app, &a)
                 }
             };
-            let Some(store) = store else { continue };
+            let Some(store) = store else {
+                self.index_failures.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!("replay incomplete for {}, retrying on the next scan", a.log_path);
+                continue;
+            };
             let a = self.refine(&app.id, &a, &store).unwrap_or(a);
             match ix.index(&app.id, &app.name, &a, &store) {
                 Ok(_) => {
@@ -1063,7 +1071,7 @@ impl HistoryProvider {
                     _ if attempt.finished() => {
                         // no usable live state for a finished app: fall through
                         self.tails.lock().remove(&key);
-                        return self.load_completed(&reader, attempt);
+                        return self.load_completed(app_id, &reader, attempt);
                     }
                     _ => {
                         let t = Arc::new(Mutex::new(TailState::new(self.status_conf.clone(), attempt.info.last_updated, &reader)));
@@ -1094,7 +1102,7 @@ impl HistoryProvider {
                         // the final view must be complete: replay instead
                         drop(st);
                         self.tails.lock().remove(&key);
-                        return self.load_completed(&reader, attempt);
+                        return self.load_completed(app_id, &reader, attempt);
                     }
                 }
                 if attempt.finished() {
@@ -1113,13 +1121,18 @@ impl HistoryProvider {
                 return Some((store, Source::Tail, events));
             }
         }
-        self.load_completed(&reader, attempt)
+        self.load_completed(app_id, &reader, attempt)
     }
 
-    fn load_completed(&self, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
+    fn load_completed(&self, app_id: &str, reader: &EventLogReader, attempt: &AttemptListing) -> Option<(AppStore, Source, u64)> {
         let _slot = self.replays.acquire();
         self.reclaim_if_high();
-        let (store, stats) = eventlog::parallel::replay_parallel(reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads);
+        // Plan and stage reads of indexed logs do not need to rebuild the
+        // independent Kyuubi statement history.
+        let collect_sql = self.index.as_ref().is_none_or(|ix| !ix.is_indexed(app_id, attempt));
+        let (store, stats) = eventlog::parallel::replay_checked(
+            reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads, collect_sql,
+        ).map_err(|e| tracing::warn!("read of {} failed: {e}", attempt.log_path)).ok()?;
         tracing::info!(
             "replayed {} ({} events, {:.1} MiB) in {} ms",
             attempt.log_path,

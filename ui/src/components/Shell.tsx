@@ -48,7 +48,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
   },
 ];
 
-function ShortcutsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+function ShortcutsModal({ open, onClose, consoleEnabled }: { open: boolean; consoleEnabled: boolean; onClose: () => void }) {
   if (!open) return null;
   return (
     <div
@@ -73,7 +73,7 @@ function ShortcutsModal({ open, onClose }: { open: boolean; onClose: () => void 
             <div key={g.title}>
               <div className="text-[11px] uppercase tracking-wider text-mist font-semibold mb-2">{g.title}</div>
               <ul className="space-y-2">
-                {g.items.map((it) => (
+                {g.items.filter((it) => consoleEnabled || it.label !== "Go to SQL Console").map((it) => (
                   <li key={it.label} className="flex items-center justify-between gap-4 text-[13px]">
                     <span className="text-ink">{it.label}</span>
                     <span className="flex items-center gap-1 shrink-0">
@@ -161,6 +161,7 @@ const FULL_BLEED = (p: string) => p === "/" || p === "/index.html";
 
 export function Shell({ path, children }: { path: string; children: ReactNode }) {
   const status = useLoad(api.status, []);
+  const consoleEnabled = status.data?.warehouseEnabled !== false;
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pref, setPref] = useState<ThemePref>(themePref());
@@ -196,7 +197,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
       }
       if (now - gPressed.current < 800) {
         const target = NAV.find((n) => n.key === e.key.toLowerCase());
-        if (target) {
+        if (target && (consoleEnabled || target.key !== "s")) {
           e.preventDefault();
           gPressed.current = 0;
           navigate(target.to);
@@ -205,7 +206,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [consoleEnabled]);
 
   const s = status.data as {
     applications?: number;
@@ -215,12 +216,16 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
     listingRead?: number;
     listingToRead?: number;
     rssBytes?: number;
+    diskPressure?: boolean;
+    availableBytes?: number;
+    queryIndexBytes?: number;
+    queryEvictions?: number;
   } | null;
 
   const [collapsed, setCollapsed] = useState(false);
   const current = NAV.find((n) => n.match(path));
   const scanning = (s?.listingRead ?? 0) < (s?.listingToRead ?? 0);
-  const health = status.error ? "Disconnected" : !s ? "Connecting…" : scanning
+  const health = status.error ? "Disconnected" : !s ? "Connecting…" : s.diskPressure ? "Index paused · disk low" : scanning
     ? `Scanning ${count(s.listingRead ?? 0)}/${count(s.listingToRead ?? 0)}`
     : s.indexQueue ? `Indexing ${count(s.indexQueue)}` : "Connected";
 
@@ -230,7 +235,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
       <aside className="sidebar">
         <Link to="/" className="brand" title="Ember home"><Mark /><span>Ember</span></Link>
         <nav aria-label="Main">
-          {NAV.map((n, i) => (
+          {NAV.filter((n) => consoleEnabled || n.key !== "s").map((n, i) => (
             <div key={n.key}>
               {(i === 0 || i === 3) && <div className="nav-heading">{i === 0 ? "Workspace" : "Tools"}</div>}
               <Link to={n.to} current={n === current} className="nav-link" title={n.label}>
@@ -241,10 +246,12 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
         </nav>
         <div className="nav-bottom">
           <section className="server-state" aria-label="Index status">
-            <strong><i className={status.error ? "bg-fail" : s ? "bg-emerald-400" : "bg-mist"} />{health}</strong>
+            <strong><i className={status.error || s?.diskPressure ? "bg-fail" : s ? "bg-emerald-400" : "bg-mist"} />{health}<button className="ml-auto" disabled={status.loading} aria-label="Refresh index status" onClick={status.reload}><Icon name="refresh" size={13} /></button></strong>
             {s && <dl>
               <div><dt>Indexed</dt><dd>{count(s.indexedApplications ?? 0)}</dd></div>
-              <div><dt>Live tails</dt><dd>{count(s.liveTails ?? 0)}</dd></div>
+              {s.queryIndexBytes != null && <div><dt>SQL index</dt><dd>{bytes(s.queryIndexBytes)}</dd></div>}
+              {s.availableBytes != null && <div><dt>Disk free</dt><dd>{bytes(s.availableBytes)}</dd></div>}
+              {!!s.queryEvictions && <div title="Statement files evicted by the disk quota since startup"><dt>Evictions</dt><dd>{count(s.queryEvictions)}</dd></div>}
               {s.rssBytes != null && <div><dt>Server RSS</dt><dd>{bytes(s.rssBytes)}</dd></div>}
             </dl>}
           </section>
@@ -265,8 +272,8 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
         </header>
         <main id="content" tabIndex={-1} className={FULL_BLEED(path) ? "" : "page-body"}>{children}</main>
       </div>
-      {paletteOpen && <CommandPalette open onClose={() => setPaletteOpen(false)} onThemeChange={setPref} />}
-      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      {paletteOpen && <CommandPalette open consoleEnabled={consoleEnabled} onClose={() => setPaletteOpen(false)} onThemeChange={setPref} />}
+      <ShortcutsModal consoleEnabled={consoleEnabled} open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 }

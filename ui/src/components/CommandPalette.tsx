@@ -15,10 +15,12 @@ interface PaletteItem {
 
 export function CommandPalette({
   open,
+  consoleEnabled,
   onClose,
   onThemeChange,
 }: {
   open: boolean;
+  consoleEnabled: boolean;
   onClose: () => void;
   onThemeChange: (p: ThemePref) => void;
 }) {
@@ -56,6 +58,7 @@ export function CommandPalette({
 
     ];
 
+    if (!consoleEnabled) navItems.splice(navItems.findIndex((it) => it.id === "nav-sql"), 1);
     const themeItems: PaletteItem[] = (["light", "dark", "system"] as ThemePref[]).map((t) => ({
       id: `theme-${t}`,
       group: "Theme",
@@ -92,7 +95,7 @@ export function CommandPalette({
           it.group.toLowerCase().includes(q),
       )
       .slice(0, 20);
-  }, [runs, query, onClose, onThemeChange]);
+  }, [runs, query, onClose, onThemeChange, consoleEnabled]);
 
   useEffect(() => {
     setIdx(0);

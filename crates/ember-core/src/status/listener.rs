@@ -501,6 +501,7 @@ pub struct AppStatusListener {
     pub store: AppStore,
     pub sql: SqlListener,
     queries: crate::status::queries::QueryTracker,
+    pub(crate) collect_statements: bool,
     conf: StatusConfig,
     last_update_time: Option<i64>,
     spark_version: String,
@@ -528,6 +529,7 @@ impl AppStatusListener {
             store: AppStore::default(),
             sql: SqlListener::new(retained_sql),
             queries: Default::default(),
+            collect_statements: true,
             conf,
             last_update_time,
             spark_version: crate::config::SPARK_VERSION.to_string(),
@@ -796,7 +798,9 @@ impl AppStatusListener {
     // ----------------------------------------------------------------- events
 
     pub fn on_event(&mut self, ev: &Event) {
-        self.queries.observe(ev);
+        if self.collect_statements {
+            self.queries.observe(ev);
+        }
         match ev {
             Event::LogStart { version } => self.spark_version = version.clone(),
             Event::ApplicationStart { name, id, time, user, attempt_id, driver_logs, driver_attributes } => {
@@ -1708,7 +1712,9 @@ impl AppStatusListener {
         }
         let mut sql = std::mem::take(&mut self.sql);
         sql.flush(&mut self.store);
-        self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.into_statements()));
+        if self.collect_statements {
+            self.store.statements = crate::status::store::StatementSet::new(crate::status::store::Statements::Full(self.queries.into_statements()));
+        }
         self.store.shrink_to_fit();
         self.store
     }

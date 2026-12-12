@@ -62,3 +62,17 @@ def oom(_):
     blocks = []
     while True:
         blocks.append(bytearray(8 * 1024 * 1024))
+
+
+def allowed(_):
+    with socket.create_connection(("lc-service", 8443), timeout=3) as upstream:
+        upstream.sendall(b"GET / HTTP/1.0\r\nHost: service\r\n\r\n")
+        assert b"200 OK" in upstream.recv(256)
+    for address in [("lc-service", 8080), ("169.254.169.254", 80), ("1.1.1.1", 443),
+                    ("10.96.0.1", 443), ("127.0.0.1", 8080)]:
+        try:
+            socket.create_connection(address, timeout=.4).close()
+            raise AssertionError(f"unapproved destination {address}")
+        except OSError:
+            pass
+    return {"x": [1]}

@@ -9,9 +9,16 @@ LC_TEST_IMAGE=$(docker image inspect lc-worker:m -f '{{.Id}}')
 LC_OTHER_IMAGE=$(docker image inspect lc-worker:other -f '{{.Id}}')
 export LC_TEST_IMAGE LC_OTHER_IMAGE LC_HOST_CANARY=outside
 touch /tmp/host-canary
-python3 -u runtime/broker.py --socket "$LC_SOCKET" "$LC_TEST_IMAGE" "$LC_OTHER_IMAGE" &
+# Stand in for a single operator-approved Kubernetes ClusterIP, unreachable from guest bridges.
+docker network create --subnet 10.177.15.0/24 lc-egress
+docker run -d --network lc-egress --ip 10.177.15.2 --name fixture --entrypoint python lc-worker:base -m http.server 8080
+cat > "$RUNNER_TEMP/policy.json" <<EOF
+{"service_cidr":"10.177.15.0/24","relay_image":"$(docker image inspect lc-worker:base -f '{{.Id}}')",
+ "services":{"$LC_OTHER_IMAGE":["10.177.15.2",8080]}}
+EOF
+python3 -u runtime/broker.py --policy "$RUNNER_TEMP/policy.json" --socket "$LC_SOCKET" "$LC_TEST_IMAGE" "$LC_OTHER_IMAGE" &
 broker=$!
-trap 'kill "$broker" || true; docker ps -a --filter label=io.lc.managed=runner-v1' EXIT
+trap 'kill "$broker" || true; docker rm -f fixture; docker network rm lc-egress; docker ps -a --filter label=io.lc.managed=runner-v1' EXIT
 for _ in {1..100}; do
   if [[ -S $LC_SOCKET ]]; then break; fi
   sleep .1
@@ -19,4 +26,8 @@ done
 test -S "$LC_SOCKET"
 python3 tests/test_sandbox.py
 mvn -B -ntp verify
+for _ in {1..100}; do
+  if [[ -z $(docker ps -aq --filter label=io.lc.managed=runner-v1) ]]; then break; fi
+  sleep .1
+done
 test -z "$(docker ps -aq --filter label=io.lc.managed=runner-v1)"

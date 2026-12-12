@@ -34,3 +34,17 @@ def bad(batch):
 
 def wrong(batch):
     return {"x": []}
+
+
+def echo(batch):
+    return {"x": batch.column(0)}
+
+
+def sleep(batch):
+    import time
+    time.sleep(600)
+
+
+def fields(batch):
+    return {"x": batch.column(0), "text": batch.column(1),
+            "flag": batch.column(2), "amount": batch.column(3)}

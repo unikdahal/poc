@@ -18,6 +18,7 @@ private[lc] object Worker {
   })
   monitor.setRemoveOnCancelPolicy(true)
   private val active = java.util.concurrent.ConcurrentHashMap.newKeySet[ProcessHandle]()
+  private[lc] def activeCount: Int = active.size()
   sys.addShutdownHook { active.forEach(p => p.destroyForcibly()) }
 }
 

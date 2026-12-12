@@ -46,6 +46,14 @@ class Sandbox(unittest.TestCase):
     def test_empty_network_allowlist(self):
         self.probe("network")
 
+    def test_service_allowlist(self):
+        command = [CLIENT[0], os.environ["LC_OTHER_IMAGE"]]
+        p = subprocess.run(command, input=request("allowed") + b"Q", capture_output=True, timeout=45)
+        self.assertEqual(0, p.returncode, p.stderr)
+        self.assertEqual(struct.pack("!i", 1) + b"\xff" + struct.pack("<q", 1), p.stdout)
+        self.assertFalse(subprocess.check_output(
+            ["docker", "network", "ls", "-q", "--filter", "label=io.lc.managed=runner-v1"]))
+
     def test_unknown_image_rejected(self):
         p = subprocess.run(CLIENT[:1] + ["sha256:" + "0" * 64], capture_output=True, timeout=10)
         self.assertNotEqual(0, p.returncode)

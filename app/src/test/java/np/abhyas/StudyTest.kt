@@ -30,8 +30,8 @@ class StudyTest {
         p.submit(s,11)
         assertEquals(1,p.mocks.size)
         assertEquals(1,s.score)
-        assertEquals(3,p.records.size)
-        assertTrue(p.records.getValue("c").missed)
+        assertEquals(2,p.records.size)
+        assertFalse("c" in p.records)
         assertEquals(1,p.records.getValue("a").attempts)
     }
 }

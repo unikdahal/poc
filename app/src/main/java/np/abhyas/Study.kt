@@ -1,7 +1,7 @@
 package np.abhyas
 
 import java.time.LocalDate
-import java.util.Random
+import kotlin.random.Random
 import kotlin.math.min
 
 val chapters = listOf("Electrical & electronics", "Digital logic & processors", "C and C++",
@@ -26,8 +26,11 @@ data class Card(val id:String,val topic:String,val family:String,val kind:String
 data class Bank(val topics:Map<String,Topic>, val cards:List<Card>)
 
 data class Record(var attempts:Int=0, var correct:Int=0, var streak:Int=0,
-                  var due:Long=0, var last:Long=0, var missed:Boolean=false) {
+                  var due:Long=0, var last:Long=0, var missed:Boolean=false,
+                  var firstHit:Boolean=false, var wrong:Int=0, var assisted:Int=0) {
     fun grade(now:Long, hit:Boolean, unsure:Boolean) {
+        if(attempts==0)firstHit=hit && !unsure
+        if(!hit)wrong++ else if(unsure) assisted++
         attempts++
         if (hit) correct++
         missed = !hit || unsure
@@ -43,12 +46,27 @@ data class Record(var attempts:Int=0, var correct:Int=0, var streak:Int=0,
     }
 }
 data class Session(val title:String, val ids:List<String>, val end:Long=0,
-                   var index:Int=0, val seed:Long=Random().nextLong(),
+                   var index:Int=0, val seed:Long=Random.nextLong(),
                    val picks:MutableMap<String,Int> = mutableMapOf(),
                    val flags:MutableSet<String> = mutableSetOf(),
                    val unsure:MutableSet<String> = mutableSetOf(),
                    var finished:Long=0) {
+    var started=System.currentTimeMillis()
+    val elapsed=mutableMapOf<String,Long>()
+    val eliminated=mutableMapOf<String,MutableSet<Int>>()
+    val hints=mutableSetOf<String>()
+    var draft:Int?=null
+    var flash=false
     val mock get() = end>0
+    val full get()=mock && ids.size==100
+    val answered get()=picks.count{it.value>=0}
+    val retry get()=ids.filter{picks[it]!=0 || it in flags || it in unsure}
+    val blanks get()=ids.size-answered
+    val duration get()=elapsed.values.sum()
+    fun canAnswer(now:Long)=finished==0L && (!mock || now<end)
+    fun recordTime(id:String,delta:Long) {
+        if(id in ids && delta>0)elapsed[id]=(elapsed[id]?:0)+delta
+    }
     val score get() = picks.values.count { it==0 }
     val id get() = ids[index]
     fun order():List<Int> = (0..3).shuffled(Random(seed xor id.hashCode().toLong()))
@@ -60,20 +78,31 @@ data class Progress(
     val mocks:MutableList<Session> = mutableListOf(),
     val daily:MutableMap<String,Int> = mutableMapOf(),
     var practice:Session?=null, var exam:Session?=null, var recent:Session?=null,
-    var conceal:Boolean=false, var dark:Boolean=false
+    val history:MutableList<Session> = mutableListOf(),
+    val dailyHits:MutableMap<String,Int> = mutableMapOf(),
+    val mistakes:MutableMap<String,String> = mutableMapOf(),
+    val read:MutableSet<String> = mutableSetOf(),
+    var target:Int=85, var dailyGoal:Int=30,
+    var startDate:Long=np.abhyas.firstDay.toEpochDay(), var minutes:Int=120,
+    var conceal:Boolean=false, var dark:Boolean=false, var large:Boolean=false
 ) {
     fun grade(id:String,pick:Int,unsure:Boolean,now:Long) {
         records.getOrPut(id){Record()}.grade(now,pick==0,unsure)
-        val date=LocalDate.now().toString()
+        val date=java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
+        if(pick==0)dailyHits[date]=(dailyHits[date]?:0)+1
         daily[date]=(daily[date]?:0)+1
     }
     fun submit(s:Session, now:Long) {
         if(s.finished!=0L) return
         if(s.mock) {
-            s.ids.forEach { grade(it,s.picks[it]?:-1,it in s.flags,now) }
+            // Untouched blanks count against exam marks only. They do not manufacture study history.
+            s.picks.forEach { (id,k)-> grade(id,k,id in s.flags,now) }
             mocks.add(0,s)
+            if(mocks.size>80)mocks.removeAt(mocks.lastIndex)
             exam=null
         } else {
+            history.add(0,s)
+            if(history.size>50)history.removeAt(history.lastIndex)
             recent=s
             practice=null
         }
@@ -102,15 +131,48 @@ class Study(val bank:Bank,val p:Progress) {
         return list.filter { it.id !in p.records }.shuffled()
             .sortedBy { it.family in familySeen }.distinctBy { it.family }
     }
+    val families = cards.groupBy {it.family}
+    fun progress(list:List<Card>):Triple<Int,Int,Int> {
+        val methods=list.groupBy{it.family}.values
+        var started=0;var retained=0
+        for(method in methods) {
+            val records=method.mapNotNull{p.records[it.id]}
+            if(records.isNotEmpty())started++
+            if(records.any{it.streak>=2} && records.none{it.missed})retained++
+        }
+        return Triple(started,retained,methods.size)
+    }
+    fun recovery(limit:Int,now:Long):List<Card> {
+        val missed=cards.filter{p.records[it.id]?.missed==true}
+            .sortedBy{p.records.getValue(it.id).due}
+        val result=mutableListOf<Card>()
+        for(c in missed.distinctBy{it.family}) {
+            // If the failed item is still fresh use a different example first.
+            val sibling=fresh(families.getValue(c.family)).firstOrNull()
+            result+=if(p.records.getValue(c.id).due>now && sibling!=null) sibling else c
+            if(result.size==limit)break
+        }
+        return result
+    }
+    fun checkpoint(now:Long):Session {
+        val chosen=(1..10).flatMap{ chapter->
+            val pool=cards.filter{it.chapter==chapter}
+            val foundation=session(pool.filter{it.kind=="Concept"},1,now).first()
+            val applied=session(pool.filter{it.kind!="Concept" && it.topic!=foundation.topic},1,now).first()
+            listOf(foundation,applied)
+        }.shuffled()
+        return Session("20-question diagnostic",chosen.map{it.id},now+24*MINUTE).apply{started=now}
+    }
     fun guided(t:String,now:Long):List<Card> {
         val list=topic(t)
         val seenFamilies=list.filter {it.id in p.records}.map {it.family}.toSet()
         // On the first pass interleave the first prompt from successive lessons.
         // Repeating the day brings in applied questions and previously missed concepts.
         val concepts=list.filter { it.kind=="Concept" && it.id !in p.records }.sortedBy {it.family.last()}
-        val applied=list.filter {it.kind!="Concept" && it.family !in seenFamilies}.shuffled().distinctBy {it.family}
+        val applied=list.filter {it.kind!="Concept" && it.kind!="Case" && it.family !in seenFamilies}.shuffled().distinctBy {it.family}
         val review=due(now).filter{it.topic==t}
-        val intro=if(seenFamilies.isEmpty())concepts.take(3) else concepts.take(1)+applied.take(1)
+        val cases=list.filter{it.kind=="Case" && it.id !in p.records}
+        val intro=if(seenFamilies.isEmpty())concepts.take(3) else cases.take(1)+applied.take(1)+concepts.take(1)
         return (review.take(1)+intro+concepts+session(list,3,now)).distinctBy {it.family}.take(3)
     }
     fun session(list:List<Card>,limit:Int,now:Long):List<Card> {
@@ -122,8 +184,9 @@ class Study(val bank:Bank,val p:Progress) {
     }
     fun mixed(limit:Int,now:Long):List<Card> {
         val pool=weak().take(4).flatMap { topic(it) }
+        val targeted=recovery(limit/3,now)
         val focus=session(pool,limit/3,now)
-        return (due(now).take(limit/3)+focus+session(cards,limit,now)).distinctBy { it.family }.take(limit).shuffled()
+        return (due(now).take(limit/3)+targeted+focus+session(cards,limit+2,now)).distinctBy { it.scenario }.take(limit).shuffled()
     }
     fun mock(split:List<Int>,now:Long):Session {
         val used=p.mocks.flatMap { it.ids }.toSet()
@@ -142,6 +205,6 @@ class Study(val bank:Bank,val p:Progress) {
         }
         val all=if(split==modelSplit) base+extra else (base+extra).shuffled()
         check(all.size==100 && all.distinctBy { it.family }.size==100)
-        return Session(if(split==modelSplit) "Model layout" else "Balanced mock",all.map { it.id },now+MOCK_TIME)
+        return Session(if(split==modelSplit) "Model layout" else "Balanced mock",all.map { it.id },now+p.minutes*MINUTE).apply {started=now}
     }
 }

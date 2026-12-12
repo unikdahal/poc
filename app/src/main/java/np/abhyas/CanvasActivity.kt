@@ -1,6 +1,7 @@
 package np.abhyas
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
+import androidx.core.view.WindowCompat
 import android.content.Context
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
@@ -13,7 +14,7 @@ import kotlin.math.roundToInt
 private fun LinearLayout.params(weight:Float=0f)=LinearLayout.LayoutParams(
     if(weight>0) 0 else -1,-2,weight)
 
-class Palette(private val dark:Boolean) {
+class Palette(val dark:Boolean) {
     fun shade(day:String,night:String)=Color.parseColor(if(dark) night else day)
     val paper=shade("#F5F6F1","#101C1B")
     val surface=shade("#FFFFFF","#1C2D2B")
@@ -24,33 +25,16 @@ class Palette(private val dark:Boolean) {
     val wash=shade("#E0F1E9","#233F36")
     val red=shade("#A1392C","#FFAE9D")
     val blush=shade("#FCE9E2","#4A2A25")
+    val apricot=shade("#E9A568","#EBA76D")
     val pine=Color.rgb(15,64,56)
     val lime=Color.rgb(211,243,150)
 }
 
-class Ridge(context:Context):View(context) {
-    private val p=Paint(Paint.ANTI_ALIAS_FLAG)
-    private val path=Path()
-    override fun onDraw(c:Canvas) {
-        val w=width.toFloat()
-        val h=height.toFloat()
-        p.color=Color.rgb(255,183,118)
-        c.drawCircle(w*.77f,h*.33f,h*.21f,p)
-        fun mountain(col:Int,vararg xy:Float) {
-            p.color=col
-            path.reset()
-            path.moveTo(0f,h)
-            for(i in xy.indices step 2) path.lineTo(xy[i]*w,xy[i+1]*h)
-            path.lineTo(w,h);path.close()
-            c.drawPath(path,p)
-        }
-        mountain(0xff2e7165.toInt(), 0f,.83f,.18f,.48f,.31f,.77f,.58f,.05f,.87f,.79f,1f,.53f)
-        mountain(0xff7fc9a5.toInt(),0f,.58f,.09f,.77f,.24f,.28f,.38f,.67f,.43f,.53f,.65f,.9f,.88f,.39f,1f,.67f)
-        mountain(0xffd3f396.toInt(),0f,.77f,.2f,.97f,.52f,.38f,.72f,.9f,.84f,.67f,1f,.88f)
+open class CanvasActivity:ComponentActivity() {
+    var typeScale=1f
+    fun LinearLayout.icon(i:Int,color:Int=colors.teal,size:Int=22) {
+        addView(Glyph(this@CanvasActivity,i,color),LinearLayout.LayoutParams(dp(size),dp(size)).apply {gravity=Gravity.CENTER})
     }
-}
-
-open class CanvasActivity:Activity() {
     var colors=Palette(false)
     lateinit var root:LinearLayout
     lateinit var body:LinearLayout
@@ -81,8 +65,8 @@ open class CanvasActivity:Activity() {
     fun LinearLayout.label(s:String,size:Int=15,color:Int=colors.ink,bold:Boolean=false,gap:Int=0,
                            weight:Float=0f,center:Boolean=false):TextView {
         val t=TextView(this@CanvasActivity)
-        t.text=s;t.textSize=size.toFloat();t.setTextColor(color)
-        t.typeface=Typeface.create(if(bold) "sans-serif-medium" else "sans-serif",Typeface.NORMAL)
+        t.text=s;t.textSize=size*(if(size in 15..22)typeScale else 1f);t.setTextColor(color)
+        t.typeface=Typeface.create(if(bold) "sans-serif-medium" else "sans-serif",if(bold && size>=21) Typeface.BOLD else Typeface.NORMAL)
         t.setLineSpacing(dp(2).toFloat(),1f)
         if(center)t.gravity=Gravity.CENTER
         addView(t,params(weight).apply{topMargin=dp(gap)})
@@ -114,8 +98,10 @@ open class CanvasActivity:Activity() {
     fun frame() {
         root=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setBackgroundColor(colors.paper)}
         window.statusBarColor=colors.paper;window.navigationBarColor=colors.paper
-        window.decorView.systemUiVisibility=if(colors.paper==Palette(false).paper)
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0
+        WindowCompat.getInsetsController(window,window.decorView).apply {
+            isAppearanceLightStatusBars=!colors.dark
+            isAppearanceLightNavigationBars=!colors.dark
+        }
         root.setOnApplyWindowInsetsListener { v,ins ->
             if(android.os.Build.VERSION.SDK_INT>=35) {
                 val safe=ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
@@ -123,8 +109,8 @@ open class CanvasActivity:Activity() {
             }
             ins
         }
-        scroll=ScrollView(this)
-        body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(19,20)}
+        scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false}
+        body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(18,15)}
         scroll.addView(body,FrameLayout.LayoutParams(-1,-2))
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         foot=root.box(fill=colors.surface)

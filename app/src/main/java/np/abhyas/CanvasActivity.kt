@@ -13,7 +13,7 @@ import kotlin.math.roundToInt
 private fun LinearLayout.params(weight:Float=0f)=LinearLayout.LayoutParams(
     if(weight>0) 0 else -1,-2,weight)
 
-class Palette(dark:Boolean) {
+class Palette(private val dark:Boolean) {
     fun shade(day:String,night:String)=Color.parseColor(if(dark) night else day)
     val paper=shade("#F5F6F1","#101C1B")
     val surface=shade("#FFFFFF","#1C2D2B")
@@ -124,7 +124,7 @@ open class CanvasActivity:Activity() {
         }
         scroll=ScrollView(this)
         body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(19,20)}
-        scroll.addView(body,ScrollView.LayoutParams(-1,-2))
+        scroll.addView(body,FrameLayout.LayoutParams(-1,-2))
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         foot=root.box(fill=colors.surface)
         setContentView(root)

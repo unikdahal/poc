@@ -1,0 +1,32 @@
+[Unit]
+Description=Spark batch supervisor for %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=spark-ha
+Group=spark-ha
+StateDirectory=batch-ha
+WorkingDirectory=/var/lib/batch-ha
+EnvironmentFile=/etc/batch-ha/environment
+LoadCredential=postgres:/etc/batch-ha/secrets/postgres
+LoadCredential=spark:/etc/batch-ha/secrets/spark
+Environment=HA_DB_PASSWORD_FILE=%d/postgres
+Environment=HA_SPARK_SECRET_FILE=%d/spark
+ExecStart=/opt/batch-ha/bin/ha run %i /etc/batch-ha/jobs/%i.properties
+Restart=on-failure
+RestartPreventExitStatus=20
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

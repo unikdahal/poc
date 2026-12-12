@@ -20,7 +20,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 
-case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String) {
+case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef) {
   def client: ShuffleClient = ShuffleClient.get(app, host, port,
     SparkUtils.fromSparkConf(SparkEnv.get.conf), UserIdentifier(tenant, user))
 }
@@ -33,16 +33,47 @@ case class Proof(bytes: Long = 0, rows: Long = 0, high: Long = 0, low: Long = 0)
 }
 
 case class Receipt(map: Int, attempt: Int, reducers: Array[Proof])
+
+/** Spark invokes the result handler once per accepted map. Fold each vector immediately
+  * so that retained driver state is proportional to maps + reducers. */
+private[ha] final class Receipts(maps: Int, reducers: Int) {
+  val attempts: Array[Int] = Array.fill(maps)(-1)
+  val totals: Array[Proof] = Array.fill(reducers)(Proof())
+
+  def accept(index: Int, receipt: Receipt): Unit = {
+    require(index == receipt.map && attempts(index) == -1 && receipt.attempt >= 0)
+    require(receipt.reducers.length == totals.length)
+    attempts(index) = receipt.attempt
+    var r = 0
+    while (r < totals.length) {
+      if (receipt.reducers(r).rows > 0) totals(r) = totals(r) + receipt.reducers(r)
+      r += 1
+    }
+  }
+  def verify(winners: Array[Int]): Unit = {
+    require(attempts.forall(_ >= 0) && java.util.Arrays.equals(attempts, winners),
+      "Celeborn winners differ from Spark's accepted map attempts")
+  }
+}
+
 case class Seal(shuffle: Int, first: Int, winners: Array[Int], totals: Array[Proof],
-    locations: Array[Array[String]]) {
+    locations: Array[Array[String]], archive: Option[Archive] = None,
+    locationDigest: String = "") {
+  def durable: Seal = {
+    require(archive.isDefined)
+    copy(locations = Array.empty, locationDigest = Codec.digest(locations))
+  }
+
   def end: Int = first + winners.length
   def validate(reducers: Int): Unit = {
     require(shuffle > 0 && first >= 0 && winners.nonEmpty && winners.forall(_ >= 0))
-    require(totals.length == reducers && locations.length == reducers)
+    archive.foreach(_.validate(totals))
+    val archived = locations.isEmpty && archive.isDefined && locationDigest.matches("[a-f0-9]{64}")
+    require(totals.length == reducers && (archived || locations.length == reducers))
     totals.indices.foreach { r =>
       val t = totals(r)
       require(t.bytes >= 0 && t.rows >= 0 && (t.rows > 0 || t == Proof()))
-      require(t.rows == 0 || (t.bytes > 0 && locations(r).nonEmpty), s"Missing reducer $r")
+      require(t.rows == 0 || (t.bytes > 0 && (archived || locations(r).nonEmpty)), s"Missing reducer $r")
     }
   }
 }
@@ -50,6 +81,11 @@ case class Seal(shuffle: Int, first: Int, winners: Array[Int], totals: Array[Pro
 object Codec {
   private val mapper = new ObjectMapper().registerModule(DefaultScalaModule)
   def encode(value: Any): String = mapper.writeValueAsString(value)
+  def digest(value: Any): String = {
+    val sha = MessageDigest.getInstance("SHA-256")
+    mapper.writeValue(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), sha), value)
+    sha.digest().map("%02x".format(_)).mkString
+  }
   def decode[A](value: String, clazz: Class[A]): A = mapper.readValue(value, clazz)
 }
 
@@ -102,6 +138,11 @@ object CelebornIO {
       case other => throw new IllegalArgumentException(other.toString)
     }
     val buffers = new java.util.LinkedHashMap[Int, Buffer](64, 0.75f, true)
+    // Spread the buffer budget across reducers to avoid evicting on almost every
+    // row when a query has hundreds of hash partitions.
+    val maxBuffers = math.min(4096, reducers)
+    val threshold = math.min(TargetFrame, 16 * 1024 * 1024 / maxBuffers)
+    val crypto = endpoint.key.cipher(endpoint.app, shuffle)
     val totals = Array.fill(reducers)(Proof())
     var sequence = 0
     def flush(reducer: Int): Unit = {
@@ -109,9 +150,10 @@ object CelebornIO {
       buffer.bytes.write(new Array[Byte](Footer))
       val frame = buffer.bytes.toByteArray
       ByteBuffer.wrap(frame).putInt(frame.length).putInt(map).putInt(sequence).putInt(buffer.count)
-      sequence = Math.incrementExact(sequence)
       totals(reducer) = totals(reducer) + sign(frame)
-      val sent = client.pushData(shuffle, map, attempt, reducer, frame, 0, frame.length, maps, reducers)
+      val packet = crypto.encode(frame, reducer, context.taskAttemptId(), sequence)
+      sequence = Math.incrementExact(sequence)
+      val sent = client.pushData(shuffle, map, attempt, reducer, packet, 0, packet.length, maps, reducers)
       require(sent > 0, s"Celeborn rejected shuffle $shuffle map $map")
       context.taskMetrics().shuffleWriteMetrics.incBytesWritten(sent)
       context.taskMetrics().shuffleWriteMetrics.incRecordsWritten(buffer.count)
@@ -123,15 +165,15 @@ object CelebornIO {
         val value = toUnsafe(row)
         val size = value.getSizeInBytes
         require(size <= MaxFrame - Header - Footer - 4, "Row exceeds the protected exchange frame limit")
-        if (!buffers.containsKey(reducer) && buffers.size() >= 64)
+        if (!buffers.containsKey(reducer) && buffers.size() >= maxBuffers)
           flush(buffers.keySet().iterator().next())
-        if (buffers.containsKey(reducer) && buffers.get(reducer).bytes.size() + 4 + size > TargetFrame)
+        if (buffers.containsKey(reducer) && buffers.get(reducer).bytes.size() + 4 + size > threshold)
           flush(reducer)
         val b = buffers.computeIfAbsent(reducer, _ => new Buffer)
         b.out.writeInt(size)
         b.out.write(value.getBytes)
         b.count += 1
-        if (b.bytes.size() >= TargetFrame) flush(reducer)
+        if (b.bytes.size() >= threshold) flush(reducer)
       }
       while (!buffers.isEmpty) flush(buffers.keySet().iterator().next())
       client.mapperEnd(shuffle, map, attempt, maps, reducers)
@@ -141,15 +183,11 @@ object CelebornIO {
 
   /** updateFileGroup waits for final commit. An unregistered shuffle can return empty
     * groups. Require an exact vector of accepted Spark attempts, even for empty maps. */
-  def seal(endpoint: Endpoint, id: Int, first: Int, reducers: Int, receipts: Array[Receipt]): Seal = {
+  private[ha] def seal(endpoint: Endpoint, id: Int, first: Int, reducers: Int,
+      receipts: Receipts): Seal = {
     val groups = endpoint.client.updateFileGroup(id, 0)
-    require(groups.mapAttempts != null && groups.mapAttempts.length == receipts.length)
-    val totals = Array.fill(reducers)(Proof())
-    receipts.zipWithIndex.foreach { case (receipt, i) =>
-      require(receipt.map == i && groups.mapAttempts(i) == receipt.attempt,
-        s"Celeborn winner differs for shuffle $id map $i")
-      totals.indices.foreach(r => totals(r) = totals(r) + receipt.reducers(r))
-    }
+    receipts.verify(groups.mapAttempts)
+    val totals = receipts.totals
     // Only full reducer reads are supported. Do not publish an ambiguous retry history.
     require(groups.pushFailedBatches == null || groups.pushFailedBatches.isEmpty,
       "Failed-batch exclusions require a new generation")
@@ -163,8 +201,29 @@ object CelebornIO {
     result
   }
 
+  private[ha] val noMetrics = new MetricsCallback {
+    override def incBytesRead(bytes: Long): Unit = ()
+    override def incReadTime(time: Long): Unit = ()
+  }
+
+  private[ha] def stream(client: ShuffleClient, seal: Seal, reducer: Int,
+      context: TaskContext, metrics: MetricsCallback): InputStream = {
+    val shuffle = seal.shuffle
+    val files = new ArrayList(seal.locations(reducer).map { encoded =>
+      val loc = PbSerDeUtils.fromPbPartitionLocation(
+        PbPartitionLocation.parseFrom(Base64.getDecoder.decode(encoded)))
+      require(loc.getId == reducer)
+      loc
+    }.toList.asJava)
+    require(!files.isEmpty, "Expected non-empty reducer")
+    client.readPartition(shuffle, shuffle, reducer,
+      context.attemptNumber(), context.taskAttemptId(), 0, Int.MaxValue,
+      null, files, null, null, null, seal.winners, metrics, true)
+  }
+
   // Keep a single completion callback per task, even for large coalesced reads.
-  final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext) {
+  final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext,
+      conf: org.apache.hadoop.conf.Configuration) {
     private lazy val client = endpoint.client
     private val stats = context.taskMetrics().createTempShuffleReadMetrics()
     private val metrics = new MetricsCallback {
@@ -173,16 +232,19 @@ object CelebornIO {
     }
     private var active: Option[Frames] = None
     private var shuffle = 0
+    private var fromArchive = false
 
     private def checked[A](f: => A): A = try f catch {
-      case NonFatal(e) => throw new java.io.IOException(s"HA_READ_FAILED[$shuffle]", e)
+      case NonFatal(e) =>
+        val marker = if (fromArchive) "HA_ARCHIVE_FAILED" else "HA_LIVE_READ_FAILED"
+        throw new java.io.IOException(s"$marker[$shuffle]", e)
     }
 
     context.addTaskCompletionListener[Unit] { task =>
       try active.foreach { rows =>
         try {
           if (!task.isFailed() && !task.isInterrupted()) checked {
-            while (rows.hasNext) rows.next()
+            rows.verifyRemaining()
           }
         } finally rows.close()
       } finally context.taskMetrics().mergeShuffleReadMetrics()
@@ -192,18 +254,14 @@ object CelebornIO {
       val target = seal.totals(reducer)
       if (target == Proof()) return Iterator.empty
       shuffle = seal.shuffle
+      val app = seal.archive.get.app
+      fromArchive = seal.locations.isEmpty || app != endpoint.app || context.attemptNumber() > 0
+      val crypto = endpoint.key.cipher(app, shuffle)
       checked {
-        val files = new ArrayList(seal.locations(reducer).map { encoded =>
-          val loc = PbSerDeUtils.fromPbPartitionLocation(
-            PbPartitionLocation.parseFrom(Base64.getDecoder.decode(encoded)))
-          require(loc.getId == reducer)
-          loc
-        }.toList.asJava)
-        require(!files.isEmpty, "Expected non-empty reducer")
-        val stream = client.readPartition(shuffle, shuffle, reducer,
-          context.attemptNumber(), context.taskAttemptId(), 0, Int.MaxValue,
-          null, files, null, null, null, seal.winners, metrics, true)
-        val frames = new Frames(stream, fields, target)
+        val source = seal.archive.get
+        val input = if (fromArchive) source.open(conf, reducer)
+          else stream(client, seal, reducer, context, metrics)
+        val frames = new Frames(input, fields, target, Some(crypto), reducer)
         active = Some(frames)
         new Iterator[InternalRow] {
           override def hasNext: Boolean = checked {
@@ -221,7 +279,8 @@ object CelebornIO {
     }
   }
 
-  private[ha] class Frames(input: InputStream, fields: Int, target: Proof) extends Iterator[InternalRow] {
+  private[ha] class Frames(input: InputStream, fields: Int, target: Proof,
+      crypto: Option[FrameCipher] = None, reducer: Int = 0) extends Iterator[InternalRow] {
     private val in = new DataInputStream(input)
     private var actual = Proof()
     private var frame: ByteBuffer = _
@@ -239,12 +298,18 @@ object CelebornIO {
         require(actual == target, "Incomplete or corrupt Celeborn reducer")
         false
       } else {
-        val length = (b << 24) | (in.readUnsignedByte() << 16) |
-          (in.readUnsignedByte() << 8) | in.readUnsignedByte()
+        frame = crypto match {
+          case Some(c) => ByteBuffer.wrap(c.decode(in, b, reducer))
+          case None =>
+            val size = (b << 24) | (in.readUnsignedByte() << 16) |
+              (in.readUnsignedByte() << 8) | in.readUnsignedByte()
+            require(size > Header + Footer && size <= MaxFrame, "Invalid frame length")
+            val data = ByteBuffer.allocate(size).putInt(size)
+            in.readFully(data.array(), 4, size - 4)
+            data
+        }
+        val length = frame.capacity()
         require(length > Header + Footer && length <= MaxFrame, "Invalid frame length")
-        frame = ByteBuffer.allocate(length)
-        frame.putInt(length)
-        in.readFully(frame.array(), 4, length - 4)
         val digest = new Array[Byte](Footer)
         frame.position(length - Footer)
         frame.get(digest)
@@ -258,11 +323,22 @@ object CelebornIO {
         true
       }
     }
-    override def next(): InternalRow = {
-      if (!hasNext) throw new NoSuchElementException
+    private def rowSize(): Int = {
       val size = frame.getInt()
       require(size >= UnsafeRow.calculateBitSetWidthInBytes(fields) + 8 * fields &&
         size % 8 == 0 && size <= frame.remaining())
+      size
+    }
+
+    def verifyRemaining(): Unit = while (hasNext) {
+      val size = rowSize()
+      frame.position(frame.position() + size)
+      remaining -= 1
+    }
+
+    override def next(): InternalRow = {
+      if (!hasNext) throw new NoSuchElementException
+      val size = rowSize()
       val row = new UnsafeRow(fields)
       row.pointTo(frame.array(), org.apache.spark.unsafe.Platform.BYTE_ARRAY_OFFSET.toLong +
         frame.position(), size)

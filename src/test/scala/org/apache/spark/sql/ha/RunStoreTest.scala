@@ -61,7 +61,7 @@ class RunStoreTest {
     assertTrue(store.invalidate(first, key, Digest("generation-1"), strict = true))
     assertEquals("REPLAY_BLOCKED", store.status.state)
     assertEquals(None, store.claim(10000, 3))
-    assertEquals(None, store.read(key))
+    assertEquals(Some("generation-1"), store.read(key))
     assertEquals(Some("sibling"), store.read("seal/k/2"))
     store.allowReplay()
     val second = claim()

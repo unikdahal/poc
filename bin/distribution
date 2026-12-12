@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+name=batch-ha-0.1.0
+dest="target/$name"
+stage=$(mktemp -d target/release.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+root="$stage/$name"
+mkdir -p "$root"/{lib,executor,bin}
+cp bin/ha bin/java17.options "$root/bin/"
+cp -R README.md DESIGN.md examples deploy docs "$root/"
+{
+  echo "target/$name.jar"
+  tr ':' '\n' < target/runtime.cp
+  echo
+} | while IFS= read -r source; do
+  [[ -n "$source" ]] || continue
+  jar=$(basename "$source")
+  [[ ! -e "$root/lib/$jar" ]] || { echo "duplicate jar: $jar" >&2; exit 1; }
+  cp "$source" "$root/lib/$jar"
+  echo "$jar" >> "$root/lib/classpath"
+  case "$jar" in
+    batch-ha-*.jar|comet-spark-*.jar|celeborn-client-spark-*.jar)
+      ln -s "../lib/$jar" "$root/executor/$jar" ;;
+  esac
+done
+(
+  cd "$root"
+  find lib bin -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+)
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" \
+  | gzip -1n > "$stage/$name.tar.gz"
+mv "$stage/$name.tar.gz" "$dest.tar.gz"
+sha256sum "$dest.tar.gz" > "$dest.tar.gz.sha256"
+cat "$dest.tar.gz.sha256"

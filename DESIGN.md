@@ -2,7 +2,7 @@
 
 **Target architecture for Spark SQL and DataFrame batch execution**
 
-The [implemented proof of concept](README.md) uses a supervised SQL runner, Spark extensions and the stock Celeborn 0.7.0 client. This document also describes future changes to Spark and Celeborn. In particular, master-enforced retention, arbitrary external sink recovery and a deployment controller remain design goals.
+**Status.** This is the original design study. The [current implementation and diagrams](docs/architecture.md) use encrypted, independently verified shared-storage checkpoints to survive loss of Celeborn. The master retention protocol and general external sink connectors below remain alternatives for future work. Use the [operations guide](docs/operations.md) for deployment.
 
 **Decision.** Give a batch run a durable identity that outlives its Spark driver. When the driver dies, automatically launch a fresh Spark application. Where the new plan needs a shuffle that the run has already committed, read the original Celeborn partitions directly. Spark never schedules the tasks upstream of that read. The design works even if every original executor disappears.
 

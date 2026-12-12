@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 root=$(cd "$(dirname "$0")/.." && pwd)
-jar="$root/target/batch-ha-0.1.0.jar"
-if [[ ! -f $jar || ! -f "$root/target/runtime.cp" ]]; then
-  echo 'Build first with mvn package' >&2
+if [[ -f "$root/lib/classpath" ]]; then
+  (cd "$root" && sha256sum --quiet --check SHA256SUMS)
+  cp=""
+  while IFS= read -r jar; do
+    cp="${cp:+$cp:}$root/lib/$jar"
+  done < "$root/lib/classpath"
+elif [[ -f "$root/target/batch-ha-0.1.0.jar" && -f "$root/target/runtime.cp" ]]; then
+  cp="$root/target/batch-ha-0.1.0.jar:$(cat "$root/target/runtime.cp")"
+else
+  echo 'Install the release distribution or run mvn package first' >&2
   exit 1
 fi
-exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 -Xmx512m @"$root/bin/java17.options" \
-  -Dha.java.options="$root/bin/java17.options" \
-  -cp "$jar:$(cat "$root/target/runtime.cp")" org.apache.spark.sql.ha.Supervisor "$@"
+exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 "-Xmx${HA_SUPERVISOR_MEMORY:-512m}" \
+  @"$root/bin/java17.options" -Dha.java.options="$root/bin/java17.options" \
+  -cp "$cp" org.apache.spark.sql.ha.Supervisor "$@"

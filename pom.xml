@@ -1,7 +1,7 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>org.example.spark</groupId>
+  <groupId>io.github.unikdahal</groupId>
   <artifactId>batch-ha</artifactId>
   <version>0.1.0</version>
   <properties>
@@ -21,6 +21,10 @@
     </dependency>
     <dependency>
       <groupId>org.apache.celeborn</groupId><artifactId>celeborn-client-spark-3-shaded_2.12</artifactId><version>${celeborn.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.zaxxer</groupId><artifactId>HikariCP</artifactId><version>4.0.3</version>
+      <exclusions><exclusion><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></exclusion></exclusions>
     </dependency>
     <dependency>
       <groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><version>42.7.13</version><scope>runtime</scope>

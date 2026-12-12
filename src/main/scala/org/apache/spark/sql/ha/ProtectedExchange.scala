@@ -28,12 +28,13 @@ private[ha] case class Layout(maps: Int, width: Int, reducers: Int, splits: Stri
 private[ha] case class SavedRange(key: String, seal: Seal, digest: String)
 
 /** One instance per SQL step in the supervised driver. Only immutable read metadata goes to tasks. */
-private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store: RunStore,
-    owner: Owner, rangeMaps: Int, strict: Boolean) {
+private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store: RunStore,
+    owner: Owner, rangeMaps: Int, strict: Boolean, base: String, packBytes: Long) {
+  def endpoint: Endpoint = shuffle.reader()
   private val jobs = new java.util.concurrent.ConcurrentHashMap[String, Future[Vector[Seal]]]()
   private val used = TrieMap.empty[Int, SavedRange]
 
-  def pinRoots(plan: SparkPlan): Unit = {
+  def pinRoots(plan: SparkPlan, required: Boolean): Unit = {
     // Compare only the outermost protected exchanges. A complete exchange correctly
     // hides any number of upstream exchanges on the next attempt.
     def roots(p: SparkPlan): Seq[String] = p match {
@@ -41,6 +42,18 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
       case e: ProtectedExchange => Seq(e.key)
       case _ => p.children.flatMap(roots)
     }
+    val initial = plan match {
+      case a: AdaptiveSparkPlanExec => a.initialPlan
+      case _ => plan
+    }
+    def covered(p: SparkPlan): Boolean = p match {
+      case _: ProtectedExchange => true
+      case _ => p.children.nonEmpty && p.children.forall(covered)
+    }
+    if (required) require(covered(initial),
+      s"Step $step has input paths without a protected exchange")
+    val names = initial.collect { case p => p.getClass.getSimpleName.stripSuffix("Exec") }
+    println(s"HA OPERATORS step=$step names=${names.distinct.mkString(",")}")
     val keys = roots(plan)
     println(s"HA COVERAGE step=$step roots=${keys.size}")
     if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
@@ -52,6 +65,8 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
       store.read(item).map { data =>
         val seal = Codec.decode(data, classOf[Seal])
         seal.validate(layout.reducers)
+        require(seal.archive.isDefined && seal.archive.get.app.startsWith(shuffle.run + "t"),
+          "Missing or foreign checkpoint")
         require(seal.first == first && seal.end == first + layout.count(first))
         SavedRange(item, seal, Digest(data))
       }
@@ -59,13 +74,14 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
 
   def complete(key: String): Boolean = store.read(s"layout/$key").exists { data =>
     val layout = Codec.decode(data, classOf[Layout])
-    ranges(key, layout).length == layout.starts.size
+    val present = store.sealedStarts(key)
+    present.size == layout.starts.size && layout.starts.forall(present.contains)
   }
 
   def invalidate(failure: Throwable): Unit = {
     val messages = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null)
       .map(_.getMessage).mkString("\n")
-    """HA_READ_FAILED\[(\d+)\]""".r.findAllMatchIn(messages)
+    """HA_ARCHIVE_FAILED\[(\d+)\]""".r.findAllMatchIn(messages)
       .flatMap(m => used.get(m.group(1).toInt)).take(1).foreach { saved =>
       if (store.invalidate(owner, saved.key, saved.digest, strict)) {
         println(s"HA INVALIDATE ${saved.key} shuffle=${saved.seal.shuffle}")
@@ -84,7 +100,7 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
         Seq(f.urlEncodedPath, f.start.toString, f.length.toString, f.fileSize.toString,
           f.modificationTime.toString, f.partitionValues.toString)
       })
-      Layout(parts.length, rangeMaps, reducers, Digest(Codec.encode(manifest)))
+      Layout(parts.length, rangeMaps, reducers, Codec.digest(manifest))
     } else {
       // Comet 1.2 serializes the native scan's file offsets, lengths and partition
       // values in each task. Injector names contain ephemeral IDs, so hash the data.
@@ -94,7 +110,7 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
           (p.index, p.filePaths, p.planDataByKey.values.head)
       }
       if (native.length == parts.length) Layout(parts.length, rangeMaps, reducers,
-        Digest(Codec.encode(native))) else whole
+        Codec.digest(native)) else whole
     }
   }
 
@@ -110,27 +126,30 @@ private[ha] final class Recovery(val step: String, val endpoint: Endpoint, store
       require(layoutFor(rdd, layout.numPartitions) == spec,
         "Physical split assignment changed during recovery")
     }
-    val remote = endpoint
     val attrs = child.output
     spec.starts.map { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
-          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length}")
+          store.retained(owner, hit.seal.winners.length)
+          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=archive")
           hit
         case None =>
+          val remote = shuffle.writer()
           val count = spec.count(first)
           val id = store.allocate(owner)
           println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName}")
           // Register even if every mapper is empty. The remote manager must know the expected
           // number of maps before it can distinguish empty output from an unknown shuffle.
           remote.client.getPartitionLocation(id, count, layout.numPartitions)
-          val receipts = rdd.context.runJob(rdd, (ctx: TaskContext, rows: Iterator[InternalRow]) =>
+          val receipts = new Receipts(count, layout.numPartitions)
+          rdd.context.runJob(rdd, (ctx: TaskContext, rows: Iterator[InternalRow]) =>
             CelebornIO.write(remote, id, first, count, layout, attrs, ctx, rows),
-            first until (first + count))
-          val seal = CelebornIO.seal(remote, id, first, layout.numPartitions, receipts)
-          val data = Codec.encode(seal)
+            first until (first + count), receipts.accept _)
+          val committed = CelebornIO.seal(remote, id, first, layout.numPartitions, receipts)
+          val seal = Archive.persist(rdd.context, remote, base, committed, attrs.size, packBytes)
+          val data = Codec.encode(seal.durable)
           val item = s"seal/$key/$first"
-          store.record(owner, item, data)
+          store.seal(owner, item, data, count, seal.archive.get.packs.map(_.offsets.last).sum)
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, seal, Digest(data))
       }
@@ -165,12 +184,13 @@ private case class RetainedPartition(index: Int, spec: ShufflePartitionSpec) ext
   * submit the original map stage, including after an executor failure. */
 private class RetainedRDD(sc: SparkContext, endpoint: Endpoint, seals: Vector[Seal],
     fields: Int, specs: Array[ShufflePartitionSpec]) extends RDD[InternalRow](sc, Nil) {
+  private val storageConf = new org.apache.spark.util.SerializableConfiguration(sc.hadoopConfiguration)
   override def getPartitions: Array[Partition] =
     Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
   override def compute(split: Partition, context: TaskContext): Iterator[InternalRow] =
     split.asInstanceOf[RetainedPartition].spec match {
       case CoalescedPartitionSpec(from, end, _) =>
-        val reader = new CelebornIO.Reader(endpoint, fields, context)
+        val reader = new CelebornIO.Reader(endpoint, fields, context, storageConf.value)
         (from until end).iterator.flatMap { reducer =>
           seals.iterator.flatMap(reader.read(_, reducer))
         }

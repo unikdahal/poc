@@ -22,6 +22,8 @@ OPENS = "@" + str(ROOT / "bin/java17.options")
 WORK = Path(tempfile.mkdtemp(dir=TARGET, prefix="crash-"))
 CHILDREN = []
 PORTS = set()
+POSTGRES = "--postgres" in sys.argv
+SHUFFLE_SERVICES = []
 
 
 def port():
@@ -68,20 +70,41 @@ def lines(process, name, timeout=240):
 
 def services():
     db, master = port(), port()
+    (WORK / "tmp").mkdir()
+    key = WORK / "frame.key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    os.environ["HA_KEY_FILE"] = str(key)
     os.environ.update(
         HA_JDBC_URL=f"jdbc:h2:tcp://127.0.0.1:{db}/{WORK}/runs",
         CELEBORN_LOCAL_HOSTNAME="127.0.0.1", SPARK_LOCAL_IP="127.0.0.1",
         SPARK_SCALA_VERSION="2.12", SPARK_HOME=str(WORK / "spark"),
-        JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2")
-    for key in ("HA_DB_USER", "HA_DB_PASSWORD"):
+        JAVA_TOOL_OPTIONS=f"-XX:ActiveProcessorCount=2 -Djava.io.tmpdir={WORK}/tmp")
+    for key in ("HA_DB_USER", "HA_DB_PASSWORD", "HA_DB_PASSWORD_FILE", "HA_SPARK_SECRET_FILE"):
         os.environ.pop(key, None)
     jars = WORK / "spark/jars"
     jars.mkdir(parents=True)
     for jar in CP.split(os.pathsep) + [TARGET / "batch-ha-0.1.0.jar"]:
         (jars / Path(jar).name).symlink_to(Path(jar).resolve())
 
-    start("db.log", [JAVA, "-Xmx128m", "-cp", CP, "org.h2.tools.Server",
-                     "-tcp", "-tcpPort", str(db), "-ifNotExists"])
+    if POSTGRES:
+        pg = Path(os.environ["PG_BIN"]).resolve()
+        data = WORK / "postgres"
+        secret = WORK / "pgpassword"
+        spark_secret = WORK / "sparksecret"
+        for item in [secret, spark_secret]:
+            item.write_text(os.urandom(32).hex())
+            item.chmod(0o600)
+        subprocess.run([pg / "initdb", "-D", data, "-U", "ha", "--no-locale", "-E", "UTF8",
+                        "-A", "scram-sha-256", "--pwfile", secret], check=True,
+                       stdout=subprocess.DEVNULL)
+        start("db.log", [pg / "postgres", "-D", data, "-p", str(db), "-h", "127.0.0.1", "-k", ""])
+        os.environ.update(HA_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{db}/postgres",
+                          HA_DB_USER="ha", HA_DB_PASSWORD_FILE=str(secret),
+                          HA_SPARK_SECRET_FILE=str(spark_secret))
+    else:
+        start("db.log", [JAVA, "-Xmx128m", "-cp", CP, "org.h2.tools.Server",
+                         "-tcp", "-tcpPort", str(db), "-ifNotExists"])
     disk = WORK / "disk"
     disk.mkdir()
     settings = WORK / "celeborn.conf"
@@ -105,6 +128,7 @@ celeborn.worker.monitor.disk.enabled false
             "-cp", str(CE / (role + "-jars") / "*"),
             f"org.apache.celeborn.service.deploy.{role}.{role.title()}",
             "--properties-file", str(settings)])
+        SHUFFLE_SERVICES.append(process)
     if not any("Register worker successfully" in line for line in lines(process, "worker.log", 60)):
         raise RuntimeError("Celeborn worker failed to register")
     return master
@@ -117,6 +141,8 @@ def job(master, name, sql=None, cluster=False):
                     if line and not line.startswith("#"))
     settings.update({"spark.celeborn.master.endpoints": f"127.0.0.1:{master}",
                      "output": str(WORK / name), "leaseSeconds": "10"})
+    if POSTGRES:
+        settings.update({"mode": "production", "sharedFileSystem": "true", "leaseSeconds": "20"})
     if cluster:
         settings.update({"spark.master": "local-cluster[1,2,1024]",
                          "spark.executor.memory": "512m", "spark.executor.cores": "2",
@@ -125,25 +151,27 @@ def job(master, name, sql=None, cluster=False):
         settings.update({"sql.rollup": sql, "spark.sql.autoBroadcastJoinThreshold": "-1",
                          "rangeMaps": "0"})
     path.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
-    return [str(ROOT / "bin/ha"), "run", name, str(path)]
+    return [os.environ.get("HA_TEST_LAUNCHER", str(ROOT / "bin/ha")), "run", name, str(path)]
 
 
 def hide_input(name):
     files = list((WORK / name).glob("*/seed/1/*.parquet"))
     assert len(files) == 8, files
-    # Keep the path and schema available. None of the original bytes can be scanned.
+    # Preserve metadata for planning, but destroy all Parquet data bytes.
     for file in files:
+        info = file.stat()
         file.unlink()
-        file.touch()
+        file.write_bytes(bytes(info.st_size))
+        os.utime(file, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-def verify(output, term):
+def verify(output, term, count=200000):
     assert f"state=SUCCEEDED term={term}" in output
     result = json.loads(re.search(r"^HA OUTPUT rollup (.+)$", output, re.M)[1])
     assert result["term"] == term
     subprocess.run([JAVA, "-Xmx256m", OPENS, "-cp",
                     f"{TARGET}/classes:{TARGET}/test-classes:{CP}",
-                    "org.apache.spark.sql.ha.CheckOutput", result["path"]], check=True, timeout=60)
+                    "org.apache.spark.sql.ha.CheckOutput", result["path"], str(count)], check=True, timeout=60)
 
 
 def partial_and_full(master):
@@ -159,6 +187,9 @@ def partial_and_full(master):
                 os.kill(driver, signal.SIGKILL)
             if count == 4:
                 stop_group(live)
+                for service in SHUFFLE_SERVICES:
+                    stop_group(service)
+                shutil.rmtree(WORK / "disk")
                 hide_input("ranges")
                 break
     first = (WORK / "active.log").read_text()
@@ -181,6 +212,9 @@ def partial_and_full(master):
 def join(master):
     cmd = job(master, "joined", "SELECT s.k AS k, SUM(s.id) AS total, COUNT(*) AS n "
               "FROM seed s JOIN range(0,200000,1,8) r ON s.id=r.id GROUP BY s.k")
+    file = Path(cmd[-1])
+    file.write_text(file.read_text().replace("200000", "2000000")
+                    + "checkpointPackMiB=1\nspark.sql.shuffle.partitions=8\n")
     process = start("join.log", cmd)
     count = 0
     for line in lines(process, "join.log"):
@@ -195,7 +229,32 @@ def join(master):
     last = re.findall(r"HA SEALED key=(\w+)", before)[-1]
     assert count == 3 and f"HA HIT key={last}" in after and "HA PRODUCE" not in after
     assert process.returncode == 0 and "SortMergeJoin" not in after
-    verify(after, 2)
+    assert sum(map(int, re.findall(r"HA CHECKPOINT .* bytes=(\d+)", before))) > 1000000
+    verify(after, 2, 2000000)
+
+
+def frozen(master):
+    cmd = job(master, "frozen")
+    file = Path(cmd[-1])
+    file.write_text(file.read_text().replace("rangeMaps=2", "rangeMaps=0")
+                    + "heartbeatTimeoutSeconds=8\n")
+    active = start("frozen.log", cmd)
+    standby = None
+    for line in lines(active, "frozen.log"):
+        if line.startswith("HA START"):
+            driver = int(line.split("pid=")[1])
+        if line.startswith("HA COMMIT step=seed term=1"):
+            os.kill(driver, signal.SIGSTOP)
+            standby = start("standby.log", cmd)
+    assert standby is not None and standby.wait(timeout=150) == 0 and active.returncode == 0
+    both = (WORK / "frozen.log").read_text() + (WORK / "standby.log").read_text()
+    assert both.count("HA START") == 2 and "reason=heartbeat_timeout" in both
+    outputs = re.findall(r"^HA OUTPUT rollup (.+)$", both, re.M)
+    assert len(outputs) == 2 and outputs[0] == outputs[1]
+    verify(both, 2)
+    cmd[1] = "metrics"
+    metrics = subprocess.check_output(cmd, cwd=WORK, text=True, timeout=30)
+    assert 'spark_ha_attempts_total{run="frozen"} 2' in metrics
 
 
 def corruption(master):
@@ -212,9 +271,8 @@ def corruption(master):
             count += 1
             if count == 2:
                 os.kill(driver, signal.SIGKILL)
-                app = next((WORK / "damaged").glob("ha*")).name
-                folder = WORK / "disk/celeborn-worker/shuffle_data" / app / "1"
-                file = next(f for f in folder.iterdir() if f.stat().st_size > 0)
+                folder = next((WORK / "damaged/_checkpoints").glob("ha*/1"))
+                file = next(f for f in folder.glob("*.pack") if f.stat().st_size > 0)
                 file.write_bytes(bytes(file.stat().st_size))
     failure = (WORK / "damage.log").read_text()
     assert process.returncode != 0 and "state=REPLAY_BLOCKED term=2" in failure
@@ -231,13 +289,16 @@ if __name__ == "__main__":
     print(f"Logs in {WORK}", flush=True)
     try:
         endpoint = services()
+        if "--ranges-only" not in sys.argv:
+            join(endpoint)
+            corruption(endpoint)
+            frozen(endpoint)
         partial_and_full(endpoint)
-        join(endpoint)
-        corruption(endpoint)
     finally:
         for child in reversed(CHILDREN):
             if child.poll() is None:
                 stop_group(child)
+    shutil.rmtree(WORK / "tmp")
     print("Recovery drills passed", flush=True)
     if "--keep" not in sys.argv:
         shutil.rmtree(WORK)

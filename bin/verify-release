@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Build a portable release, exercise the extracted launcher and report retained logs on failure.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${JAVA_HOME:?Set JAVA_HOME to JDK 17}"
+: "${CELEBORN_HOME:?Set CELEBORN_HOME to the unpacked 0.7.0 release}"
+: "${PG_BIN:?Set PG_BIN to the directory containing initdb and postgres}"
+mvn -B -ntp clean package
+bin/distribution
+release=$(mktemp -d "$PWD/target/installed.XXXXXXXX")
+trap 'rm -rf "$release"' EXIT
+tar -xzf target/batch-ha-0.1.0.tar.gz -C "$release"
+export HA_TEST_LAUNCHER="$release/batch-ha-0.1.0/bin/ha"
+if command -v systemd-analyze >/dev/null; then
+  sed "s|/opt/batch-ha/bin/ha|$HA_TEST_LAUNCHER|" deploy/batch-ha@.service > "$release/batch-ha@.service"
+  systemd-analyze verify "$release/batch-ha@.service"
+fi
+bin/integration-test --postgres "$@"

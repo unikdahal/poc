@@ -18,7 +18,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35],qualifiers="w390dp-h844dp-xhdpi")
+@Config(sdk=[36],qualifiers="w390dp-h844dp-xhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ScreenTest {
     private fun views(v:View):List<View> = if(v is ViewGroup)

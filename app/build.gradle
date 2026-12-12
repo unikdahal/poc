@@ -4,18 +4,17 @@ plugins {
 }
 android {
     namespace 'np.abhyas'
-    compileSdk 35
+    compileSdk 36
     defaultConfig {
-        applicationId 'np.abhyas.nec'
+        applicationId 'np.abhyas.study'
         minSdk 26
-        targetSdk 35
+        targetSdk 36
         versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
         versionName '1.0'
     }
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
         }
     }
     compileOptions {
@@ -33,9 +32,10 @@ tasks.register('studyContent', Exec) {
 }
 tasks.named('preBuild').configure { dependsOn 'studyContent' }
 dependencies {
+    implementation 'androidx.activity:activity:1.10.1'
     implementation 'com.google.code.gson:gson:2.11.0'
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'org.robolectric:robolectric:4.16.1'
 }
 
 tasks.withType(Test).configureEach {

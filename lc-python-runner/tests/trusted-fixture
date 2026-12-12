@@ -1,0 +1,7 @@
+#!/bin/sh
+# Only for checked-in fixtures, never user registrations.
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHONPATH="$PWD/examples"
+export OPENBLAS_NUM_THREADS=1
+exec python -u runtime/worker.py

@@ -1,0 +1,36 @@
+import pyarrow as pa
+import pyarrow.compute as pc
+
+
+def score(batch):
+    x = pc.cast(batch.column(0), pa.int64())
+    return {"x": pc.add(x, 1), "valid": pc.greater(x, 1),
+            "label": pc.cast(x, pa.string())}
+
+
+def combine(batch):
+    return {"x": pc.add(batch.column(0), batch.column(1))}
+
+
+def width(batch):
+    return {"x": [batch.num_columns] * batch.num_rows}
+
+
+def total(batches):
+    value = 0
+    for batch in batches:
+        value += pc.sum(batch.column(0)).as_py() or 0
+    return {"x": [value]}
+
+
+def first(batches):
+    return {"x": [next(batches).column(0)[0].as_py()]}
+
+
+def bad(batch):
+    print("before failure", flush=True)
+    raise RuntimeError("function failed")
+
+
+def wrong(batch):
+    return {"x": []}

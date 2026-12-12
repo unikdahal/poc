@@ -1,0 +1,37 @@
+name: lc-python-runner
+on:
+  push:
+    paths: ['lc-python-runner/**', '.github/workflows/lc-python-runner.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  spark-and-sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: lc-python-runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: lc-python-runner/pom.xml
+      - name: Install pinned gVisor runtime on disposable runner
+        run: |
+          curl -fsSL --retry 3 https://storage.googleapis.com/gvisor/releases/release/20260803.0/x86_64/runsc -o runsc
+          echo '8f87e9a0ed6bec3a50effed65694d2cc71bfe76c0b5e740dcaa58af5af42d83cd441b44d3505abdf3b79e15052dde842e9981fc22c068c05f9ef92e9215becc9  runsc' | sha512sum -c
+          sudo install -m 755 runsc /usr/local/bin/runsc
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+      - name: Exercise real gVisor workers and Spark SQL
+        run: bash tests/ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runner-tests
+          path: lc-python-runner/target/surefire-reports/
+          if-no-files-found: ignore

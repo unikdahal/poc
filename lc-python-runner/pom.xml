@@ -1,0 +1,47 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.lc</groupId>
+  <artifactId>lc-python-runner_2.12</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <scala.version>2.12.18</scala.version>
+    <spark.version>3.5.9</spark.version>
+    <comet.version>1.2.0</comet.version>
+  </properties>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.spark</groupId><artifactId>spark-sql_2.12</artifactId>
+      <version>${spark.version}</version><scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.datafusion</groupId><artifactId>comet-spark-spark3.5_2.12</artifactId>
+      <version>${comet.version}</version><scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version><scope>test</scope>
+    </dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version><configuration><release>17</release></configuration></plugin>
+      <plugin>
+        <groupId>net.alchim31.maven</groupId><artifactId>scala-maven-plugin</artifactId><version>4.9.2</version>
+        <executions>
+          <execution><goals><goal>compile</goal><goal>testCompile</goal></goals></execution>
+        </executions>
+        <configuration><scalaVersion>${scala.version}</scalaVersion>
+          <args><arg>-deprecation</arg><arg>-feature</arg><arg>-unchecked</arg></args>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.5.4</version>
+        <configuration>
+          <argLine>-Xmx1600m -XX:ActiveProcessorCount=3 --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-exports=java.base/sun.security.action=ALL-UNNAMED</argLine>
+          <environmentVariables><SPARK_LOCAL_IP>127.0.0.1</SPARK_LOCAL_IP></environmentVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

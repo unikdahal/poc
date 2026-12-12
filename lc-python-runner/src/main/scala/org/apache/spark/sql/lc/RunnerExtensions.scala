@@ -16,14 +16,17 @@ import org.apache.spark.sql.types.{DataType, StructType}
 import Registry.fail
 
 class RunnerExtensions extends (SparkSessionExtensions => Unit) {
+  private[lc] def resolve(session: SparkSession, name: String): Binding =
+    Registry.resolve(session, name)
+
   override def apply(extensions: SparkSessionExtensions): Unit = {
-    extensions.injectParser((session, delegate) => new RunnerParser(session, delegate))
+    extensions.injectParser((session, delegate) => new RunnerParser(name => resolve(session, name), delegate))
     extensions.injectPostHocResolutionRule(_ => ExtractCalls)
     // A global temporary view can carry an already analyzed plan from another session.
     // Validate its resolved bindings too, even if this query contained no runner syntax.
     extensions.injectCheckRule(session => plan => {
       plan.collectWithSubqueries { case e: Evaluate => e.binding }.foreach { binding =>
-        if (Registry.resolve(session, binding.name) != binding)
+        if (resolve(session, binding.name) != binding)
           fail("A Python invocation cannot cross tenant or registration boundaries")
       }
     })
@@ -33,7 +36,7 @@ class RunnerExtensions extends (SparkSessionExtensions => Unit) {
 
 // Keep the module-qualified call away from Spark's catalog lookup. Everything inside
 // it is still an ordinary Catalyst expression, including nested invocations.
-private final class RunnerParser(session: SparkSession, delegate: ParserInterface)
+private final class RunnerParser(resolve: String => Binding, delegate: ParserInterface)
     extends ParserInterface {
   private def plain(f: UnresolvedFunction): Boolean =
     !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls
@@ -44,7 +47,7 @@ private final class RunnerParser(session: SparkSession, delegate: ParserInterfac
       f.arguments.headOption match {
         case Some(inner: UnresolvedFunction) if inner.nameParts.size == 2 &&
             inner.nameParts.forall(_.matches("[a-zA-Z_][a-zA-Z0-9_]*")) && plain(f) && plain(inner) =>
-          Call(Registry.resolve(session, inner.nameParts.mkString(".")), inner.arguments.size,
+          Call(resolve(inner.nameParts.mkString(".")), inner.arguments.size,
             inner.arguments ++ f.arguments.tail)
         case _ => fail("Expected lc_python_runner(module.function(args...), keys...)")
       }

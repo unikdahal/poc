@@ -72,6 +72,9 @@ jobs:
       - name: Cluster diagnostics
         if: failure()
         run: |
+          kubectl -n lc-engine describe pod lc-executor || true
+          kubectl -n lc-engine logs lc-executor -c broker --tail=40 || true
+          kubectl -n lc-engine logs lc-executor -c spark-kubernetes-executor --tail=70 || true
           kubectl -n lc-workers get jobs,pods -o wide || true
           kubectl -n lc-workers get events --sort-by=.lastTimestamp | tail -40 || true
           docker exec lc-control-plane journalctl -u containerd --no-pager -n 35 || true

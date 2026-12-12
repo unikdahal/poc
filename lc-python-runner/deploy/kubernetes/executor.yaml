@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lc-executor
+  namespace: lc-engine
+spec:
+  # This is a Spark executor pod template, not a standalone Spark application.
+  serviceAccountName: lc-broker
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  securityContext:
+    fsGroup: 22000
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: broker
+      restartPolicy: Always
+      image: BROKER_IMAGE
+      imagePullPolicy: IfNotPresent
+      args:
+        - --executor-uid=185
+        - --tenants=/etc/lc/tenants.json
+        - --kubernetes=/etc/lc/kube.json
+        - --slots=8
+        - --timeout=240
+      startupProbe:
+        exec:
+          command: ["/usr/bin/test", "-S", "/run/lc/runner.sock"]
+        periodSeconds: 1
+        failureThreshold: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests: {cpu: 100m, memory: 128Mi}
+        limits: {cpu: "1", memory: 768Mi}
+      volumeMounts:
+        - {name: socket, mountPath: /run/lc}
+        - {name: broker-tmp, mountPath: /tmp}
+        - {name: broker-config, mountPath: /etc/lc, readOnly: true}
+        - {name: broker-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+  containers:
+    - name: spark-kubernetes-executor
+      image: EXECUTOR_IMAGE
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        runAsUser: 185
+        runAsGroup: 185
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - {name: socket, mountPath: /run/lc, readOnly: true}
+  volumes:
+    - name: socket
+      emptyDir: {medium: Memory, sizeLimit: 1Mi}
+    - name: broker-tmp
+      emptyDir: {medium: Memory, sizeLimit: 32Mi}
+    - name: broker-config
+      configMap:
+        name: lc-worker-policy
+    - name: broker-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - {key: ca.crt, path: ca.crt}
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef: {fieldPath: metadata.namespace}

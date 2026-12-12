@@ -149,7 +149,7 @@ open class CanvasActivity:ComponentActivity() {
             ins
         }
         val side=((resources.configuration.screenWidthDp-620)/2).coerceAtLeast(0)
-        fun LinearLayout.centerPane(){
+        fun View.centerPane(){
             (layoutParams as LinearLayout.LayoutParams).apply{leftMargin=dp(side);rightMargin=dp(side)}
         }
         top=root.box().apply{centerPane()}

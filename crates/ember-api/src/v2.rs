@@ -97,6 +97,8 @@ fn status(p: &Arc<HistoryProvider>) -> R {
         "indexFailures": p.index_failures.load(std::sync::atomic::Ordering::Relaxed),
         "liveTails": p.tail_count(),
         "lastScan": *p.last_scan_ms.lock(),
+        "scansDone": p.scans_done.load(std::sync::atomic::Ordering::Relaxed),
+        "listingFailures": p.listing_failures.load(std::sync::atomic::Ordering::Relaxed),
         "listingToRead": p.listing_total.load(std::sync::atomic::Ordering::Relaxed),
         "listingRead": p.listing_done.load(std::sync::atomic::Ordering::Relaxed),
         "listingMaxAgeMs": p.max_age_ms(),
@@ -128,11 +130,13 @@ pub fn metrics(p: &Arc<HistoryProvider>) -> Response<Body> {
 # HELP ember_findings Diagnostic findings in the catalog.\n# TYPE ember_findings gauge\nember_findings {findings}\n\
 # HELP ember_index_queue Attempts waiting to be indexed.\n# TYPE ember_index_queue gauge\nember_index_queue {}\n\
 # HELP ember_indexed_total Attempts indexed since start.\n# TYPE ember_indexed_total counter\nember_indexed_total {}\n\
+# HELP ember_listing_failures_total Log reads deferred to the next scan after I/O failure.\n# TYPE ember_listing_failures_total counter\nember_listing_failures_total {}\n\
 # HELP ember_index_failures_total Indexing failures since start.\n# TYPE ember_index_failures_total counter\nember_index_failures_total {}\n\
 # HELP ember_live_tails Running applications followed incrementally.\n# TYPE ember_live_tails gauge\nember_live_tails {}\n",
         p.app_count(),
         p.queue_len(),
         p.indexed_total.load(o),
+        p.listing_failures.load(o),
         p.index_failures.load(o),
         p.tail_count()
     );

@@ -16,12 +16,14 @@ const START: i64 = 1_700_000_000_000;
 #[derive(Default)]
 struct VirtualLogs {
     reads: AtomicUsize,
+    fail_at: Option<usize>,
 }
 
 impl LogStore for VirtualLogs {
     fn list(&self, dir: &str) -> io::Result<Vec<Entry>> {
         assert!(dir.is_empty());
-        Ok((0..COUNT).map(|i| Entry {
+        let count = if self.fail_at.is_some() { 1 } else { COUNT };
+        Ok((0..count).map(|i| Entry {
             path: format!("app-{i}"), is_dir: false, len: SIZE, mtime_ms: START + i as i64,
         }).collect())
     }
@@ -31,7 +33,9 @@ impl LogStore for VirtualLogs {
     }
 
     fn open_at(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + Send>> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
+        if Some(self.reads.fetch_add(1, Ordering::Relaxed)) == self.fail_at {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "simulated storage timeout"));
+        }
         let data = if offset == 0 {
             format!("{{\"Event\":\"SparkListenerApplicationStart\",\"App ID\":\"{path}\",\"App Name\":\"{path}\",\"Timestamp\":{START},\"User\":\"etl\"}}\n{{\"Event\":\"SparkListenerEnvironmentUpdate\",\"Spark Properties\":{{}}}}\n")
         } else {
@@ -73,4 +77,24 @@ fn discovery_and_restart_at_twenty_thousand_engines() {
             SIZE * COUNT as u64, start.elapsed().as_millis(), ember_core::util::rss_bytes(), store.reads.load(Ordering::Relaxed));
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_head_or_tail_is_retried_without_a_fingerprint_change() {
+    for fail_at in [0, 1] {
+        let conf = Conf::load(&[
+            "-Dember.listing.maxAge=0".into(),
+            "-Dember.listing.persist=false".into(),
+            "-Dspark.history.fs.endEventReparseChunkSize=64k".into(),
+        ]).unwrap();
+        let store = Arc::new(VirtualLogs { fail_at: Some(fail_at), ..Default::default() });
+        let p = HistoryProvider::new(conf, store.clone());
+        p.scan();
+        assert_eq!(p.app_count(), 0);
+        assert_eq!(p.listing_failures.load(Ordering::Relaxed), 1);
+        p.scan();
+        assert!(p.app_listing("app-0").unwrap().attempts[0].info.completed);
+        p.scan();
+        assert_eq!(store.reads.load(Ordering::Relaxed), fail_at + 3);
+    }
 }

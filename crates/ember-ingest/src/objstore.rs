@@ -477,12 +477,14 @@ impl Read for RangedRead {
             let end = (self.pos + self.next).min(self.size);
             self.buf = match self.r.read(self.pos..end) {
                 Ok(b) => b,
-                Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => return Ok(0),
+                Err(e) if e.kind() == opendal::ErrorKind::RangeNotSatisfied => {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "object shrank during range read"));
+                }
                 Err(e) => return Err(io_err(e)),
             };
             let got = self.buf.remaining() as u64;
             if got == 0 {
-                return Ok(0);
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty range before listed object end"));
             }
             self.pos += got;
             self.next = (self.next * 2).min(self.max_range);

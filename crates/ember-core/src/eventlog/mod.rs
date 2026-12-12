@@ -5,7 +5,8 @@ pub mod codec;
 pub mod parallel;
 pub mod tail;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::events::{self, Event};
@@ -13,6 +14,27 @@ use crate::status::listener::AppStatusListener;
 use crate::status::model::{ApplicationAttemptInfo, ApplicationInfo};
 use crate::status::store::AppStore;
 use crate::storage::{Entry, LogStore};
+
+// Codecs tolerate truncated Spark streams, but an exhausted S3 retry
+// must never turn a partially downloaded store into a committed index.
+struct CheckedRead {
+    input: Box<dyn Read + Send>,
+    failed: Arc<AtomicBool>,
+    remaining: u64,
+}
+
+impl Read for CheckedRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.input.read(buf);
+        match &result {
+            Ok(0) if !buf.is_empty() && self.remaining > 0 => self.failed.store(true, Ordering::Relaxed),
+            Ok(n) => self.remaining = self.remaining.saturating_sub(*n as u64),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => self.failed.store(true, Ordering::Relaxed),
+        }
+        result
+    }
+}
 
 pub const IN_PROGRESS: &str = ".inprogress";
 pub const COMPACTED: &str = ".compact";
@@ -230,13 +252,19 @@ impl EventLogReader {
             if remaining == 0 {
                 break;
             }
-            let mut r = BufReader::with_capacity(64 << 10, self.open_decoded(file)?.take(remaining));
+            let failed = Arc::new(AtomicBool::new(false));
+            let source = CheckedRead {
+                input: self.store.open_sized(&file.path, 0, file.len)?,
+                failed: failed.clone(), remaining: file.len,
+            };
+            let decoder = codec::open(codec_name(file.name()).as_deref(), Box::new(source))?;
+            let mut r = BufReader::with_capacity(64 << 10, decoder.take(remaining));
             loop {
                 buf.clear();
-                let n = match r.read_until(b'\n', &mut buf) {
-                    Ok(n) => n,
-                    Err(_) => break, // truncated compressed tail
-                };
+                let n = r.read_until(b'\n', &mut buf)?;
+                if failed.load(Ordering::Relaxed) {
+                    return Err(io::Error::other(format!("incomplete object read for {}", file.path)));
+                }
                 if n == 0 {
                     break;
                 }
@@ -368,6 +396,14 @@ impl ListingState {
 /// log is listed as completed at its modification time (`end_known: false`)
 /// until it is replayed or indexed, which fills in the end event's values.
 pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: bool, lazy: bool) -> Option<(String, String, AttemptListing)> {
+    read_listing_checked(reader, end_chunk, fast_in_progress, lazy).ok().flatten()
+}
+
+/// Keep a transient I/O failure distinct from a successfully read non-log.
+/// Only the latter can be cached until its fingerprint changes.
+pub fn read_listing_checked(reader: &EventLogReader, end_chunk: u64, fast_in_progress: bool, lazy: bool)
+    -> io::Result<Option<(String, String, AttemptListing)>>
+{
     let now = crate::util::now_ms();
     let mtime = reader.modification_time();
     let mut st = ListingState {
@@ -389,10 +425,10 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
     // A missing EnvironmentUpdate must not turn discovery into a full
     // replay. Large individual lines are bounded by the decoded byte cap.
     let budget = if lazy && should_halt { 4 << 20 } else { u64::MAX };
-    let _ = reader.lines_with_budget(&files, budget, |line| {
+    reader.lines_with_budget(&files, budget, |line| {
         st.apply(line, now, mtime);
         !(should_halt && st.id.is_some() && st.got_env)
-    });
+    })?;
     let look_for_end = should_halt && (completed_file || !fast_in_progress);
     let mut end_known = true;
     if look_for_end && st.id.is_some() && !st.completed {
@@ -403,7 +439,7 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
             // from the file's name and modification time until it is replayed
             end_known = false;
         } else if let Some(last) = last {
-            whole_last = scan_tail(reader, last, end_chunk, |line| st.apply(line, now, mtime));
+            whole_last = scan_tail(reader, last, end_chunk, |line| st.apply(line, now, mtime))?;
         }
         // the end event is the log's last line: not in the last chunk means
         // the driver died without one. Spark re-parses the whole log to be
@@ -414,14 +450,14 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
             // compressed one is decoded from its start anyway)
             let rest = if whole_last { &files[..files.len() - 1] } else { &files[..] };
             if !rest.is_empty() {
-                let _ = reader.for_each_line(rest, |line| {
+                reader.for_each_line(rest, |line| {
                     st.apply(line, now, mtime);
                     true
-                });
+                })?;
             }
         }
     }
-    let id = st.id?;
+    let Some(id) = st.id else { return Ok(None) };
     if !end_known && completed_file && !st.completed {
         // the usual case: a final log does end with the end event
         st.completed = true;
@@ -447,43 +483,34 @@ pub fn read_listing(reader: &EventLogReader, end_chunk: u64, fast_in_progress: b
         final_log: completed_file,
         end_known: end_known || !completed_file,
     };
-    Some((id, st.name, listing))
+    Ok(Some((id, st.name, listing)))
 }
 
 /// Read only the lines in the last `chunk` bytes. Uncompressed files are
 /// read from an offset; compressed ones are streamed (cheap in Rust).
 /// Applies the last `chunk` bytes of `f` (a compressed file: all of it).
 /// Returns whether the whole file was applied.
-fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl FnMut(&str)) -> bool {
-    if codec_name(f.name()).is_none() {
-        let target = f.len.saturating_sub(chunk);
-        if let Ok(file) = reader.store.open_sized(&f.path, target, f.len) {
-            let mut r = BufReader::new(file);
-            let mut first = target > 0;
-            let mut line = String::new();
-            loop {
-                match r.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    // a read error: what follows is unknown
-                    Err(_) => return false,
-                }
-                if !first {
-                    apply(line.trim_end());
-                }
-                first = false;
-                line.clear();
-            }
-            return target == 0;
-        }
-        false
-    } else {
+fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl FnMut(&str)) -> io::Result<bool> {
+    if codec_name(f.name()).is_some() {
         reader.for_each_line(std::slice::from_ref(f), |line| {
             apply(line);
             true
-        })
-        .is_ok()
+        })?;
+        return Ok(true);
     }
+    let target = f.len.saturating_sub(chunk);
+    let file = reader.store.open_sized(&f.path, target, f.len)?;
+    let mut r = BufReader::new(file);
+    // A range can start in the middle of a UTF-8 code point.
+    if target > 0 {
+        r.skip_until(b'\n')?;
+    }
+    let mut line = Vec::new();
+    while r.read_until(b'\n', &mut line)? > 0 {
+        apply(String::from_utf8_lossy(&line).trim_end());
+        line.clear();
+    }
+    Ok(target == 0)
 }
 
 // ----------------------------------------------------------------- replay

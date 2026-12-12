@@ -73,8 +73,8 @@ def exercise(root, image, n):
                     time.sleep(0.5)
                     continue
                 peak = max(peak, status["rssBytes"] or 0)
-                assert not status["indexFailures"] and not status["diskPressure"], status
-                if status["lastScan"] > 0 and status["indexedApplications"] == n and not status["indexQueue"]:
+                assert not status["indexFailures"] and not status["listingFailures"] and not status["diskPressure"], status
+                if status["scansDone"] > 0 and status["indexedApplications"] == n and not status["indexQueue"]:
                     break
                 time.sleep(1)
             elapsed = time.monotonic() - started

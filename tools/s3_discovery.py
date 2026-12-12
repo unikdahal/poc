@@ -132,12 +132,13 @@ def exercise(runtime, image, n):
                     except OSError:
                         continue
                     peak = max(peak, status["rssBytes"] or 0)
-                    if status["lastScan"] > 0:
+                    if status["scansDone"] > 0:
                         break
                 print(json.dumps(dict(phase=phase, seconds=round(time.monotonic()-start, 2),
                                       logical_bytes=LENGTH*n, requests=server.counts, sampled_peak_rss=peak,
                                       applications=status.get("applications"))), flush=True)
-                assert status.get("applications") == n and status["lastScan"] > 0, status
+                assert status.get("applications") == n and status["scansDone"] > 0, status
+                assert status["listingFailures"] == 0
                 assert status["indexQueue"] == 0 and status["indexedThisRun"] == 0
                 expected = Counter(pages=(len(server.entries) + 999) // 1000)
                 if phase == "cold":

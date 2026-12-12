@@ -95,6 +95,7 @@ pub struct HistoryProvider {
     /// when the event-log cleaner last ran
     last_clean: Mutex<i64>,
     pub index_failures: AtomicU64,
+    pub listing_failures: AtomicU64,
     retained_apps: usize,
     replay_threads: usize,
     end_chunk: u64,
@@ -196,6 +197,7 @@ impl HistoryProvider {
             last_retention: Mutex::new(0),
             last_clean: Mutex::new(0),
             index_failures: AtomicU64::new(0),
+            listing_failures: AtomicU64::new(0),
             fast_in_progress: conf.get_bool("spark.history.fs.inProgressOptimization.enabled", true),
             end_chunk,
             conf,
@@ -580,8 +582,13 @@ impl HistoryProvider {
                     .spawn_scoped(s, || loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(r) = batch.get(i) else { break };
-                        let l = eventlog::read_listing(r, self.end_chunk, self.fast_in_progress, self.listing_lazy);
-                        out.lock().push((r.root_path().to_string(), r.fingerprint(), l));
+                        match eventlog::read_listing_checked(r, self.end_chunk, self.fast_in_progress, self.listing_lazy) {
+                            Ok(l) => out.lock().push((r.root_path().to_string(), r.fingerprint(), l)),
+                            Err(e) => {
+                                self.listing_failures.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!("could not list {}, retrying next scan: {e}", r.root_path());
+                            }
+                        }
                         self.listing_done.fetch_add(1, Ordering::Relaxed);
                     })
                     .expect("listing thread");

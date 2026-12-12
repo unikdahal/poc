@@ -3,13 +3,13 @@
 //! ~80% of replay time and is independent per line; applying events must stay
 //! sequential because Spark's listener semantics are order-dependent.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
-use super::{EventLogReader, LogFile, ReplayStats};
+use super::{CheckedRead, EventLogReader, LogFile, ReplayStats};
 use crate::config::StatusConfig;
 use crate::events::{self, Event};
 use crate::status::listener::AppStatusListener;
@@ -75,27 +75,6 @@ impl Batch {
         if self.raw.capacity() > 2 * CHUNK {
             self.raw = Vec::new();
         }
-    }
-}
-
-// Codecs tolerate truncated Spark streams, but an exhausted S3 retry
-// must never turn a partially downloaded store into a committed index.
-struct CheckedRead {
-    input: Box<dyn Read + Send>,
-    failed: Arc<AtomicBool>,
-    remaining: u64,
-}
-
-impl Read for CheckedRead {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let result = self.input.read(buf);
-        match &result {
-            Ok(0) if !buf.is_empty() && self.remaining > 0 => self.failed.store(true, Ordering::Relaxed),
-            Ok(n) => self.remaining = self.remaining.saturating_sub(*n as u64),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => self.failed.store(true, Ordering::Relaxed),
-        }
-        result
     }
 }
 
@@ -198,6 +177,7 @@ mod tests {
 
     #[test]
     fn premature_storage_eof_is_not_a_complete_log() {
+        use std::io::Read;
         let failed = Arc::new(AtomicBool::new(false));
         let mut source = CheckedRead { input: Box::new(io::empty()), remaining: 100, failed: failed.clone() };
         assert_eq!(source.read(&mut [0u8; 32]).unwrap(), 0);

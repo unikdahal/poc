@@ -11,12 +11,18 @@ of that it adds:
   small files, idle cores, missed broadcast joins, streaming backlog);
 - Structured Streaming runs: rates, batch durations, state and sources;
 - cost estimates;
-- run-to-run comparison;
+- SQL comparison across engines, including Comet native coverage and fallback reasons;
 - table lineage for lakehouse queries;
 - read-only SQL over all runs;
 - a new web UI;
 - a container image and Helm chart for Kubernetes (see
   [docs/kubernetes.md](docs/kubernetes.md)).
+
+For **20,000 engines on S3 with 5 GB of RAM and a 15 GB PVC**, see the
+[deployment guide](docs/kubernetes.md#s3-profile-for-20000-engines-on-5-gb-ram-and-a-15-gb-pvc)
+and the [Helm override](deploy/helm/ember/values-s3-5gb.yaml). It keeps the
+engine listing, recent SQL history and compact Comet summaries on the PVC.
+It disables the warehouse SQL console and full snapshots.
 
 ![Diagnosis of a skewed run](docs/diagnosis.png)
 
@@ -81,17 +87,26 @@ aliases `ingest.log_directory`, `server.port` and `store.data_dir`.
 | `ember.listing.threads` | `8` | parallel log reads while listing |
 | `ember.listing.persist` | `true` | save the listing in `ember.data.dir` so a restart re-reads only changed logs |
 | `ember.index.maxAge` | `ember.listing.maxAge` | background indexing covers attempts updated within this window, newest first; others are indexed when opened |
+| `ember.tail.maxActive` | unlimited | maximum retained live engine listeners, with the least recently viewed dropped first |
 | `ember.tail.idleTimeout` | `15min` | a running application is followed live only while it was opened within this time |
 | `ember.replay.threads` | the container's CPU quota, else up to 8 | JSON parser threads per replay (`EMBER_CPUS` overrides the CPU count) |
 | `ember.replay.maxConcurrent` | 1 under 8 GiB of memory, else half the CPUs | cold replays that may run at once |
 | `ember.memory.limitMb` | the container's memory limit | the memory the defaults below are sized from |
 | `ember.memory.highWaterMb` | 60% of the limit | background indexing pauses (and the UI cache shrinks) while the process uses more |
+| `ember.cache.strict` | `false` | skip caching even a single application if it exceeds the estimated UI cache budget |
 | `ember.cache.maxMemoryMb` | 20% of the memory limit (at least 64 MiB), else 1 GiB | memory for loaded applications. `spark.history.retainedApplications` also caps their number. |
 | `ember.ui.maxTotalTasks` | 15% of the memory limit / 1.1 KB, minimum 10,000, unlimited without a memory limit | cap on stored task rows per application. Eviction prefers keeping 1,000 per stage, then drops older samples if needed. Stage and job totals remain intact. Task quantiles reflect retained rows. |
+| `ember.io.recursiveListing` | `false` | group rolling Spark logs from one paginated S3 listing of a dedicated prefix |
+| `ember.io.firstRange` / `ember.io.maxRange` | `256k` / `2m` | initial and largest contiguous object reads, clamped to 4 KiB through 32 MiB |
 | `ember.io.connectTimeout` / `timeout` / `ioTimeout` / `retries` / `proxy` | 10s / 60s / 60s / 4 / none | object-store requests; S3A's `fs.s3a.connection.*`, `attempts.maximum` and `proxy.*` are honoured |
-| `ember.snapshots.maxDiskUsage` | `spark.history.store.maxDiskUsage`, else `10g` | disk for snapshots of loaded applications; the least recently used are deleted first |
+| `ember.snapshots.maxDiskUsage` | `spark.history.store.maxDiskUsage`, else `10g` | disk for application snapshots. Zero disables snapshots, and garbage collection removes old copies |
+| `ember.data.minFree` | `0` | pause new indexing work below this much free space on the data volume |
+| `ember.warehouse.enabled` | `true` | write Parquet data for the SQL console and serve warehouse queries |
+| `ember.queries.persistComet` | `false` | save up to 32 KiB of Comet diagnostics per profiled statement during full indexing |
+| `ember.queries.maxDiskUsage` | unlimited | limit compressed statement files, dropping older days and then older writes first |
+| `ember.queries.maxConcurrent` / `ember.api.maxConcurrent` | 4 / 16 | separate limits for query searches and other expensive routes. Requests waiting over 15 seconds receive HTTP 503 |
 | `ember.queries.retentionDays` | `30` | how long SQL statements stay searchable, independent of the event logs |
-| `ember.queries.cacheMb` | 8% of the memory limit, 32–256 MiB, else 256 MiB | memory for cached statement metadata (least recently used days are dropped) |
+| `ember.queries.cacheMb` | 8% of the memory limit, 32–256 MiB, else 256 MiB | memory for cached statement metadata (least recently used files are dropped) |
 | `ember.cost.vcpuHourUsd` / `memoryGbHourUsd` / `spotDiscount` | 0.034 / 0.0045 / 0 | placeholder prices: set your own |
 | `ember.query.maxRows` / `timeout` / `maxMemoryMb` | 10000 / 30s / 20% of the memory limit, 128–1024 MiB, else 1024 MiB | limits for `POST /v2/sql` |
 | `ember.storage.<key>` | | passed to OpenDAL as-is |
@@ -352,7 +367,7 @@ view.
 | `GET /v2/diff?base=&target=` | config, totals, join-strategy and stage-time changes |
 | `POST /v2/sql` `{"sql": "..."}` | read-only SQL; tables `jobs`, `stages`, `tasks`, `executors`, `sql_executions`, `sql_plan_nodes`, `environment`, each with `date`, `app_id`, `attempt` columns |
 | `GET /v2/queries?from=&to=&q=&user=&state=&app=&minDurationMs=&fp=&sort=&limit=` | SQL statements submitted in `[from, to)` (epoch ms, at most 24 hours), with text snippets, facets and a histogram of matches |
-| `GET /v2/queries/{app}/{attempt\|_}/{key}[?plan=false]` | one statement with its full SQL and the plan of its longest SQL execution |
+| `GET /v2/queries/{app}/{attempt\|_}/{key}[?plan=false]` | one statement with its SQL and the plan of its longest SQL execution. Use `plan=summary` for compact Comet diagnostics or `plan=false` to skip both |
 | `GET /v2/query-runs/{fingerprint}?around=&limit=` | runs of the same query nearest in time |
 | `GET /metrics` | Prometheus |
 | `GET /healthz`, `/readyz` | liveness; readiness (after the first scan of the log directory) |
@@ -367,8 +382,10 @@ the tables read and written. Statements are tracked from the raw events,
 so Spark's `retainedJobs` and `retainedExecutions` limits don't drop them.
 A job group that ran no SQL is not a statement.
 
-The indexer writes each engine's statements to one file per UTC day:
-`<data>/queries/<YYYY-MM-DD>/<app>__<attempt>.emq`. The file holds the
+The indexer groups statements by engine and UTC day under
+`<data>/queries/<YYYY-MM-DD>/`. A full replay writes
+`<app>__<attempt>.emq` or numbered `+p` parts, splitting at 4,096 rows
+or 16 MiB of SQL while keeping individual statements intact. Each file holds the
 statements' metadata, then their SQL in zstd blocks of about 2 MiB, each
 with a Bloom filter of the trigrams in its lower-cased,
 whitespace-collapsed text. A search reads the metadata of at most two days,
@@ -378,9 +395,10 @@ holds every trigram of the search text. Cost per statement is its task
 time priced at the engine's average cost per allocated core, so an
 engine's idle time is not charged to whoever ran queries on it.
 
-Statements are kept for `ember.queries.retentionDays`, even after Spark's
-cleaner deletes the engine's log; the profile then says the plan is no
-longer available.
+Statements stay searchable after Spark deletes the source log until
+`ember.queries.retentionDays` or the disk budget evicts them. Saved Comet
+summaries retain the engine's access controls. Full plans require the
+engine log or a cached copy.
 
 ## Diagnosis rules
 

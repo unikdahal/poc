@@ -34,8 +34,7 @@ data=json.load(sys.stdin)
 data["users"]=[{"name":"broker", "user": {"tokenFile":sys.argv[1]}}]
 data["contexts"][0]["context"]["user"]="broker"
 print(json.dumps(data))' "$RUNNER_TEMP/token" > "$config"
-umask 077
-kubectl -n lc-engine create token lc-broker --duration=20m > "$RUNNER_TEMP/token"
+(umask 077; kubectl -n lc-engine create token lc-broker --duration=20m > "$RUNNER_TEMP/token")
 if kubectl --kubeconfig "$config" auth can-i get secrets -n lc-workers; then exit 1; fi
 if kubectl --kubeconfig "$config" auth can-i create pods -n lc-engine; then exit 1; fi
 KUBECONFIG="$config" python3 -I runtime/broker.py --tenants "$RUNNER_TEMP/tenants.json" \

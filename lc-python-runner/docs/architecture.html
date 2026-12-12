@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lc_python_runner · architecture</title>
+<style>
+:root {
+ color-scheme:light dark;
+ --ink:var(--foreground, light-dark(#18232d,#e5edf1));
+ --sub:color-mix(in srgb,var(--ink) 76%,transparent);
+ --line:var(--border, light-dark(#d2dae3,#455363));
+ --blue:var(--chart-1,light-dark(#1766a8,#8cc5ff));
+ --teal:var(--chart-2,light-dark(#007561,#5ed7be));
+ --orange:var(--chart-4,light-dark(#aa5312,#ffbd78));
+ --code:var(--font-mono,ui-monospace,"SFMono-Regular",monospace);
+ --curve:var(--radius,10px);
+}
+*{box-sizing:border-box}
+body{color:var(--ink);margin:0;font:14px/1.5 var(--font-sans,system-ui,sans-serif)}
+main{max-width:860px;margin:auto}
+nav{display:flex;gap:5px;border-bottom:1px solid var(--line);margin-bottom:15px}
+button{font:inherit;color:var(--sub);border:0;background:none;padding:9px 12px;cursor:pointer;flex:1;white-space:nowrap;font-size:13px;font-weight:600}
+button[aria-pressed=true]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--blue)}
+button:hover{background:color-mix(in srgb,var(--ink) 6%,transparent)}
+button:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+section[hidden]{display:none}
+p{margin:0}
+.zone{--t:var(--blue);border:1px solid color-mix(in srgb,var(--t) 50%,var(--line));border-radius:var(--curve);padding:16px;background:color-mix(in srgb,var(--t) 5%,transparent)}
+.trusted{--t:var(--teal)}.guest{--t:var(--orange);border-style:dashed}
+.key{display:flex;justify-content:space-between;gap:6px;align-items:baseline;margin-bottom:10px;color:var(--sub);font-size:12px;flex-wrap:wrap}
+.key b{font:600 11px/1.4 var(--code);text-transform:uppercase;letter-spacing:.08em;color:var(--ink)}
+.key b:before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:var(--t)}
+.pair{display:grid;grid-template-columns:1fr 30px 1fr;align-items:center;gap:6px}
+.pair>*{min-width:0}
+.pair i{font:20px var(--code);color:var(--sub);text-align:center}
+strong{display:block;font-size:15px;font-weight:630;line-height:1.35}
+small{display:block;color:var(--sub);font-size:13px;margin-top:3px}
+.link{display:flex;gap:8px;justify-content:center;align-items:center;color:var(--sub);font-size:12px;min-height:39px;text-align:center}
+.link span{font:20px/1.1 var(--code);color:var(--ink)}
+.strip{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid color-mix(in srgb,var(--t) 24%,var(--line));font:12px/1.4 var(--code)}
+.strip span:not(:last-child):after{content:"·";margin-left:8px}
+.footer{color:var(--sub);font-size:13px;margin:14px 0 5px}
+code{font:12px/1.5 var(--code);overflow-wrap:anywhere;color:var(--ink)}
+.pipe{text-align:center;font-size:13px;color:var(--sub);padding:9px 0}
+.pipe b{color:var(--ink);font-weight:600}
+.pipe:before,.pipe:after{display:block;content:"↕";color:var(--ink);font:17px var(--code)}
+.row{display:grid;grid-template-columns:32px 1fr;gap:10px;align-items:start}
+.row em{font:600 12px/26px var(--code);text-align:center;border:1px solid var(--line);border-radius:50%;width:28px;height:28px;color:var(--sub)}
+.row+.row{margin-top:14px}
+.row strong{font-size:14px}
+.code{font:13px/1.6 var(--code);margin-bottom:12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}
+.progress{display:flex;gap:4px;margin:6px 0 0;flex-wrap:wrap}
+.progress span{background:color-mix(in srgb,var(--teal) 13%,transparent);min-width:25px;text-align:center;font:12px/26px var(--code);padding:0 6px;border-radius:4px}
+.progress span.alt{background:color-mix(in srgb,var(--orange) 17%,transparent)}
+@media(max-width:510px){
+ button{padding:9px 2px;font-size:12px}nav{gap:2px}
+ .pair{grid-template-columns:1fr 17px 1fr;gap:4px}
+ .pair i{font-size:15px}
+ strong{font-size:14px}small{font-size:12px}
+ .key{font-size:11px}.key b{font-size:10px}
+ .strip{font-size:11px}.link{font-size:11px}
+ .pipe{font-size:12px}.code{font-size:12px}
+}
+@media print{section[hidden]{display:block}section{break-inside:avoid;margin-bottom:24px}nav{display:none}}
+</style>
+</head>
+<body>
+<main>
+<nav aria-label="Architecture diagrams">
+<button aria-pressed="true" aria-controls="pods">Isolation</button>
+<button aria-pressed="false" aria-controls="plan">SQL plan</button>
+<button aria-pressed="false" aria-controls="arrow">Arrow</button>
+<button aria-pressed="false" aria-controls="groups">Groups</button>
+<button aria-pressed="false" aria-controls="stop">Cleanup</button>
+</nav>
+<section id="pods" aria-label="Kubernetes trust boundaries">
+<div class="zone">
+<div class="key"><b>Shared engine</b><span>Trusted · lc-engine</span></div>
+<div class="pair"><div><strong>Kyuubi server</strong><small>Authenticates and signs the user</small></div><i>→</i><div><strong>Spark driver</strong><small>Checks the signature and resolves the function</small></div></div>
+</div>
+<div class="link"><span>↓</span> Task with tenant, image digest and result schema</div>
+<div class="zone trusted">
+<div class="key"><b>Executor pod</b><span>Two containers · one Unix socket</span></div>
+<div class="pair"><div><strong>Spark + Comet</strong><small>Projects Arrow columns and validates replies</small></div><i>⇄</i><div><strong>Broker sidecar</strong><small>Checks tenant slots and holds the API token</small></div></div>
+<div class="strip"><span>3 pipe descriptors</span><span>UID check</span><span>read-only socket mount</span></div>
+</div>
+<div class="pipe"><b>Kubernetes API server → kubelet</b><br>Job admission and bidirectional exec stream</div>
+<div class="zone guest">
+<div class="key"><b>Worker pod</b><span>Untrusted · lc-workers</span></div>
+<div class="pair"><div><strong>gVisor sandbox</strong><small>Private scratch and read-only image</small></div><i>→</i><div><strong>Python function</strong><small>Receives only the projected arguments</small></div></div>
+<div class="strip"><span>0.5 CPU</span><span>384 MiB</span><span>no token</span><span>no external network</span></div>
+</div>
+<p class="footer">Each physical invocation gets a fresh Job per task attempt. The API server carries row data, so its throughput and access controls matter.</p>
+</section>
+<section hidden id="plan" aria-label="Nested SQL query plan">
+<div class="code">SELECT id, lc_python_runner(other.double(
+  lc_python_runner(m.score(id)).x + 1)).x
+FROM range(10)
+WHERE lc_python_runner(m.score(id)).valid</div>
+<div class="zone"><div class="key"><b>Catalyst</b><span>One scope · two distinct calls</span></div>
+<strong>Resolve both references to m.score(id)</strong>
+<small>The analyzer gives the repeated expression one result attribute, r1. It also checks the type of each field access.</small></div>
+<div class="link"><span>↓</span> Range emits id = 2</div>
+<div class="zone guest"><div class="key"><b>Runner 1</b><span>Image A · worker A</span></div>
+<strong>m.score(2) produces r1</strong><small>r1.x = 3 and r1.valid = true. The sibling id stays in Spark.</small></div>
+<div class="link"><span>↓</span> Filter on r1.valid, then project r1.x + 1</div>
+<div class="zone guest"><div class="key"><b>Runner 2</b><span>Image B · worker B</span></div>
+<strong>other.double(4) produces r2</strong><small>The second module receives the computed argument. Its result is r2.x = 8.</small></div>
+<div class="link"><span>↓</span> Final projection returns (2, 8)</div>
+<p class="footer">A retry or a new Spark action can repeat execution. Nested stages may hold their slots at the same time.</p>
+</section>
+<section hidden id="arrow" aria-label="Arrow buffer ownership">
+<div class="zone"><div class="key"><b>Borrowed input</b><span>At most 8,192 rows per chunk</span></div>
+<div class="pair"><div><strong>Comet vectors</strong><small>Retain compatible, null-free primitive slices with complete bitmap bytes</small></div><i>or</i><div><strong>Spark columns</strong><small>Copy reusable vectors. Copy and scrub unsafe Comet inputs as well.</small></div></div>
+</div>
+<div class="link"><span>↓</span> Project arguments and retain required siblings separately</div>
+<div class="zone trusted"><div class="key"><b>Executor</b><span>64 MiB input child allocator</span></div>
+<strong>Write one Arrow IPC stream per chunk</strong><small>The temporary argument root closes after the synchronous send. The input can advance once all needed references are owned.</small></div>
+<div class="pipe"><b>OS pipes and Kubernetes exec</b><br>Transport copies bytes across the sandbox boundary</div>
+<div class="zone guest"><div class="key"><b>Guest</b><span>PyArrow</span></div>
+<strong>Return buffers in registered field order</strong><small>The JVM chooses the schema. Guest-provided pointers and serialized schemas are never imported.</small></div>
+<div class="link"><span>↓</span> Check count, byte limits, offsets, nullability, UTF-8 and precision</div>
+<div class="zone trusted"><div class="key"><b>Owned output</b><span>16 MiB per reply · 256 MiB per reader</span></div>
+<strong>Combine the validated struct and siblings</strong><small>Export an Arrow C Stream for Comet, a Spark columnar batch or rows for a row-only parent. Consumers release retained references independently.</small></div>
+</section>
+<section hidden id="groups" aria-label="Groups across batches">
+<div class="code">SELECT region, lc_python_runner(m.total(amount), region).x
+FROM orders</div>
+<div class="zone"><div class="key"><b>Spark</b><span>Cluster and sort by region</span></div>
+<div class="pair"><div><strong>Batch 1</strong><div class="progress"><span>A 1</span><span>A 2</span><span>A 3</span></div></div><i>→</i><div><strong>Batch 2</strong><div class="progress"><span>A 4</span><span class="alt">B 5</span><span class="alt">B 6</span></div></div></div></div>
+<div class="link"><span>↓</span> Remember one comparison key as the batch changes</div>
+<div class="zone trusted"><div class="key"><b>Group A</b><span>One iterator · two chunks</span></div>
+<strong>Send 1, 2, 3 and then 4</strong><small>The worker acknowledges each chunk. The key change ends the iterator and the worker returns one row.</small>
+<div class="strip"><span>G</span><span>B [1,2,3] → +</span><span>B [4] → +</span><span>E → 10</span></div></div>
+<div class="link"><span>↓</span> Continue in the same worker</div>
+<div class="zone guest"><div class="key"><b>Group B</b><span>One iterator · one chunk</span></div>
+<strong>Send 5, 6</strong><small>The end of the partition closes the final group. The executor kept the key and joins it to the result.</small>
+<div class="strip"><span>G</span><span>B [5,6] → +</span><span>E → 11</span></div></div>
+<div class="link"><span>↓</span> Output rows (A, 10) and (B, 11)</div>
+<p class="footer">The reader never builds a list of all groups. The function must aggregate incrementally to stay within the worker memory limit.</p>
+</section>
+<section hidden id="stop" aria-label="Task cancellation and cleanup">
+<div class="zone"><div class="key"><b>Normal path</b><span>Task finishes or stops early</span></div>
+<div class="row"><em>1</em><div><strong>Close the reader</strong><small>Normal completion sends Q. Early termination closes the launcher and releases owned batches and the input allocator.</small></div></div>
+<div class="row"><em>2</em><div><strong>Interrupt outstanding work</strong><small>The JVM checks for cancellation every 100 ms. A launcher watching the JVM pidfd also detects a hard kill.</small></div></div></div>
+<div class="link"><span>↓</span> The broker sees process exit or control socket loss</div>
+<div class="zone trusted"><div class="key"><b>Broker sidecar</b><span>240 s execution budget</span></div>
+<strong>Stop attachment and request foreground deletion</strong><small>The broker releases pipes and the tenant slot. Job deletion continues asynchronously, including the worker pod and descendants.</small></div>
+<div class="link"><span>↓</span> If the broker dies or deletion fails</div>
+<div class="zone guest"><div class="key"><b>Kubernetes recovery</b><span>Independent of the JVM</span></div>
+<div class="row"><em>3</em><div><strong>330 s Job deadline</strong><small>The Job controller terminates remaining work with retries disabled.</small></div></div>
+<div class="row"><em>4</em><div><strong>30 s TTL after completion</strong><small>Garbage collection removes the finished Job and its dependants.</small></div></div></div>
+<p class="footer">Deadlines need functioning controllers and reachable nodes. Monitor stale Jobs and pods during cluster outages.</p>
+</section>
+</main>
+<script>
+const buttons = Array.from(document.querySelectorAll('nav button'));
+function show(active) {
+  for (const button of buttons) {
+    const selected = button === active;
+    button.setAttribute('aria-pressed', String(selected));
+    document.getElementById(button.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+buttons.forEach((button, index) => {
+  button.addEventListener('click', () => show(button));
+  button.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    const direction = event.key === 'ArrowRight' ? 1 : -1;
+    const next = buttons[(index + direction + buttons.length) % buttons.length];
+    next.focus();
+    show(next);
+  });
+});
+</script>
+</body>
+</html>

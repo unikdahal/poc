@@ -1,8 +1,15 @@
 # lc_python_runner
 
-This Spark SQL extension runs a registered Arrow function in a fresh gVisor sandbox for each physical invocation and task attempt. The host broker controls image selection, concurrency, resource limits and optional access to one service. No Python code is evaluated by the driver or executor JVM.
+Run tenant-supplied Python from Spark SQL on a shared Kyuubi engine. Each physical call in each nonempty Spark task attempt uses a fresh Python process in its own **Kubernetes Job and gVisor sandbox**. Empty global summaries also start a worker. The Spark executor keeps normal networking. The Kubernetes worker has no external network route, broker socket or service-account token.
 
-**Deployment status** — a working Linux proof of concept. Read [the design, trust assumptions and test evidence](DESIGN.md) before enabling tenant submissions. Kyuubi needs a trusted session hook, and the current launcher needs a node-local Docker daemon with gVisor. A Kubernetes cluster with only containerd needs another launcher.
+| Start here | What it covers |
+| --- | --- |
+| [Architecture and diagrams](DESIGN.md) | Signed identities, Catalyst rewrites, grouping, Arrow lifetimes, protocol, resource limits, cleanup and evidence |
+| [Interactive diagrams](docs/architecture.html) | Open the local HTML file offline to trace a query, its buffers and cancellation |
+| [Kubernetes deployment and operations](deploy/kubernetes/README.md) | Build and pin images, configure Kyuubi, enforce admission, validate a canary, monitor and roll back |
+| [Hosted checks](https://github.com/unikdahal/poc/actions/workflows/lc-python-runner.yml?query=branch%3Afeat%2Flc-python-runner) | Disposable Linux, Docker and kind clusters with real gVisor |
+
+**Release status** — candidate for an isolated staging cluster. The current transport carries data through the Kubernetes API server. Measure it against the workload and review shared-engine permissions before admitting untrusted tenants. The platform owns authentication, table and cache authorization, the registry and the isolated image build service. SQL cannot upload code or choose a tenant or container image.
 
 ## Example queries
 
@@ -23,7 +30,7 @@ The second query returns totals of 20 and 25 for keys 0 and 1. Omit the grouping
 
 ## Run the tests
 
-The [workflow](../.github/workflows/lc-python-runner.yml) installs gVisor on a disposable GitHub-hosted Linux runner and runs [tests/ci.sh](tests/ci.sh). It builds two distinct fixture images and runs Spark through the same launcher and broker as the isolation probes. It publishes the JAR and Surefire reports.
+The [workflow](../.github/workflows/lc-python-runner.yml) runs [the Kubernetes integration suite](tests/kubernetes.sh) on kind with containerd. Its second job installs gVisor on a disposable GitHub-hosted Linux runner and runs [tests/ci.sh](tests/ci.sh). It builds two distinct fixture images and runs Spark through the same launcher and broker as the isolation probes. It publishes the JAR and Surefire reports.
 
 For a quick JVM and Arrow developer loop with Java 17, Maven and Python 3.12+, run the commands below from this directory. **Only use the checked-in trusted fixtures in this mode.** The fixture launcher bypasses isolation and is never included in the production JAR.
 
@@ -34,7 +41,9 @@ python -m pip install pyarrow==23.0.1 numpy==2.4.3
 LC_LAUNCHER="$PWD/tests/trusted-fixture" mvn -B -ntp verify
 ```
 
-## Install the platform components
+## Alternative deployment with a Docker host broker
+
+For Kubernetes follow the [deployment guide](deploy/kubernetes/README.md). The following setup is for a trusted application using the explicit session registration API and a Docker host broker. Never give a worker or executor the Docker socket.
 
 1. Build with `mvn -B -ntp -DskipTests package` on Java 17. Put the resulting `target/lc-python-runner_2.12-0.1.0-SNAPSHOT.jar` and `org.apache.datafusion:comet-spark-spark3.5_2.12:1.2.0` on driver and executor classpaths. Tested with Spark 3.5.9 and Scala 2.12.18. Comet supplies the shaded Arrow classes even with native execution disabled.
 2. Enable the extension at engine creation. Keep your existing Comet shuffle manager if configured. These settings use Spark shuffle and enable native ranges for exercising the examples.
@@ -71,11 +80,11 @@ docker image inspect lc-worker:m -f '{{.Id}}'
 ```
 
 ```bash
-python3 -I runtime/broker.py --tenants /etc/lc/tenants.json --slots 8 --socket /run/lc/runner.sock
+python3 -I runtime/broker.py --executor-uid 185 --tenants /etc/lc/tenants.json --slots 8 --socket /run/lc/runner.sock
 ```
 
 5. Mount the socket directory read-only in the executor at `/run/lc`. Install [runtime/launch.py](runtime/launch.py) as a trusted executable at `/opt/lc/launch.py` with `/usr/bin/python3` version 3.10+ on Linux. No PyArrow dependency is needed in the executor. The optional executor environment overrides are `LC_LAUNCHER` and `LC_SOCKET`. Do not expose them through user SQL.
-6. In your trusted Kyuubi session setup, use one SparkSession per authenticated tenant. Install the immutable snapshot before parsing SQL. The host supplies `spark` and `imageId`. The third example also requires a separate image and registration for `other.double`.
+6. In a trusted application embedding Spark, use one SparkSession per authenticated tenant. Install the immutable snapshot before parsing SQL. The host supplies `spark` and `imageId`. The third example also requires a separate image and registration for `other.double`.
 
 ```scala
 import org.apache.spark.sql.lc.{Registration, Registry}
@@ -105,7 +114,7 @@ def total(batches):
     return {"x": [value]}
 ```
 
-## Optional internal service
+## Optional internal service for Docker only
 
 With no policy, every worker starts with networking disabled. To enable a specific image, create a broker-controlled Docker network named `lc-egress` with a route to the approved service. Supply `--policy /etc/lc/services.json` to the broker. Use the trusted base image ID as the relay and the module image ID as the policy key. Example values follow.
 

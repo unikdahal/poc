@@ -20,111 +20,12 @@ private fun MainActivity.statRow(vararg pairs:Pair<String,String>) {
     }
 }
 
-internal fun MainActivity.home() {
-    val due=study.due(now)
-    val answers=p.daily[today.toString()]?:0
-    val hits=p.dailyHits[today.toString()]?:0
-    val dayItems=topicsFor(day)
-    body.box(true) {
-        box(weight=1f) {
-            label("Abhyas",27,bold=true)
-            label("NEC  /  Computer Engineering",13,colors.soft)
-        }
-        box(true,colors.surface,colors.line,pad=12) {
-            layoutParams.width=dp(48)
-            minimumHeight=dp(48)
-            icon(5)
-            contentDescription="Settings"
-            tap {open{settings()}}
-        }
-    }
-    val exam=p.exam
-    if(exam!=null) {
-        body.box(fill=colors.blush,pad=15,gap=12) {
-            label("Exam in progress",17,colors.red,true)
-            clock=label(timeLeft(exam),23,colors.red,true)
-            button("Resume   ·   ${exam.picks.size} answered"){play(exam)}
-        }
-    } else p.practice?.let { s->
-        body.tile("Continue  ·  ${s.title}","Question ${s.index+1} of ${s.ids.size}   ·   Progress saved"){play(s)}
-    }
-    val date=today.format(DateTimeFormatter.ofPattern("EEE d MMM",Locale.ENGLISH)).uppercase()
-    body.box(fill=colors.pine,gap=15) {
-        box(pad=18) {
-            label("DAY $day / 23       •       $date",12,colors.lime,true)
-            val titles=dayItems.map { chapters[it.substringBefore('.').toInt()-1] }.distinct()
-            label(if(titles.isEmpty())planName(day) else titles.joinToString(" + "),
-                24,Color.WHITE,true,gap=7)
-            label(if(day<=15)"${planName(day)}   ·   ${dayItems.count{study.seen(study.topic(it))>0}} of 4 started" else "Review, apply and check your reasoning",14,0xffdeefe5.toInt(),gap=4)
-        }
-        addView(Himal(this@home),LinearLayout.LayoutParams(-1,dp(82)))
-        box(true,pad=12) {
-            label(if(day<=15)"Start 12 questions  →" else "Start today’s task  →",16,colors.pine,true,weight=1f,center=true).apply {
-                minHeight=dp(50);pad(8,10);background=shape(colors.lime,0,13)
-                tap {planAction(day)}
-            }
-            space(8)
-            label("Plan",15,Color.WHITE,true,center=true).apply{
-                minHeight=dp(50);layoutParams.width=dp(70);background=shape(0xff255e53.toInt(),0,13)
-                contentDescription="23-day plan";tap{open{plan()}}
-            }
-        }
-    }
-    body.box(true) {
-        button("5 quick MCQs",false,1f){mixed()};space()
-        button(if(due.isEmpty())"Flash recall" else "${due.size} due",false,1f){
-            if(due.isEmpty())start("Flash recall",study.session(cards.filter{it.kind=="Concept"},6,now),true)
-            else start("Due now",due.take(10))
-        }
-    }
-    body.box(true,colors.surface,colors.line,14,13){
-        addView(Dial(this@home,answers.coerceAtMost(p.dailyGoal),p.dailyGoal,colors),dp(55),dp(55))
-        space(14)
-        box(weight=1f) {
-            label("$answers of ${p.dailyGoal} today",18,bold=true)
-            label(if(answers==0)"Every attempt counts toward your goal." else "$hits correct   ·   ${100*hits/answers}% accuracy",14,colors.soft,gap=2)
-        }
-        icon(6)
-        tap {mainTab(4)}
-    }
-    paceCard()
-    if(dayItems.isNotEmpty()) {
-        body.kicker("Today’s lessons")
-        dayItems.forEach{t->
-            val lesson=study.bank.topics.getValue(t)
-            val tested=study.topic(t).filter{it.kind=="Case"}.count{it.id in p.records}
-            body.box(true,colors.surface,colors.line,13,8) {
-                label(t,14,colors.teal,true,center=true).apply {
-                    layoutParams.width=dp(50);minHeight=dp(44);background=shape(colors.wash,0,12)
-                }
-                space(12)
-                box(weight=1f) {
-                    label(lesson.title,16,bold=true)
-                    label(if(tested==0)lesson.guide.name else "$tested / 2 case questions tried",13,colors.soft,gap=3)
-                }
-                tap {open{detail(t)}}
-            }
-        }
-    }
-    body.kicker("Next steps")
-    val weak=study.weak().firstOrNull()
-    if(weak!=null) {
-        body.tile("Focus on ${study.bank.topics.getValue(weak).title}",
-            "${percent(study.topic(weak))}   ·   Short review and new examples"){practice("Focus $weak",study.topic(weak),5)}
-    }
-    body.tile("Check your baseline","20 questions   ·   One timed diagnostic across all chapters"){mainTab(3)}
-    body.tile("Build a practice set","Select chapters, difficulty and length"){builder()}
-    body.tile("Field notes","Find a rule, recall it and solve an example"){open{notebook()}}
-    body.button("Settings",false){open{settings()}}
-}
-
 internal fun MainActivity.insights() {
     heading("Your study record","Progress")
     val (tried,retained,total)=study.progress(cards)
     val full=p.mocks.filter{it.full}
     val due=study.due(now)
-    val streak=generateSequence(if((p.daily[today.toString()]?:0)>0)today else today.minusDays(1)){it.minusDays(1)}
-        .takeWhile { (p.daily[it.toString()]?:0)>0 }.count()
+    val streak=streak()
     statRow("$streak" to "Day streak","$tried" to "Tried","$retained" to "Retained")
     body.box(fill=colors.surface,stroke=colors.line,pad=16,gap=12){
         label("Last 7 days",18,bold=true)
@@ -150,7 +51,7 @@ internal fun MainActivity.insights() {
                 }
             }
         }
-        label("Green · correct      Amber · missed",13,colors.soft,gap=9)
+        label("Blue · correct      Orange · missed",13,colors.soft,gap=9)
     }
     body.kicker("Learning depth")
     body.box(fill=colors.surface,stroke=colors.line,pad=16,gap=9){
@@ -183,16 +84,8 @@ internal fun MainActivity.insights() {
         val list=items.map{study.byId.getValue(it.key)}
         body.tile(reason,"${list.size} tagged   ·   ${percent(list)}"){practice(reason,list,10)}
     }
-    body.kicker("Chapter breakdown")
-    chapters.forEachIndexed{i,name->
-        val list=cards.filter{it.chapter==i+1}
-        body.tile("${i+1}   $name","${percent(list)}   ·   ${status(list)}"){open{
-            heading("Chapter ${i+1}",name)
-            topicKeys.filter{it.startsWith("${i+1}.")}.forEach{t->
-                body.tile("$t   ${study.bank.topics.getValue(t).title}","${percent(study.topic(t))}   ·   ${status(study.topic(t))}"){open{detail(t)}}
-            }
-        }}
-    }
+    section("By chapter")
+    chaptersList(true)
     if(p.history.isNotEmpty())body.kicker("Recent practice")
     p.history.take(15).forEach{s->body.tile("${s.score} / ${s.ids.size}   ·   ${s.title}",date(s.finished)){open{summary(s)}}}
 }
@@ -213,7 +106,7 @@ internal fun MainActivity.builder() {
     var count=10;var mode="Adaptive";var type="All"
     open {
         heading("Custom practice","Build a set")
-        val choices=listOf("All","Concept","Case","Numerical","Code","Diagram")
+        val types=listOf("All","Concept","Case","Numerical","Code","Diagram")
         val modes=listOf("Adaptive","Unseen","Missed","Saved","Foundation","Applied")
         val eligible=cards.filter {c->
             (selected.isEmpty() || c.chapter in selected) && (type=="All" || c.kind==type) && when(mode){
@@ -225,11 +118,9 @@ internal fun MainActivity.builder() {
                 else->true
             }
         }
-        fun choose(title:String,values:List<String>,action:(String)->Unit){
-            dialog=AlertDialog.Builder(this).setTitle(title).setItems(values.toTypedArray()){_,i->action(values[i]);redraw()}.show()
-        }
-        body.tile("Pool   ·   $mode","Choose difficulty or use your study history"){choose("Question pool",modes){mode=it}}
-        body.tile("Question type   ·   $type"){choose("Question type",choices){type=it}}
+        choices("Question pool",modes,mode){mode=it}
+        choices("Type",types,type){type=it}
+        section("Set length")
         body.box(true) {
             listOf(5,10,20,40).forEachIndexed{i,n->
                 if(i>0)space(6)
@@ -239,9 +130,14 @@ internal fun MainActivity.builder() {
         body.kicker(if(selected.isEmpty())"All chapters" else "${selected.size} chapters selected")
         caption("Leave every chapter unchecked to include all.")
         chapters.forEachIndexed {i,title->
-            body.tile("${if(i+1 in selected)"✓" else "○"}    ${i+1}  $title"){
-                if(!selected.add(i+1))selected.remove(i+1)
-                redraw()
+            val on=i+1 in selected
+            body.box(true,if(on)colors.wash else colors.surface,pad=12,gap=6){
+                icon(subjectIcons[i],colors.tint(i+1))
+                space(12)
+                label(title,15,bold=true,weight=1f)
+                if(on)icon(16,colors.teal)
+                isSelected=on
+                tap{if(!selected.add(i+1))selected.remove(i+1);redraw()}
             }
         }
         val n=minOf(count,eligible.distinctBy{it.family}.size)

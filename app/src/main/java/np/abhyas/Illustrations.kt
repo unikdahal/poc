@@ -8,7 +8,7 @@ import androidx.core.graphics.PathParser
 import kotlin.math.min
 
 // 24-unit line icons. Text labels are always present for actions and navigation.
-private val glyphs=listOf(
+internal val glyphs=listOf(
     "M3,11 L12,3 L21,11 V20 Q21,21 20,21 H15 V14 H9 V21 H4 Q3,21 3,20 Z",
     "M12,6 Q8,3 2,5 V19 Q8,17 12,20 Q16,17 22,19 V5 Q16,3 12,6 V20",
     "M4,11 C4,1 20,1 20,11 C20,20 10,23 5,17 M4,6 V11 H9 M12,8 V12 L15,14",
@@ -18,38 +18,45 @@ private val glyphs=listOf(
     "M3,15 L8,10 L12,14 L21,5 M15,5 H21 V11",
     "M5,3 H19 V21 L12,16 L5,21 Z",
     "M3,21 L5,15 L17,3 Q18,2 19,3 L21,5 Q22,6 21,7 L9,19 Z M14,6 L18,10 M5,15 L9,19",
-    "M5,4 V21 M5,5 Q9,1 14,5 Q17,7 21,4 V14 Q17,17 13,14 Q9,11 5,15"
+    "M5,4 V21 M5,5 Q9,1 14,5 Q17,7 21,4 V14 Q17,17 13,14 Q9,11 5,15",
+    "M9,5 L16,12 L9,19",
+    "M15,5 L8,12 L15,19",
+    "M14,2 L4,14 H11 L10,22 L20,9 H13 Z",
+    "M3,14 L2,7 L15,3 L16,5 M6,8 H22 V20 H6 Z M10,12 H18 M10,16 H15",
+    "M3,5 Q3,3 5,3 H19 Q21,3 21,5 V19 Q21,21 19,21 H5 Q3,21 3,19 Z M3,9 H21 M8,1 V5 M16,1 V5 M7,14 H10 M14,14 H17 M7,17 H10",
+    "M17,17 L22,22 M18,10 A8,8 0,1 1,2,10 A8,8 0,1 1,18,10 Z",
+    "M4,13 L9,18 L20,6",
+    "M6,6 L18,18 M6,18 L18,6",
+    "M9,18 H15 M10,21 H14 M9,15 C9,12 5,12 5,8 A7,7 0,1 1,19,8 C19,12 15,12 15,15 Z",
+    "M12,2 A10,10 0,1 0,12,22 A10,10 0,1 0,12,2 M12,6 V12 L16,14",
+    "M4,12 H20 M14,6 L20,12 L14,18",
+    "M7,3 L20,12 L7,21 Z",
+    "M5,9 L12,16 L19,9",
+    "M9,14 L15,10 M4,19 L9,14 M15,10 L20,5 M3,16 H7 V20 H3 Z M7,12 H11 V16 H7 Z M13,8 H17 V12 H13 Z M18,3 H22 V7 H18 Z",
+    "M5,5 H19 V19 H5 Z M9,9 H15 V15 H9 Z M9,2 V5 M15,2 V5 M9,19 V22 M15,19 V22 M2,9 H5 M2,15 H5 M19,9 H22 M19,15 H22",
+    "M7,6 L1,12 L7,18 M17,6 L23,12 L17,18 M14,3 L10,21",
+    "M12,2 L22,7 L12,12 L2,7 Z M2,12 L12,17 L22,12 M2,17 L12,22 L22,17",
+    "M9,2 H15 V8 H9 Z M12,8 V12 M5,16 V12 H19 V16 M2,16 H8 V22 H2 Z M16,16 H22 V22 H16 Z",
+    "M12,2 L21,7 V17 L12,22 L3,17 V7 Z M12,22 V12 L21,7 M3,7 L12,12",
+    "M3,6 C3,1 21,1 21,6 C21,11 3,11 3,6 V18 C3,23 21,23 21,18 V6 M3,12 C3,17 21,17 21,12",
+    "M4,5 H20 V19 H4 Z M4,10 H20 M10,10 V19",
+    "M10,3 Q11,11 19,12 Q11,13 10,21 Q9,13 1,12 Q9,11 10,3 Z M19,2 V8 M16,5 H22",
+    "M3,7 H21 V20 H3 Z M9,7 V4 H15 V7 M3,11 Q12,16 21,11 M12,12 V15",
+    "M12,3 A9,9 0,1 1,12,21 A9,9 0,1 1,12,3 M12,7 A5,5 0,1 1,12,17 A5,5 0,1 1,12,7 M12,12 L20,4 M18,6 V2 M18,6 H22",
+    "M8,21 C-1,15 8,9 8,6 L10,11 Q14,7 12,2 C21,7 24,17 16,21 Q18,16 13,13 Q7,17 8,21 Z",
+    "M12,4 V20 M4,12 H20",
+    "M4,4 H10 V10 H4 Z M14,4 H20 V10 H14 Z M4,14 H10 V20 H4 Z M14,14 H20 V20 H14 Z"
 )
 
 class Glyph(context:Context,index:Int,color:Int):View(context) {
     private val path=PathParser.createPathFromPathData(glyphs[index])
+    init {importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO}
     private val pen=Paint(Paint.ANTI_ALIAS_FLAG).apply {
         this.color=color;style=Paint.Style.STROKE;strokeCap=Paint.Cap.ROUND
         strokeJoin=Paint.Join.ROUND;strokeWidth=1.9f
     }
     override fun onDraw(c:Canvas) {
         c.translate((width-height)/2f,0f);c.scale(height/24f,height/24f);c.drawPath(path,pen)
-    }
-}
-
-class Himal(context:Context):View(context) {
-    private val fills=listOf(
-        "#48867F" to "M0,62 L43,43 L65,51 L121,19 L152,38 L185,29 L230,55 L293,25 L360,57 V100 H0Z",
-        "#8BD4C0" to "M0,81 L59,34 L95,58 L148,39 L194,62 L242,11 L277,44 L292,36 L360,83 V100 H0Z",
-        "#F3F7DF" to "M202,53 L242,11 L277,44 L268,41 L257,44 L245,30 L240,39 L233,33 L221,49 L219,42 Z M35,53 L59,34 L82,50 L66,45 L59,49 L54,43Z",
-        "#519D8B" to "M0,66 L32,72 L95,42 L181,80 L252,56 L272,64 L323,45 L360,60 V100 H0Z",
-        "#2A7769" to "M0,59 L38,75 L101,63 L158,82 L211,71 L241,80 L300,57 L360,77 V100 H0Z",
-        "#15594F" to "M0,76 L43,80 L98,70 L145,85 L202,88 L237,78 L275,77 L360,62 V100 H0Z",
-        "#0D463F" to "M0,83 L55,87 L114,85 L195,97 L304,80 L360,89 V100 H0Z",
-        "#E5EFB4" to "M71,98 Q125,85 160,87 Q202,87 188,82 Q174,78 210,73 Q184,78 197,82 Q206,88 164,89 Q119,89 92,98Z"
-    ).map{Color.parseColor(it.first) to PathParser.createPathFromPathData(it.second)}
-    private val brush=Paint(Paint.ANTI_ALIAS_FLAG)
-    override fun onDraw(c:Canvas) {
-        val sx=width/360f;val sy=height/100f
-        brush.color=0xffffbc7b.toInt()
-        c.drawCircle(192*sx,32*sy,21*min(sx,sy),brush)
-        c.scale(sx,sy)
-        fills.forEach{brush.color=it.first;c.drawPath(it.second,brush)}
     }
 }
 

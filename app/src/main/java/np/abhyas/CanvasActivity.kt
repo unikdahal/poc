@@ -16,22 +16,35 @@ private fun LinearLayout.params(weight:Float=0f)=LinearLayout.LayoutParams(
 
 class Palette(val dark:Boolean) {
     fun shade(day:String,night:String)=Color.parseColor(if(dark) night else day)
-    val paper=shade("#F5F6F1","#101C1B")
-    val surface=shade("#FFFFFF","#1C2D2B")
-    val ink=shade("#172E2A","#F0F5EB")
-    val soft=shade("#506660","#B3C8C2")
-    val line=shade("#DDE5DF","#344B46")
-    val teal=shade("#116756","#9EE7CD")
-    val wash=shade("#E0F1E9","#233F36")
-    val red=shade("#A1392C","#FFAE9D")
-    val blush=shade("#FCE9E2","#4A2A25")
-    val apricot=shade("#E9A568","#EBA76D")
-    val pine=Color.rgb(15,64,56)
-    val lime=Color.rgb(211,243,150)
+    val paper=shade("#F5F7FC","#101421")
+    val surface=shade("#FFFFFF","#1C2235")
+    val ink=shade("#171F40","#F3F5FF")
+    val soft=shade("#57627D","#B4BFDA")
+    val line=shade("#E0E5F1","#30394F")
+    val teal=shade("#394BC9","#B4C2FF")
+    val wash=shade("#E8EDFF","#2C365A")
+    val red=shade("#B4344E","#FFABB8")
+    val blush=shade("#FFECED","#462738")
+    val green=shade("#08745B","#6BE1BC")
+    val mint=shade("#DFF7EE","#153C38")
+    val amber=shade("#9C4A10","#FFC98C")
+    val honey=shade("#FFF0DB","#493122")
+    val violet=shade("#7343BC","#D1ADFF")
+    val lilac=shade("#F1E9FF","#392952")
+    val apricot=shade("#F69358","#FFAB76")
+    val pine=Color.rgb(34,45,102)
+    val lime=Color.rgb(184,232,255)
+    val primary=shade("#4052D6","#A8BAFF")
+    val onPrimary=shade("#FFFFFF","#101C51")
+    fun tint(i:Int)=listOf(teal,amber,green,violet,red)[i%5]
+    fun pastel(i:Int)=listOf(wash,honey,mint,lilac,blush)[i%5]
 }
 
 open class CanvasActivity:ComponentActivity() {
     var typeScale=1f
+    val displayFace by lazy { resources.getFont(R.font.montserrat_bold) }
+    val strongFace by lazy { resources.getFont(R.font.montserrat_semibold) }
+    lateinit var top:LinearLayout
     fun LinearLayout.icon(i:Int,color:Int=colors.teal,size:Int=22) {
         addView(Glyph(this@CanvasActivity,i,color),LinearLayout.LayoutParams(dp(size),dp(size)).apply {gravity=Gravity.CENTER})
     }
@@ -48,7 +61,7 @@ open class CanvasActivity:ComponentActivity() {
     fun View.pad(x:Int,y:Int=x) = setPadding(dp(x),dp(y),dp(x),dp(y))
     fun View.tap(action:()->Unit) {
         isFocusable=true
-        background=RippleDrawable(ColorStateList.valueOf(0x24008B71),background?:shape(Color.TRANSPARENT),shape(Color.WHITE))
+        background=RippleDrawable(ColorStateList.valueOf(0x224052D6),background?:shape(Color.TRANSPARENT),shape(Color.WHITE))
         setOnClickListener { action() }
     }
     fun LinearLayout.box(row:Boolean=false,fill:Int=0,stroke:Int=0,pad:Int=0,gap:Int=0,weight:Float=0f,
@@ -69,7 +82,15 @@ open class CanvasActivity:ComponentActivity() {
                            weight:Float=0f,center:Boolean=false):TextView {
         val t=TextView(this@CanvasActivity)
         t.text=s;t.textSize=size*(if(size in 15..22)typeScale else 1f);t.setTextColor(color)
-        t.typeface=Typeface.create(if(bold) "sans-serif-medium" else "sans-serif",if(bold && size>=21) Typeface.BOLD else Typeface.NORMAL)
+        t.typeface=when {
+            !bold -> Typeface.DEFAULT
+            size>=20 -> displayFace
+            size>=14 -> strongFace
+            else -> Typeface.create("sans-serif-medium",Typeface.NORMAL)
+        }
+        t.includeFontPadding=false
+        if(bold && size>=14)t.letterSpacing=if(size>=20)-.032f else -.014f
+        if(bold && size>=23)androidx.core.view.ViewCompat.setAccessibilityHeading(t,true)
         t.setLineSpacing(dp(2).toFloat(),1f)
         if(center)t.gravity=Gravity.CENTER
         val row=orientation==LinearLayout.HORIZONTAL
@@ -81,28 +102,37 @@ open class CanvasActivity:ComponentActivity() {
         })
         return t
     }
-    fun LinearLayout.kicker(s:String, gap:Int=18)=label(s.uppercase(),12,colors.teal,true,gap).apply { letterSpacing=.09f }
+    fun LinearLayout.kicker(s:String, gap:Int=18)=label(s.uppercase(),11,colors.soft,true,gap).apply { letterSpacing=.115f }
     fun LinearLayout.button(s:String,primary:Boolean=true,weight:Float=0f,gap:Int=10,click:()->Unit):TextView {
-        val t=label(s,15,if(primary) colors.lime else colors.teal,true,gap,weight,true)
-        t.background=shape(if(primary) colors.pine else colors.wash,0,14)
-        t.minHeight=dp(50);t.pad(10,12);t.tap(click)
+        val t=label(s,15,if(primary) colors.onPrimary else colors.teal,true,gap,weight,true)
+        t.background=shape(if(primary) colors.primary else colors.wash,0,14)
+        t.minHeight=dp(50);t.pad(9,13);t.tap(click)
         return t
     }
     fun LinearLayout.space(w:Int=10)=addView(Space(this@CanvasActivity),dp(w),1)
     fun LinearLayout.meter(progress:Int,hero:Boolean=false) {
-        val bar=ProgressBar(this@CanvasActivity,null,android.R.attr.progressBarStyleHorizontal)
-        bar.progressTintList=ColorStateList.valueOf(if(hero) colors.lime else colors.teal)
-        bar.progressBackgroundTintList=ColorStateList.valueOf(if(hero) 0xff38685d.toInt() else colors.line)
-        bar.progress=progress.coerceIn(0,100)
-        addView(bar,LinearLayout.LayoutParams(-1,dp(10)).apply {topMargin=dp(10)})
+        track(progress,if(hero)colors.lime else colors.primary,if(hero)0xff415589.toInt() else colors.line,6,10)
+    }
+    fun LinearLayout.track(progress:Int,color:Int=colors.primary,base:Int=colors.line,h:Int=5,gap:Int=8) {
+        val bar=FrameLayout(context).apply {
+            background=shape(base,0,h)
+            contentDescription="${progress.coerceIn(0,100)} percent"
+            addView(View(context).apply{background=shape(color,0,h)},FrameLayout.LayoutParams(0,-1))
+            addOnLayoutChangeListener { view,_,_,_,_,_,_,_,_->
+                val child=(view as FrameLayout).getChildAt(0)
+                val w=view.width*progress.coerceIn(0,100)/100
+                if(w!=child.layoutParams.width)child.layoutParams=FrameLayout.LayoutParams(w,-1)
+            }
+        }
+        addView(bar,LinearLayout.LayoutParams(-1,dp(h)).apply{topMargin=dp(gap)})
     }
     fun LinearLayout.tile(title:String,subtitle:String="",action:(()->Unit)?=null) =
         box(true,colors.surface,colors.line,16,9) {
             box(weight=1f) {
-                label(title,17,bold=true)
+                label(title,16,bold=true)
                 if(subtitle.isNotBlank()) label(subtitle,14,colors.soft,gap=4)
             }
-            if(action!=null) {space();label("›",22,colors.teal,true).layoutParams.width=-2;tap(action)}
+            if(action!=null) {space();icon(10,colors.soft,17);tap(action)}
         }
     fun frame() {
         root=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;setBackgroundColor(colors.paper)}
@@ -118,11 +148,14 @@ open class CanvasActivity:ComponentActivity() {
             }
             ins
         }
+        top=root.box()
         scroll=ScrollView(this).apply{isVerticalScrollBarEnabled=false}
-        body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(18,15)}
+        body=LinearLayout(this).apply {orientation=LinearLayout.VERTICAL;pad(18,14)}
         scroll.addView(body,FrameLayout.LayoutParams(-1,-2))
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
-        foot=root.box(fill=colors.surface)
+        foot=root.box()
+        foot.setBackgroundColor(colors.surface)
+        foot.elevation=dp(6).toFloat()
         setContentView(root)
         root.requestApplyInsets()
     }

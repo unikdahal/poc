@@ -125,7 +125,7 @@ class ScreenTest {
         assertNotNull(text("99 blank"))
         screen(a,"result")
         a.back()
-        click("Today");click("Settings");click("Dark theme")
+        click("Today");checkNotNull(views(a.root).find{it.contentDescription=="Settings"}).performClick();click("Dark theme")
         a.back()
         screen(a,"dark")
         for(c in a.cards.filter{it.kind=="Diagram"}.distinctBy{it.family}) {

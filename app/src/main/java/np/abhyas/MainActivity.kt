@@ -50,7 +50,13 @@ class MainActivity : CanvasActivity() {
             override fun handleOnBackPressed() { back() }
         })
         frame()
-        body.label("Loading your study desk…",18,colors.teal,true,gap=44,center=true)
+        body.gravity=Gravity.CENTER
+        scroll.isFillViewport=true
+        body.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_abhyas);background=shape(colors.pine,0,22)
+        },dp(74),dp(74))
+        body.label("Abhyas",28,bold=true,gap=15,center=true)
+        body.label("NEC Computer Engineering",14,colors.soft,gap=5,center=true)
         Thread {
             val bank=assets.open("bank.json").bufferedReader().use { gson.fromJson(it,Bank::class.java) }
             val local=gson.fromJson(prefs.getString("progress",null),Progress::class.java)?:Progress()
@@ -141,24 +147,19 @@ class MainActivity : CanvasActivity() {
         tab=i;pages.clear();offsets.clear()
         open {
             when(i){0->home();1->library();2->review();3->exams();else->insights()}
-            foot.box(true,pad=5) {
-                listOf("Today","Topics","Review","Mocks","Progress").forEachIndexed { idx,title ->
-                    val fg=if(i==idx)colors.teal else colors.soft
-                    box(fill=if(i==idx)colors.wash else colors.surface,pad=5,weight=1f) {
-                        icon(idx,fg,21)
-                        label(title,11,fg,i==idx,gap=2,center=true)
-                        contentDescription=title
-                        isSelected=i==idx
-                        tap { mainTab(idx) }
-                    }
-                }
-            }
+            navigate(i)
         }
     }
     internal fun heading(eyebrow:String,title:String) {
-        if(pages.size>1) body.label("‹   Back",16,colors.teal,true).apply {minHeight=dp(48);gravity=Gravity.CENTER_VERTICAL;tap {back()}}
-        body.kicker(eyebrow,4)
-        body.label(title,28,bold=true,gap=4)
+        if(pages.size>1) {
+            top.pad(10,3)
+            top.box(true){
+                actionIcon(this,11,"Back"){back()}
+                label(eyebrow,14,colors.soft,true,weight=1f)
+            }
+        }
+        body.label(title,if(pages.size>1)25 else 29,bold=true,gap=3)
+        if(pages.size==1)body.label(eyebrow,14,colors.soft,gap=4)
     }
     internal fun caption(s:String)=body.label(s,15,colors.soft,gap=7)
     internal fun timeLeft(s:Session):String {
@@ -233,16 +234,8 @@ class MainActivity : CanvasActivity() {
             button("Build a set",true,1f){builder()};space()
             button("Field notes",false,1f){open{notebook()}}
         }
-        body.kicker("Chapters")
-        chapters.forEachIndexed { i,c ->
-            val list=cards.filter { it.chapter==i+1 }
-            body.tile("${i+1}   $c",status(list)){open{
-                heading("Chapter ${i+1}",c)
-                caption(status(list))
-                body.button("Chapter mix   ·   12 questions"){practice(c,list,12)}
-                topicKeys.filter {it.startsWith("${i+1}.")}.forEach{topicTile(it)}
-            }}
-        }
+        section("Chapters")
+        chaptersList()
     }
     internal fun detail(t:String) {
         val topic=study.bank.topics.getValue(t)

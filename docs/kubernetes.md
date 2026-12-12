@@ -205,13 +205,104 @@ Two things follow from trusting headers:
 An attempt's ACLs are read from the index. An attempt that is not indexed yet
 appears in lists only for its owner, and opening it loads it, as in Spark.
 
+## S3 profile for 20,000 engines on 5 GB RAM and a 15 GB PVC
+
+Use [values-s3-5gb.yaml](../deploy/helm/ember/values-s3-5gb.yaml) when
+S3 holds the history and developers mainly search recent statements and
+compare Comet execution. The profile requests two CPUs, sets the memory
+request and limit to `5G`, and requests a `15G` PVC. Kubernetes uses decimal
+units here. Ember cache sizes use binary units.
+
+Use a dedicated log prefix containing Spark logs and rolling
+`eventlog_v2_*` directories. Grant the pod list and read access to that
+prefix. The cleaner stays off. Use a fresh claim for a trial, since
+changing the size in Helm cannot shrink an existing claim. The zero
+snapshot quota and SQL budget can evict previously cached data on a
+reused claim. Disabling the warehouse leaves existing Parquet files in
+place.
+
+Put your bucket, region and workload identity in a site override. Pin an
+image published from a commit containing this profile.
+
+```yaml
+# site.yaml
+image:
+  tag: "sha-RELEASED_COMMIT"
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/spark-history
+sparkConf:
+  spark.history.fs.logDirectory: "s3a://example-bucket/spark-events/"
+  spark.hadoop.fs.s3a.endpoint.region: "eu-west-1"
+```
+
+```bash
+helm upgrade --install ember ./deploy/helm/ember \
+  -f deploy/helm/ember/values-s3-5gb.yaml -f site.yaml
+```
+
+### What developers can see
+
+- **Engines** lists every age. Every 120 seconds the server pages through
+  the prefix, grouping rolling files from that listing. It reuses the
+  persisted listing for unchanged logs. The first range is 64 KiB. Plain
+  logs can also need a 64 KiB tail. Headers that span multiple ranges
+  cost more. Compressed logs defer end details until replay.
+- **Query history** fills as the server replays finished logs modified in
+  the past 24 hours, newest first. Opening an older engine requests its
+  replay. Each full replay reads the log from S3, with ranges that grow
+  to 8 MiB. If the entire 5 TB changes in a day, background indexing can
+  still read all 5 TB. Reduce `ember.index.maxAge` if the queue grows.
+  Setting it to zero includes all ages.
+- **SQL compare** uses stored Comet summaries for completed statements
+  with a retained plan and a summary up to 32 KiB. Full plans and cache
+  misses can require replay. Only the last 500 SQL executions are retained
+  per engine. Task views sample up to 20,000 rows per stage and 150,000
+  per application. Aggregate job and stage totals are computed separately.
+- **SQL console** is disabled because this profile skips the Parquet
+  warehouse. It also skips full application snapshots. Expect a cold
+  open after a restart or UI cache eviction.
+
+### Capacity and acceptance checks
+
+The statement index has a seven-day retention setting and an 8 GiB
+compressed file budget. Whichever limit is reached first determines
+coverage. Quota eviction removes the oldest UTC day first, then the
+oldest written file within that day. Evicted statements can disappear
+from search while the engine is still listed. The catalog, filesystem
+overhead, temporary writes and listing also need space. The server pauses
+indexing below 2 GiB free. That check runs between jobs and cannot
+guarantee that a single large write fits.
+
+One cold replay uses two parser threads. The server retains one live
+tail, up to 640 MiB of estimated UI cache and 192 MiB of statement
+metadata. Background replay pauses at 2,900 MiB RSS. Already running
+requests, decoded plans, large SQL strings and the filesystem cache can
+still consume the remaining memory. Validate the largest engines before
+routing the whole team to the pod.
+
+1. Check `/v2/status` after the first scan. Compare `applications` with
+   the expected count. Watch `indexQueue`, `indexFailures`, `rssBytes`
+   and the pod's cgroup memory usage during peak traffic.
+2. Use `/metrics` to alert on `ember_data_disk_pressure == 1`, growth in
+   `ember_query_evictions_total` and `ember_query_index_bytes` approaching
+   8 GiB. Check PVC free space and inode usage separately.
+3. Search a busy hour, compare two statements, then open a large plan.
+   Restart with the same PVC. With unchanged logs and indexing caught up,
+   `listingToRead` and `indexedThisRun` should both be zero.
+4. For a repeatable test, [the S3 simulator](../tools/s3_discovery.py)
+   checks paginated requests and restart using virtual 250 MB objects.
+   [The container workload](../tools/scale_workload.py) indexes 20,000
+   small local fixtures on a disposable Actions runner. Neither test
+   measures production S3 bandwidth or replays 5 TB of event bodies.
+
 ## Sizing
 
 | | |
 |---|---|
-| Memory | Set requests equal to limits. Defaults are sized from the container's memory limit: the UI cache gets 25%, background indexing pauses above 60%, one cold replay runs at a time under 8 GiB, and one application keeps at most a third of the limit in task rows. Replays stream in bounded ranged reads, so a log's size does not set the memory it needs. |
+| Memory | Set requests equal to limits. Defaults are sized from the container's memory limit: the UI cache gets 20%, background indexing pauses above 60%, one cold replay runs at a time under 8 GiB, and the default task row count targets 15% of the limit per application. Large plans, accumulators and statement histories add memory beyond the task budget. |
 | CPU | A cold replay uses as many parser threads as the container's CPU quota (up to 8 without one; `EMBER_CPUS` overrides). Set a CPU limit: a pod with a 0.5-CPU request and no limit otherwise sizes for 8 threads. A running engine's tail costs a few percent of a core. |
-| Disk | Indexed data is about 1% of the event-log volume it covers: statements, catalog and warehouse. Snapshots of loaded applications are capped at `ember.snapshots.maxDiskUsage` (falls back to `spark.history.store.maxDiskUsage`, then 10g), and the least recently used are dropped. |
+| Disk | Measure the statement index, catalog and optional warehouse on representative logs. The size depends on the event mix. Snapshots of loaded applications are capped at `ember.snapshots.maxDiskUsage` (falls back to `spark.history.store.maxDiskUsage`, then 10g), and the least recently used are dropped. |
 
 Ember runs as a single replica: there is no HA mode. A restart restores the
 saved listing and re-reads only logs that changed, and every index it built

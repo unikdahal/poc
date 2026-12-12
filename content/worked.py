@@ -75,7 +75,7 @@ def exercises(add):
           n+12,f'p points to a[1]. p[1] is a[2], so add 12 to {n} and store the result in a[1].',
           (n,'This assumes the assignment changes a copy of the array.'),
           (12,'That is the element read on the right side, not the modified value.'),
-          (n+2,'The first array element is before p, not one element after it.'),
+          (2,'This reads a[0], but p starts at the middle element.'),
           fig=f'int a[] = {{2, {n}, 12}};\nint *p = a + 1;\n*p += p[1];\nprintf("%d", a[1]);',kind='Code')
         q('4.1','pipe',f'An ideal {n}-stage pipeline runs 20 instructions with no stalls. Cycles from empty to completion?',
           'Count full latency once, then one cycle per remaining instruction in a single-issue ideal pipeline.',

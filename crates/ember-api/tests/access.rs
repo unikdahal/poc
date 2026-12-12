@@ -160,7 +160,11 @@ async fn statements_stay_private() {
     std::fs::create_dir_all(dir.join("logs")).unwrap();
     let src = std::fs::read_to_string(format!("{FIXTURES}/app-fixture-join-smj")).unwrap();
     std::fs::write(dir.join("logs/app-sqlpriv"), src.replace("app-fixture-join-smj", "app-sqlpriv")).unwrap();
-    let p = provider(&dir, &[], true);
+    let p = provider(&dir, &[
+        ("ember.queries.persistComet", "true"),
+        ("ember.snapshots.maxDiskUsage", "0"),
+        ("ember.warehouse.enabled", "false"),
+    ], true);
 
     let (_, body, _) = get(&p, "/v2/queries?from=1796390000000&to=1796476400000", Some("etl"), None).await;
     let hits: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -186,6 +190,10 @@ async fn statements_stay_private() {
     std::fs::remove_file(dir.join("logs/app-sqlpriv")).unwrap();
     p.scan();
     assert!(p.app_listing("app-sqlpriv").is_none());
+    assert_eq!(get(&p, &summary, Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    let (code, saved, _) = get(&p, &summary, Some("etl"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["comet"], result["comet"]);
     assert_eq!(get(&p, &detail("app-sqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(&p, &detail("app%2Dsqlpriv"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(matched(&get(&p, search, Some("bob"), None).await.1), 0);

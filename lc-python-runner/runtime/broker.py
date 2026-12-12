@@ -13,7 +13,9 @@ import socket
 import subprocess
 import sys
 import threading
-import traceback
+import stat
+import struct
+import time
 import uuid
 
 LABEL = "io.lc.managed=runner-v1"
@@ -82,13 +84,13 @@ def network(name, service):
         yield ["--network=" + net, "--add-host=lc-service:" + target, "--dns=127.0.0.1"]
 
 
-def execute(control, image, files, service):
+def execute(control, image, files, service, deadline):
     name = f"lc-{uuid.uuid4().hex}"
     with network(name, service) as options:
-        return run_worker(control, image, files, name, options)
+        return run_worker(control, image, files, name, options, deadline)
 
 
-def run_worker(control, image, files, name, options):
+def run_worker(control, image, files, name, options, deadline):
     process = None
     try:
         docker(*command(image, name, options))
@@ -99,9 +101,9 @@ def run_worker(control, image, files, name, options):
         with contextlib.ExitStack() as stack:
             fd = os.pidfd_open(process.pid)
             stack.callback(os.close, fd)
-            ready, _, _ = select.select([control, fd], [], [], 300)
+            ready, _, _ = select.select([control, fd], [], [], max(0, deadline - time.monotonic()))
             if fd not in ready:
-                return 124
+                return 125 if control in ready else 124
             status = process.wait()
             state = docker("inspect", "-f", "{{.State.ExitCode}} {{.State.OOMKilled}}", name)
             code, oom = state.split()
@@ -133,12 +135,14 @@ def admission(path, capacity):
     if reserved > capacity or not images:
         raise ValueError("tenant reservations must fit the broker's slot budget")
     for image in images:
-        if not re.fullmatch("sha256:[a-f0-9]{64}", image) or docker("image", "inspect", "-f", "{{.Id}}", image) != image:
-            raise ValueError("only locally installed, approved image IDs are accepted")
+        if not re.fullmatch("sha256:[a-f0-9]{64}", image):
+            raise ValueError("only SHA-256 image IDs are accepted")
     return tenants, images
 
 
-def serve(control, tenants, slots, services):
+def serve(control, tenants, slots, launch, timeout):
+    started = time.monotonic()
+    audit = {"event": "lc_worker", "outcome": "rejected"}
     with control, contextlib.ExitStack() as stack:
         stack.callback(slots.release)
         control.settimeout(5)
@@ -157,13 +161,23 @@ def serve(control, tenants, slots, services):
             if not limit.acquire(blocking=False):
                 raise ValueError("tenant worker quota reached")
             stack.callback(limit.release)
-            status = execute(control, image, files, services.get(image))
+            if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in files):
+                raise ValueError("only standard stream pipes are accepted")
+            audit.update(tenant=tenant, image=image, outcome="infrastructure_error")
+            status = launch(control, image, files, started + timeout)
+            if not 0 <= status <= 255:
+                status = 125
+            audit["outcome"] = {0: "success", 124: "timeout", 125: "interrupted"}.get(status, "failed")
+            if status == 124:
+                os.write(files[2], b"worker deadline exceeded\n")
         except Exception as error:
-            if not isinstance(error, ValueError):
-                traceback.print_exc()
+            audit["error"] = type(error).__name__
             if len(files) == 3:
+                message = str(error) if isinstance(error, (ValueError, RuntimeError, TimeoutError)) else type(error).__name__
                 with contextlib.suppress(OSError):
-                    os.write(files[2], f"supervisor: {error}\n".encode())
+                    os.write(files[2], f"supervisor: {message}\n".encode())
+        audit.update(exit=status, duration_ms=round((time.monotonic() - started) * 1000))
+        print(json.dumps(audit), file=sys.stderr, flush=True)
         with contextlib.suppress(OSError):
             control.send(bytes([status]))
 
@@ -171,23 +185,41 @@ def serve(control, tenants, slots, services):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", default="/run/lc/runner.sock")
-    parser.add_argument("--policy")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--policy")
+    backend.add_argument("--kubernetes")
+    parser.add_argument("--executor-uid", type=int, default=os.getuid())
+    parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--slots", type=int, default=8)
     parser.add_argument("--tenants", required=True)
     args = parser.parse_args()
     tenants, images = admission(args.tenants, args.slots)
-    if docker("info", "-f", "{{.CgroupVersion}}") != "2":
-        parser.error("cgroups v2 required")
-    services = policy(args.policy, images)
+    if not 1 <= args.timeout <= 300:
+        parser.error("timeout must be between 1 and 300 seconds")
+    if args.kubernetes:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from kube import Kubernetes
+        launch = Kubernetes(args.kubernetes, images).execute
+    else:
+        if docker("info", "-f", "{{.CgroupVersion}}") != "2":
+            parser.error("cgroups v2 required")
+        services = policy(args.policy, images)
+        for image in images | {entry[0] for entry in services.values()}:
+            if docker("image", "inspect", "-f", "{{.Id}}", image) != image:
+                parser.error("approved images must be installed locally")
+
+        def launch(control, image, files, deadline):
+            return execute(control, image, files, services.get(image), deadline)
     # Keep capacity for short admission requests, including quota rejections.
     slots = threading.BoundedSemaphore(args.slots + 32)
     with open(args.socket + ".lock", "w") as lock, socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # One broker per Docker daemon. Recover from a previous supervisor crash.
-        for name in docker("ps", "-aq", "--filter", "label=" + LABEL).split():
-            docker("rm", "-f", name)
-        for net in docker("network", "ls", "-q", "--filter", "label=" + LABEL).split():
-            docker("network", "rm", net)
+        if not args.kubernetes:
+            # One broker per Docker daemon. Recover from a previous supervisor crash.
+            for name in docker("ps", "-aq", "--filter", "label=" + LABEL).split():
+                docker("rm", "-f", name)
+            for net in docker("network", "ls", "-q", "--filter", "label=" + LABEL).split():
+                docker("network", "rm", net)
         Path(args.socket).unlink(missing_ok=True)
         os.umask(0o117)
         server.bind(args.socket)
@@ -195,10 +227,11 @@ def main():
         try:
             while True:
                 connection, _ = server.accept()
-                if not slots.acquire(blocking=False):
+                _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if uid != args.executor_uid or not slots.acquire(blocking=False):
                     connection.close()
                     continue
-                threading.Thread(target=serve, args=(connection, tenants, slots, services)).start()
+                threading.Thread(target=serve, args=(connection, tenants, slots, launch, args.timeout)).start()
         finally:
             Path(args.socket).unlink(missing_ok=True)
 

@@ -40,3 +40,38 @@ jobs:
           name: runner-tests
           path: lc-python-runner/target/surefire-reports/
           if-no-files-found: ignore
+
+  kubernetes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: lc-python-runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: lc-python-runner/pom.xml
+      - name: Install pinned kind and gVisor binaries
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.30.0/kind-linux-amd64 -o kind
+          echo '517ab7fc89ddeed5fa65abf71530d90648d9638ef0c4cde22c2c11f8097b8889  kind' | sha256sum -c
+          for file in runsc containerd-shim-runsc-v1; do
+            curl -fsSL --retry 3 "https://storage.googleapis.com/gvisor/releases/release/20260803.0/x86_64/$file" -o "$file"
+          done
+          echo '8f87e9a0ed6bec3a50effed65694d2cc71bfe76c0b5e740dcaa58af5af42d83cd441b44d3505abdf3b79e15052dde842e9981fc22c068c05f9ef92e9215becc9  runsc' | sha512sum -c
+          echo 'e39cc100ef11b6e78a918de8717fb62ace73c5137407dfd92b083264dac9b4f070435fc1f271cd6453b8fdae34cdc01f7fabbe5736bf30af79e389be8ecb424a  containerd-shim-runsc-v1' | sha512sum -c
+          chmod 755 runsc containerd-shim-runsc-v1 kind
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Execute Spark through the isolated Job backend
+        run: bash tests/kubernetes.sh
+      - name: Cluster diagnostics
+        if: failure()
+        run: |
+          kubectl -n lc-workers get jobs,pods -o wide || true
+          kubectl -n lc-workers get events --sort-by=.lastTimestamp | tail -40 || true
+          docker exec lc-control-plane journalctl -u containerd --no-pager -n 35 || true

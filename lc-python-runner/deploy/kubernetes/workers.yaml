@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lc-workers
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lc-engine
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: lc-gvisor
+handler: lc-gvisor
+scheduling:
+  nodeSelector:
+    lc.example.com.node-restriction.kubernetes.io/sandbox: "true"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lc-guest
+  namespace: lc-workers
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lc-broker
+  namespace: lc-engine
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lc-deny
+  namespace: lc-workers
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: worker-envelope
+  namespace: lc-workers
+spec:
+  hard:
+    count/jobs.batch: "32"
+    pods: "16"
+    limits.cpu: "8"
+    limits.memory: 6Gi
+    limits.ephemeral-storage: 1Gi
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: launch-workers
+  namespace: lc-workers
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames: ["lc-deny"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: launch-workers
+  namespace: lc-workers
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: launch-workers
+subjects:
+  - kind: ServiceAccount
+    namespace: lc-engine
+    name: lc-broker

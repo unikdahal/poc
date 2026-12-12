@@ -76,3 +76,13 @@ def allowed(_):
         except OSError:
             pass
     return {"x": [1]}
+
+
+def pod(group):
+    assert os.getuid() == 65532
+    assert not Path("/var/run/secrets/kubernetes.io/serviceaccount/token").exists()
+    assert not Path("/run/lc/runner.sock").exists()
+    Path("/tmp/probe").write_text("ok")
+    assert "0000000000000000" in next(
+        line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("CapEff:"))
+    return network(group)

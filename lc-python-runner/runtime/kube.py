@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import subprocess
+import sys
 import time
 import uuid
 
@@ -45,6 +46,31 @@ def job(name, image, namespace):
     }
 
 
+def configure_client():
+    # The out-of-cluster integration harness supplies its own limited kubeconfig.
+    # In a pod use only the projected rotating token, with no user config or plugins.
+    directory = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+    if not directory.exists():
+        if not os.environ.get("KUBECONFIG"):
+            raise RuntimeError("missing broker ServiceAccount projection")
+        return
+    host = os.environ["KUBERNETES_SERVICE_HOST"]
+    if ":" in host:
+        host = "[" + host + "]"
+    port = int(os.environ["KUBERNETES_SERVICE_PORT_HTTPS"])
+    config = {
+        "apiVersion": "v1", "kind": "Config",
+        "clusters": [{"name": "cluster", "cluster": {
+            "server": f"https://{host}:{port}", "certificate-authority": str(directory / "ca.crt")}}],
+        "users": [{"name": "broker", "user": {"tokenFile": str(directory / "token")}}],
+        "contexts": [{"name": "broker", "context": {"cluster": "cluster", "user": "broker"}}],
+        "current-context": "broker",
+    }
+    path = Path("/tmp/lc-broker.kubeconfig")
+    path.write_text(json.dumps(config))
+    os.environ["KUBECONFIG"] = str(path)
+
+
 class Kubernetes:
     def __init__(self, path, images):
         config = json.loads(Path(path).read_text())
@@ -57,6 +83,7 @@ class Kubernetes:
         for digest, ref in self.refs.items():
             if not re.fullmatch(r"[a-z0-9][a-z0-9.:-]*/[a-z0-9._/-]+@" + re.escape(digest), ref):
                 raise ValueError("each worker image must be pinned to its registered manifest digest")
+        configure_client()
         self.cli = ["kubectl", "--namespace", self.namespace]
         # Verify permissions and the presence of the deny policy before opening the socket.
         policy = self.api("get", "networkpolicy", "lc-deny", "-o", "json")["spec"]
@@ -67,7 +94,13 @@ class Kubernetes:
     def api(self, *args, body=None):
         result = subprocess.run([*self.cli, "--request-timeout=8s", *args],
                                 input=json.dumps(body).encode() if body else b"",
-                                check=True, capture_output=True, timeout=12)
+                                capture_output=True, timeout=12)
+        if result.returncode:
+            # Bounded details stay with the operator. Never put the response in a Spark exception.
+            print(json.dumps({"event": "lc_api_failure", "verb": args[0],
+                              "detail": result.stderr[-1024:].decode("utf-8", "replace")}),
+                  file=sys.stderr, flush=True)
+            raise RuntimeError(f"Kubernetes {args[0]} failed")
         return json.loads(result.stdout) if result.stdout and args[0] != "delete" else None
 
     def ready(self, name, uid, control, deadline):

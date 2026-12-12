@@ -11,6 +11,11 @@ import org.apache.spark.TaskContext
 private[lc] object Worker {
   // A host setting read once by the executor. Neither SQL text nor a SET can choose a launcher.
   private val launcher = sys.env.getOrElse("LC_LAUNCHER", "/opt/lc/launch.py")
+  private[lc] val maxResultBytes = {
+    val limit = sys.env.get("LC_MAX_RESULT_BYTES").map(_.toLong).getOrElse(256L << 20)
+    require(limit > 0, "LC_MAX_RESULT_BYTES must be positive")
+    limit
+  }
   private val monitor = new ScheduledThreadPoolExecutor(1, (r: Runnable) => {
     val t = new Thread(r, "lc-cancellation")
     t.setDaemon(true)
@@ -83,7 +88,7 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
 
   def command(byte: Char): Unit = { output.write(byte); output.flush() }
 
-  def send(root: VectorSchemaRoot): Unit = {
+  def send(root: VectorSchemaRoot): Long = {
     output.write('B')
     // An IPC EOS delimits each chunk. close() must not close the task's pipe.
     val stream = new FilterOutputStream(output) {
@@ -93,6 +98,7 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
     val writer = new ArrowStreamWriter(root, null, stream)
     try { writer.start(); writer.writeBatch(); writer.end() } finally writer.close()
     if (binding.spec.summary && input.readUnsignedByte() != '+') throw new IOException("Invalid group ACK")
+    writer.bytesWritten()
   }
 
   def finish(): Unit = {
@@ -106,7 +112,10 @@ private[lc] final class Worker(binding: Binding, context: TaskContext) extends A
     // Allow a failed launcher to report its status and drain diagnostics.
     if (!process.waitFor(2, TimeUnit.SECONDS)) handle.destroyForcibly()
     drainer.join(1200)
-    val logs = tail.synchronized {
+    // Shared Spark event logs may be visible outside this tenant.
+    val logs = if (!sys.env.get("LC_DIAGNOSTIC_TAIL").contains("1")) {
+      "Guest diagnostics hidden by executor policy"
+    } else tail.synchronized {
       val n = math.min(total, tail.length).toInt
       val offset = ((total - n) % tail.length).toInt
       val bytes = (tail ++ tail).slice(offset, offset + n)

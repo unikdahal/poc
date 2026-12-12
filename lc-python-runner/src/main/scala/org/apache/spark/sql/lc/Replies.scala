@@ -15,11 +15,13 @@ import org.apache.comet.shaded.arrow.vector.ipc.message.ArrowFieldNode
   */
 private[lc] object Replies {
   val MaxBytes = 16 * 1024 * 1024
-  def read(in: DataInputStream, rows: Int, result: StructVector, allocator: BufferAllocator): Unit = {
+  def read(in: DataInputStream, rows: Int, result: StructVector,
+      allocator: BufferAllocator, remaining: Long = MaxBytes): Int = {
     require(in.readInt() == rows, s"Expected $rows output rows")
     val bitmap = (rows + 7) / 8
     val scratch = new Array[Byte](8192)
-    var budget = MaxBytes
+    val allowance = math.min(remaining, MaxBytes.toLong).toInt
+    var budget = allowance
     val buffers = ArrayBuffer.empty[ArrowBuf]
 
     def receive(length: Int): ArrowBuf = {
@@ -89,6 +91,7 @@ private[lc] object Replies {
         }
       }
       result.setValueCount(rows)
+      allowance - budget
     } finally buffers.reverseIterator.foreach(_.close())
   }
 }

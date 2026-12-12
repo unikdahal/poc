@@ -48,7 +48,7 @@ for _ in {1..120}; do
 done
 test -S "$LC_SOCKET"
 python3 tests/test_kubernetes.py
-mvn -B -ntp -Dtest=RunnerTest#oneToOne+comet+grouped+sparkCancellation verify
+mvn -B -ntp -Dtest=RunnerTest#oneToOne+comet+grouped+sparkCancellation+executionMetrics+diagnostics verify
 kubectl -n lc-workers wait --for=delete jobs --all --timeout=45s || test -z "$(kubectl -n lc-workers get jobs -o name)"
 test -z "$(kubectl -n lc-workers get pods -o name)"
 
@@ -66,6 +66,7 @@ kubectl -n lc-engine create configmap lc-worker-policy --from-file="$RUNNER_TEMP
 sed -e 's/BROKER_IMAGE/lc-broker:kind/' -e 's/EXECUTOR_IMAGE/lc-engine:kind/' \
   -e "/image: lc-engine:kind/a\\      env: [{name: LC_TEST_IMAGE, value: '$digest'}]" \
   deploy/kubernetes/executor.yaml | kubectl create -f -
+kubectl -n lc-engine wait pod/lc-executor --for=condition=Initialized --timeout=65s
 kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' --timeout=180s
 test "$(kubectl -n lc-engine get pod lc-executor -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')" = 0
 kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.phase}'=Succeeded --timeout=45s

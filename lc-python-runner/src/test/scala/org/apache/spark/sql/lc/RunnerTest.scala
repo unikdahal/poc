@@ -57,6 +57,18 @@ class RunnerTest {
     assertEquals(List(Row(2L, "2", 13L), Row(3L, "3", 14L), Row(4L, "4", 15L)), q.collect().toList)
   }
 
+  @Test def executionMetrics(): Unit = {
+    val q = spark.sql("select lc_python_runner(m.total(id), id % 2).x from range(9)")
+    assertEquals(2, q.collect().length)
+    val values = q.queryExecution.executedPlan.collectFirst { case r: RunnerExec => r.metrics }.get
+    assertEquals(9L, values("inputRows").value)
+    assertEquals(2L, values("groups").value)
+    assertEquals(2L, values("outputRows").value)
+    assertEquals(18L, values("outputBytes").value)
+    assertTrue(values("inputBytes").value > 9L * 8)
+    assertTrue(values("workers").value > 0)
+  }
+
   @Test def nested(): Unit = {
     assertEquals(List(Row(8L), Row(12L)), rows("""select
       lc_python_runner(other.double(lc_python_runner(m.score(id * 2)).x + 3)).x from range(2)"""))
@@ -155,7 +167,9 @@ class RunnerTest {
         rows(s"select lc_python_runner(m.$fn(id)).x from range(1)")
         ()
       })
-      assertTrue(ex.toString, ex.toString.contains(expected))
+      val visible = sys.env.get("LC_DIAGNOSTIC_TAIL").contains("1")
+      assertEquals(ex.toString, visible, ex.toString.contains(expected))
+      if (!visible) assertTrue(ex.toString.contains("Guest diagnostics hidden"))
     }
   }
 

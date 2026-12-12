@@ -26,6 +26,37 @@ class JobTest(unittest.TestCase):
     def test_offline_and_unprivileged(self):
         self.probe("pod")
 
+    def test_memory_limit_and_recovery(self):
+        result = self.probe("oom", False)
+        self.assertIn(b"before memory pressure", result.stderr)
+        self.assertTrue(result.returncode == 137 or b"MemoryError" in result.stderr or
+                        b"container not found" in result.stderr or b"terminated" in result.stderr,
+                        (result.returncode, result.stderr))
+        self.probe("pod")
+
+    def test_pod_cgroup(self):
+        p = self.hanging(CLIENT)
+        try:
+            pod, = resources("pods")
+            uid = pod["metadata"]["uid"]
+
+            def node(*command):
+                return subprocess.check_output(["docker", "exec", "lc-control-plane", *command],
+                                               text=True).strip()
+
+            path, = node("find", "/sys/fs/cgroup", "-type", "d", "-name",
+                         "*pod" + uid.replace("-", "_") + ".slice").splitlines()
+            limits = {file: node("cat", path + "/" + file)
+                      for file in ["cpu.max", "memory.max", "pids.max"]}
+            print("Worker pod cgroup", limits, flush=True)
+            quota, period = map(int, limits["cpu.max"].split())
+            self.assertEqual(0.5, quota / period)
+            self.assertEqual(str(384 << 20), limits["memory.max"])
+            self.assertEqual("128", limits["pids.max"])
+            self.assertEqual(1, len(node("cat", "/proc/swaps").splitlines()))
+        finally:
+            self.stop(p)
+
     def test_process_failure(self):
         result = self.probe("crash", False)
         self.assertIn(b"stdout before signal", result.stderr)

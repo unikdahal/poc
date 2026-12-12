@@ -11,14 +11,17 @@ import org.junit.Assert._
 import org.junit.Test
 
 class RepliesTest {
-  private def reject(bytes: Array[Byte], message: String, nullable: Boolean = true): Unit = {
+  private def reject(bytes: Array[Byte], message: String, nullable: Boolean = true,
+      remaining: Long = Replies.MaxBytes): Unit = {
     val allocator = new RootAllocator(1024 * 1024)
     val schema = new StructType().add("result", new StructType().add("value", StringType, nullable))
     val root = VectorSchemaRoot.create(CometBridge.schema(schema), allocator)
     try {
-      val error = assertThrows(classOf[Exception], () =>
+      val error = assertThrows(classOf[Exception], () => {
         Replies.read(new DataInputStream(new ByteArrayInputStream(bytes)), 1,
-          root.getVector(0).asInstanceOf[StructVector], allocator))
+          root.getVector(0).asInstanceOf[StructVector], allocator, remaining)
+        ()
+      })
       assertTrue(error.toString, error.toString.contains(message))
     } finally {
       root.close()
@@ -35,6 +38,10 @@ class RepliesTest {
     reject(frame(4, 4), "first offset")
     reject(frame(0, -1), "variable-width offset")
     reject(frame(0, Int.MaxValue), "variable-width offset")
+  }
+  @Test def cumulativeBudget(): Unit = {
+    reject(frame(0, 0), "byte budget", remaining = 0)
+    reject(frame(0, 1) :+ 65.toByte, "variable-width offset", remaining = 9)
   }
   @Test def truncated(): Unit = reject(frame(0, 15), "EOFException")
   @Test def invalidText(): Unit = reject(frame(0, 1) :+ 0xff.toByte, "UTF-8")

@@ -29,7 +29,7 @@ for _ in {1..100}; do
 done
 test -S "$LC_SOCKET"
 python3 tests/test_sandbox.py
-mvn -B -ntp verify
+LC_DIAGNOSTIC_TAIL=1 mvn -B -ntp verify
 for _ in {1..100}; do
   if [[ -z $(docker ps -aq --filter label=io.lc.managed=runner-v1) ]]; then break; fi
   sleep .1

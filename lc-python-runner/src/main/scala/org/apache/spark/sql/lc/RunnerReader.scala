@@ -10,6 +10,7 @@ import org.apache.comet.shaded.arrow.vector.ipc.ArrowReader
 import org.apache.comet.shaded.arrow.vector.types.pojo.Schema
 import org.apache.comet.vector.{CometDictionaryVector, CometVector}
 import org.apache.spark.TaskContext
+import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -18,13 +19,17 @@ private[lc] case class ReaderConfig(binding: Binding, input: StructType, output:
 
 /** A single reader serves both Spark's columnar iterator and Comet's native C stream. */
 private[lc] final class RunnerReader(
-    alloc: BufferAllocator, cfg: ReaderConfig, source: Iterator[ColumnarBatch], task: TaskContext)
+    alloc: BufferAllocator, cfg: ReaderConfig, source: Iterator[ColumnarBatch], task: TaskContext,
+    metrics: Map[String, SQLMetric])
     extends ArrowReader(alloc) {
   private val summary = cfg.binding.spec.summary
   private val argumentSchema = CometBridge.schema(StructType(cfg.args.map(cfg.input(_))))
   private val outputSchema = CometBridge.schema(cfg.output)
   private var current = VectorSchemaRoot.create(outputSchema, alloc)
   override def getVectorSchemaRoot: VectorSchemaRoot = current
+  private val inputs = alloc.newChildAllocator("lc-input", 0L, 64L << 20)
+  private var remaining = Worker.maxResultBytes
+  private var closed = false
   private var batch: ColumnarBatch = _
   private var pos = 0
   private var worker: Worker = _
@@ -32,11 +37,17 @@ private[lc] final class RunnerReader(
   private var emitted = false
 
   override protected def readSchema(): Schema = outputSchema
-  override def bytesRead(): Long = 0
+  override def bytesRead(): Long = Worker.maxResultBytes - remaining
   override protected def closeReadSource(): Unit = {
-    current.close()
-    if (worker != null) worker.close()
-    releaseBatch()
+    if (closed) return
+    closed = true
+    try {
+      if (worker != null) worker.close()
+    } finally {
+      try current.close() finally {
+        try releaseBatch() finally inputs.close()
+      }
+    }
   }
 
   private def releaseBatch(): Unit = {
@@ -126,10 +137,11 @@ private[lc] final class RunnerReader(
   }
 
   private def send(n: Int): Unit = {
-    val args = VectorSchemaRoot.create(argumentSchema, alloc)
+    val args = VectorSchemaRoot.create(argumentSchema, inputs)
     try {
       project(cfg.args, args, n, guest = true)
-      worker.send(args)
+      metrics("inputBytes").add(worker.send(args))
+      metrics("inputRows").add(n)
     } finally args.close()
     pos += n
   }
@@ -150,6 +162,7 @@ private[lc] final class RunnerReader(
         return false
       }
       if (worker == null) {
+        metrics("workers").add(1L)
         worker = new Worker(cfg.binding, task)
         worker.start()
       }
@@ -163,7 +176,12 @@ private[lc] final class RunnerReader(
         while (ready() && key(pos) == group) send(chunk(group))
         worker.command('E')
       } else send(n)
-      Replies.read(worker.input, n, root.getVector(cfg.pass.length).asInstanceOf[StructVector], alloc)
+      val size = Replies.read(worker.input, n, root.getVector(cfg.pass.length).asInstanceOf[StructVector],
+        alloc, remaining)
+      remaining -= size
+      metrics("outputBytes").add(size)
+      metrics("outputRows").add(n)
+      if (summary) metrics("groups").add(1L)
       root.setRowCount(n)
       emitted = true
       true

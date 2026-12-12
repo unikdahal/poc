@@ -23,7 +23,10 @@ digest=$(docker exec "$node" ctr -n k8s.io images ls | awk '$1=="docker.io/libra
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 docker exec "$node" ctr -n k8s.io images tag --force "$repo:kind" "$repo@$digest"
 export LC_TEST_IMAGE="$digest"
-printf '{"tenant-1":{"images":["%s"],"slots":4}}\n' "$digest" > "$RUNNER_TEMP/tenants.json"
+cat > "$RUNNER_TEMP/tenants.json" <<EOF
+{"tenant-1":{"images":["$digest"],"slots":4},
+ "tenant-2":{"images":["$digest"],"slots":1}}
+EOF
 printf '{"namespace":"lc-workers","images":{"%s":"%s@%s"}}\n' "$digest" "$repo" "$digest" > "$RUNNER_TEMP/kube.json"
 python3 deploy/kubernetes/admission.py "$RUNNER_TEMP/kube.json" | kubectl apply -f -
 python3 tests/admission.py
@@ -70,6 +73,13 @@ test "$(kubectl -n lc-engine get pod lc-executor -o jsonpath='{.status.container
 kubectl -n lc-engine wait pod/lc-executor --for=jsonpath='{.status.phase}'=Succeeded --timeout=45s
 kubectl -n lc-engine logs lc-executor -c spark-kubernetes-executor | tail -8 | tee "$RUNNER_TEMP/engine.log"
 grep -F 'OK (2 tests)' "$RUNNER_TEMP/engine.log"
-kubectl -n lc-engine logs lc-executor -c broker
+kubectl -n lc-engine logs lc-executor -c broker | tee "$RUNNER_TEMP/broker.log"
+python3 - "$RUNNER_TEMP/broker.log" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as log:
+    events = [json.loads(line) for line in log if line.startswith("{")]
+assert [(e.get("tenant"), e.get("outcome")) for e in events if e.get("event") == "lc_worker"] == [
+    ("tenant-1", "success"), ("tenant-2", "success")], events
+PYTHON
 kubectl -n lc-workers wait --for=delete jobs --all --timeout=45s || test -z "$(kubectl -n lc-workers get jobs -o name)"
 test -z "$(kubectl -n lc-workers get pods -o name)"

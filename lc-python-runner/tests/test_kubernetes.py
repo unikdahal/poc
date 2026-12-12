@@ -34,6 +34,18 @@ class JobTest(unittest.TestCase):
                         (result.returncode, result.stderr))
         self.probe("pod")
 
+    def test_one_saturated_tenant_does_not_block_another(self):
+        limited = CLIENT[:2] + ["tenant-2"]
+        p = self.hanging(limited)
+        try:
+            denied = subprocess.run(limited, input=request("pod"), capture_output=True, timeout=10)
+            self.assertEqual(125, denied.returncode)
+            self.assertIn(b"tenant worker quota reached", denied.stderr)
+            self.probe("pod")  # tenant-1 still has its own capacity
+            self.assertIsNone(p.poll())
+        finally:
+            self.stop(p)
+
     def test_pod_cgroup(self):
         p = self.hanging(CLIENT)
         try:

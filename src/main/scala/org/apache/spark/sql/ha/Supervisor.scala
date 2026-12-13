@@ -69,7 +69,8 @@ object Supervisor {
   private def command(batch: Batch, action: String, config: String): Int = {
     val db = batch.db
     if (action != "run") db.verify(batch.hash)
-    if (launches(action)) batch.sparkConf
+    require(action != "run" || !batch.kubernetes, "Use bin/ha pod for Kubernetes jobs")
+    if (launches(action) && !batch.kubernetes) batch.sparkConf
     action match {
       case "run" => db.init(batch.hash)
       case "cancel" => db.cancel()
@@ -78,6 +79,7 @@ object Supervisor {
       case "gc" => Storage.clean(batch)
       case _ => throw new IllegalArgumentException("Unknown command")
     }
+    if (launches(action) && batch.kubernetes) return 0
     if (launches(action)) supervise(batch, config)
     val status = db.status
     val history = db.history

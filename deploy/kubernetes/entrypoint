@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/../.." && pwd)
+if [[ ${1:-} != executor ]]; then
+  exec "$root/bin/ha" "$@"
+fi
+
+# Spark's BasicExecutorFeatureStep injects one argument per numbered variable.
+# Preserve each value as a single argument, even if it contains spaces.
+options=()
+for ((i=0; ; ++i)); do
+  key=SPARK_JAVA_OPT_$i
+  [[ -v $key ]] || break
+  options+=("${!key}")
+done
+
+# Reuse the exact application, fork jars and runtime dependencies from the release.
+# Resolve the executor links without loading their targets a second time.
+classpath=""
+while IFS= read -r jar; do
+  path="$root/lib/$jar"
+  if [[ -f "$root/executor/$jar" ]]; then path="$root/executor/$jar"; fi
+  classpath="${classpath:+$classpath:}$path"
+done < "$root/lib/classpath"
+export SPARK_LOCAL_IP="$SPARK_EXECUTOR_POD_IP"
+export CELEBORN_LOCAL_HOSTNAME="$SPARK_EXECUTOR_POD_IP"
+# Spark's executor RPC bootstrap reads the authentication file before fetching
+# SparkConf. It needs a Kubernetes master even for this first authenticated call.
+exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" @"$root/bin/java17.options" \
+  -XX:+ExitOnOutOfMemoryError "-Xmx$SPARK_EXECUTOR_MEMORY" "-Xms$SPARK_EXECUTOR_MEMORY" \
+  "${options[@]}" -Dspark.master=k8s://https://kubernetes.default.svc:443 \
+  -cp "${SPARK_CLASSPATH:+$SPARK_CLASSPATH:}$classpath" \
+  org.apache.spark.scheduler.cluster.k8s.KubernetesExecutorBackend \
+  --driver-url "$SPARK_DRIVER_URL" --executor-id "$SPARK_EXECUTOR_ID" \
+  --cores "$SPARK_EXECUTOR_CORES" --app-id "$SPARK_APPLICATION_ID" \
+  --hostname "$SPARK_EXECUTOR_POD_IP" --resourceProfileId "$SPARK_RESOURCE_PROFILE_ID" \
+  --podName "$SPARK_EXECUTOR_POD_NAME"

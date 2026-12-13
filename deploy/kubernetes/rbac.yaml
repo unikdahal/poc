@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: batch-ha
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: batch-ha-driver
+  namespace: batch-ha
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: batch-ha-executor
+  namespace: batch-ha
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: batch-ha-executors
+  namespace: batch-ha
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "deletecollection"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: batch-ha-executors
+  namespace: batch-ha
+subjects:
+  - kind: ServiceAccount
+    name: batch-ha-driver
+    namespace: batch-ha
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: batch-ha-executors

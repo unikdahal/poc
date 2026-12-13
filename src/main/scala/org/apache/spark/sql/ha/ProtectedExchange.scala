@@ -13,13 +13,15 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.comet.CometExecPartition
+import org.apache.spark.sql.comet.execution.shuffle.RecoveryBridge
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin}
 import org.apache.spark.util.ThreadUtils
 
-private[ha] case class Layout(maps: Int, width: Int, reducers: Int, splits: String) {
+private[ha] case class Layout(maps: Int, width: Int, reducers: Int, splits: String, native: Boolean = false) {
   require(maps >= 0 && width > 0 && reducers > 0)
   def starts: Range = 0 until maps by width
   def count(first: Int): Int = math.min(width, maps - first)
@@ -65,23 +67,25 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       store.read(item).map { data =>
         val seal = Codec.decode(data, classOf[Seal])
         seal.validate(layout.reducers)
-        require(seal.archive.isDefined && seal.archive.get.app.startsWith(shuffle.run + "t"),
+        if (shuffle.retained) require(seal.archive.isEmpty && seal.locations.length == layout.reducers)
+        else require(seal.archive.exists(_.app.startsWith(shuffle.run + "t")),
           "Missing or foreign checkpoint")
         require(seal.first == first && seal.end == first + layout.count(first))
         SavedRange(item, seal, Digest(data))
       }
     }.toVector
 
-  def complete(key: String): Boolean = store.read(s"layout/$key").exists { data =>
-    val layout = Codec.decode(data, classOf[Layout])
-    val present = store.sealedStarts(key)
-    present.size == layout.starts.size && layout.starts.forall(present.contains)
-  }
+  def complete(key: String): Option[Layout] =
+    store.read(s"layout/$key").map(Codec.decode(_, classOf[Layout])).filter { layout =>
+      val present = store.sealedStarts(key)
+      present.size == layout.starts.size && layout.starts.forall(present.contains)
+    }
 
   def invalidate(failure: Throwable): Unit = {
     val messages = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null)
       .map(_.getMessage).mkString("\n")
-    """HA_ARCHIVE_FAILED\[(\d+)\]""".r.findAllMatchIn(messages)
+    val failurePattern = if (shuffle.retained) "HA_LIVE_READ_FAILED" else "HA_ARCHIVE_FAILED"
+    (failurePattern + """\[(\d+)\]""").r.findAllMatchIn(messages)
       .flatMap(m => used.get(m.group(1).toInt)).take(1).foreach { saved =>
       if (store.invalidate(owner, saved.key, saved.digest, strict)) {
         println(s"HA INVALIDATE ${saved.key} shuffle=${saved.seal.shuffle}")
@@ -89,7 +93,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }
   }
 
-  private def layoutFor(input: RDD[InternalRow], reducers: Int): Layout = {
+  private def layoutFor(input: RDD[_], reducers: Int): Layout = {
     // Only split an exchange whose actual input partitions describe immutable file ranges.
     // Everything else, especially an adaptive shuffle read, is a single generation.
     val parts = input.partitions
@@ -104,6 +108,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     } else {
       // Comet 1.2 serializes the native scan's file offsets, lengths and partition
       // values in each task. Injector names contain ephemeral IDs, so hash the data.
+      val fused = parts.flatMap(RecoveryBridge.split)
+      if (fused.length == parts.length) return Layout(parts.length, rangeMaps, reducers,
+        Codec.digest(fused))
       val native = parts.collect {
         case p: CometExecPartition if p.inputPartitions.isEmpty && p.filePaths.nonEmpty &&
             p.planDataByKey.size == 1 =>
@@ -116,40 +123,61 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
 
   private def materialize(key: String, layout: Partitioning, child: SparkPlan): Vector[Seal] = {
     val meta = s"layout/$key"
-    lazy val rdd = child.execute()
+    val native = child match {
+      case input: RetainedInput => input.native
+      case _ => RecoveryBridge.eligible(child, layout)
+    }
+    lazy val work = RecoveryBridge.prepare(child, layout)
+    lazy val rdd: RDD[_] = if (native) work._1 else child.execute()
+    def physical = layoutFor(rdd, layout.numPartitions).copy(native = native)
     val previous = store.read(meta).map(Codec.decode(_, classOf[Layout]))
-    val spec = previous.getOrElse(layoutFor(rdd, layout.numPartitions))
-    require(spec.reducers == layout.numPartitions)
+    val spec = previous.getOrElse(physical)
+    require(spec.reducers == layout.numPartitions && spec.native == native,
+      "Physical shuffle format changed during recovery")
     if (previous.isEmpty) store.record(owner, meta, Codec.encode(spec))
     val hits = ranges(key, spec).map(r => r.seal.first -> r).toMap
     if (hits.size < spec.starts.size) {
-      require(layoutFor(rdd, layout.numPartitions) == spec,
+      require(physical == spec,
         "Physical split assignment changed during recovery")
     }
     val attrs = child.output
+    val format = if (native) "comet-ipc" else "spark-row"
+    val source = if (shuffle.retained) "celeborn" else "archive"
     spec.starts.map { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
           store.retained(owner, hit.seal.winners.length)
-          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=archive")
+          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
           hit
         case None =>
           val remote = shuffle.writer()
           val count = spec.count(first)
           val id = store.allocate(owner)
-          println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName}")
+          println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
           // Register even if every mapper is empty. The remote manager must know the expected
           // number of maps before it can distinguish empty output from an unknown shuffle.
           remote.client.getPartitionLocation(id, count, layout.numPartitions)
           val receipts = new Receipts(count, layout.numPartitions)
-          rdd.context.runJob(rdd, (ctx: TaskContext, rows: Iterator[InternalRow]) =>
-            CelebornIO.write(remote, id, first, count, layout, attrs, ctx, rows),
-            first until (first + count), receipts.accept _)
-          val committed = CelebornIO.seal(remote, id, first, layout.numPartitions, receipts)
-          val seal = Archive.persist(rdd.context, remote, base, committed, attrs.size, packBytes)
-          val data = Codec.encode(seal.durable)
+          val reducers = layout.numPartitions
+          if (native) {
+            val (input, writer) = work
+            input.context.runJob(input,
+              (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
+                NativeFrames.write(writer, remote, id, first, count, reducers, ctx, blocks),
+              first until (first + count), receipts.accept _)
+          } else {
+            rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
+              (ctx: TaskContext, rows: Iterator[InternalRow]) =>
+                CelebornIO.write(remote, id, first, count, layout, attrs, ctx, rows),
+              first until (first + count), receipts.accept _)
+          }
+          val committed = CelebornIO.seal(remote, id, first, reducers, receipts)
+          val fields = if (native) NativeFrames.Block else attrs.size
+          val seal = if (shuffle.retained) committed
+            else Archive.persist(rdd.context, remote, base, committed, fields, packBytes)
+          val data = Codec.encode(if (shuffle.retained) seal else seal.durable)
           val item = s"seal/$key/$first"
-          store.seal(owner, item, data, count, seal.archive.get.packs.map(_.offsets.last).sum)
+          store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, seal, Digest(data))
       }
@@ -178,7 +206,7 @@ private[ha] object Recovery {
   @volatile var active: Option[Recovery] = None
 }
 
-private case class RetainedPartition(index: Int, spec: ShufflePartitionSpec) extends Partition
+private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec) extends Partition
 
 /** No ShuffleDependency is reachable from this RDD. The replacement scheduler cannot
   * submit the original map stage, including after an executor failure. */
@@ -198,7 +226,11 @@ private class RetainedRDD(sc: SparkContext, endpoint: Endpoint, seals: Vector[Se
     }
 }
 
-private case class RetainedInput(sourceKey: String, output: Seq[Attribute]) extends LeafExecNode {
+private case class RetainedInput(sourceKey: String, output: Seq[Attribute], native: Boolean = false)
+    extends LeafExecNode {
+  override def supportsColumnar: Boolean = native
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    throw new IllegalStateException("A sealed exchange cannot evaluate its input")
   override protected def doExecute(): RDD[InternalRow] =
     throw new IllegalStateException("A sealed exchange cannot evaluate its input")
 }
@@ -206,6 +238,10 @@ private case class RetainedInput(sourceKey: String, output: Seq[Attribute]) exte
 private case class ProtectedExchange(key: String, override val outputPartitioning: Partitioning,
     child: SparkPlan, shuffleOrigin: ShuffleOrigin, advisoryPartitionSize: Option[Long])
     extends ShuffleExchangeLike {
+  override lazy val supportsColumnar: Boolean = child match {
+    case p: RetainedInput => p.native
+    case _ => RecoveryBridge.eligible(child, outputPartitioning)
+  }
   @transient private lazy val recovery = Recovery.active.get
   @transient private lazy val job = recovery.submit(key, outputPartitioning, child)
   @transient private lazy val seals = Await.result(job, Duration.Inf)
@@ -221,13 +257,24 @@ private case class ProtectedExchange(key: String, override val outputPartitionin
 
   override def runtimeStatistics: Statistics = {
     val all = seals.iterator.flatMap(_.totals).toVector
-    Statistics(all.map(_.bytes).sum, Some(BigInt(all.map(_.rows).sum)))
+    Statistics(all.map(_.bytes).sum,
+      if (supportsColumnar) None else Some(BigInt(all.map(_.rows).sum)))
   }
 
-  override def getShuffleRDD(specs: Array[ShufflePartitionSpec]): RDD[InternalRow] =
-    new RetainedRDD(sparkContext, recovery.endpoint, seals, output.size, specs)
+  private def specs: Array[ShufflePartitionSpec] =
+    Array.tabulate(numPartitions)(i => CoalescedPartitionSpec(i, i + 1))
+
+  override def getShuffleRDD(partitions: Array[ShufflePartitionSpec]): RDD[_] = {
+    val groups = seals // open the writer, if needed, before capturing the reader endpoint
+    if (supportsColumnar) new NativeFrames.Batches(sparkContext, recovery.endpoint, groups,
+      RecoveryBridge.schema(output), partitions)
+    else new RetainedRDD(sparkContext, recovery.endpoint, groups, output.size, partitions)
+  }
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    getShuffleRDD(specs).asInstanceOf[RDD[ColumnarBatch]]
   override protected def doExecute(): RDD[InternalRow] =
-    getShuffleRDD(Array.tabulate(numPartitions)(i => CoalescedPartitionSpec(i, i + 1)))
+    if (supportsColumnar) ColumnarToRowExec(this).execute()
+    else getShuffleRDD(specs).asInstanceOf[RDD[InternalRow]]
   override protected def withNewChildInternal(newChild: SparkPlan): ProtectedExchange =
     copy(child = newChild)
 }
@@ -267,17 +314,17 @@ private[ha] object Protect extends Rule[SparkPlan] {
       plan.transformDown {
         case e: ShuffleExchangeExec if eligible(e) =>
           val key = keyFor(e)
-          val input = if (recovery.complete(key)) {
+          val input = recovery.complete(key).map { layout =>
             // EnsureRequirements may insert an exchange with no logical link of its own.
             // AQE finds the link by walking down the original child during stage creation.
-            val leaf = RetainedInput(key, e.output)
+            val leaf = RetainedInput(key, e.output, layout.native)
             leaf.copyTagsFrom(e.child)
             if (leaf.logicalLink.isEmpty) {
               e.child.collectFirst { case p if p.logicalLink.isDefined => p.logicalLink.get }
                 .foreach(leaf.setLogicalLink)
             }
             leaf
-          } else e.child
+          }.getOrElse(e.child)
           val result = ProtectedExchange(key, e.outputPartitioning, input,
             e.shuffleOrigin, e.advisoryPartitionSize)
           result.copyTagsFrom(e)

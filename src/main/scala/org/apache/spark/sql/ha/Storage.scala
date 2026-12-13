@@ -1,27 +1,124 @@
 package org.apache.spark.sql.ha
 
+import java.io.{EOFException, FileNotFoundException, IOException, InputStream, OutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
+import java.security.{DigestOutputStream, MessageDigest}
+import java.util.UUID
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, Path}
 import org.apache.spark.deploy.SparkHadoopUtil
+
+case class CheckpointObject(file: String, length: Long, sha256: String)
 
 private[ha] object Storage {
   def validatePaths(inputs: Seq[String], output: String, checkpoints: String): Unit = {
-    def normalize(value: String): String = {
+    def normalize(value: String, checkpoint: Boolean = false): String = {
       val uri = new Path(value).toUri.normalize()
-      require(!uri.getPath.split("/").contains("..") && uri.getPath != "/" &&
+      require(uri.getPath.startsWith("/") && !value.split("/").contains("..") && uri.getPath != "/" &&
         uri.getUserInfo == null && uri.getQuery == null && uri.getFragment == null)
       val scheme = Option(uri.getScheme).getOrElse("file")
-      require(Set("file", "hdfs")(scheme), "Storage requires HDFS or POSIX rename semantics")
+      if (checkpoint && scheme == "s3a") S3.validateRoot(value)
+      else require(Set("file", "hdfs")(scheme), "Parquet requires HDFS or POSIX rename semantics")
       s"$scheme://${Option(uri.getAuthority).getOrElse("")}${uri.getPath.stripSuffix("/")}/"
     }
-    val destinations = Seq(output, checkpoints).map(normalize)
+    val destinations = Seq(normalize(output), normalize(checkpoints, checkpoint = true))
     require(destinations.distinct.size == 2)
-    inputs.map(normalize).foreach { source =>
+    inputs.map(normalize(_)).foreach { source =>
       require(!destinations.exists(d => source.startsWith(d) || d.startsWith(source)),
         "A snapshot path overlaps a writable run directory")
     }
+  }
+
+  // S3A create(overwrite = false) is not an atomic reservation. Never reuse a key,
+  // even on Spark task retries, and publish only the winning descriptor in PostgreSQL.
+  def uniquePath(directory: Path, suffix: String): Path = {
+    require(suffix.matches("[A-Za-z0-9._-]*"))
+    new Path(directory, UUID.randomUUID().toString + suffix)
+  }
+
+  // An unqualified path must never bypass S3 endpoint and prefix admission via fs.defaultFS.
+  def requireFileOrHdfs(conf: Configuration, path: Path): Unit = {
+    val scheme = Option(path.toUri.getScheme).getOrElse(FileSystem.getDefaultUri(conf).getScheme)
+    require(Set("hdfs", "file")(scheme), "Use HDFS or POSIX, or an explicit s3a:// checkpoint root")
+  }
+
+  private def checkpointFs(conf: Configuration, path: Path): FileSystem = {
+    if (path.toUri.getScheme != "s3a") requireFileOrHdfs(conf, path)
+    path.getFileSystem(conf)
+  }
+
+  private def checkLength(fs: FileSystem, path: Path, length: Long): Unit = {
+    val status = fs.getFileStatus(path)
+    if (!status.isFile || status.getLen != length)
+      throw new IOException(s"Checkpoint size mismatch at $path, expected $length bytes")
+  }
+
+  def writeFile(conf: Configuration, path: Path)(write: FSDataOutputStream => Unit): Long = {
+    val fs = checkpointFs(conf, path)
+    val out = fs.create(path, false)
+    try write(out) finally out.close()
+    val length = out.getPos
+    checkLength(fs, path, length)
+    length
+  }
+
+  def writeObject(conf: Configuration, path: Path)(write: OutputStream => Unit): CheckpointObject = {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val length = writeFile(conf, path)(out => write(new DigestOutputStream(out, digest)))
+    CheckpointObject(path.toString, length, java.util.HexFormat.of().formatHex(digest.digest()))
+  }
+
+  def openObject(conf: Configuration, obj: CheckpointObject): InputStream = {
+    require(obj.sha256.matches("[0-9a-f]{64}"), "Missing checkpoint SHA-256")
+    openRange(conf, new Path(obj.file), obj.length, 0, obj.length, obj.sha256)
+  }
+
+  def openRange(conf: Configuration, path: Path, length: Long, start: Long, end: Long,
+      sha256: String): InputStream = {
+    require(0L <= start && start <= end && end <= length, "Invalid checkpoint bounds")
+    val fs = checkpointFs(conf, path)
+    checkLength(fs, path, length)
+    val input = fs.open(path)
+    try {
+      input.seek(start)
+      new Slice(input, end - start, sha256)
+    } catch {
+      case t: Throwable => input.close(); throw t
+    }
+  }
+
+  /** Hash the exact range, including skipped bytes. Successful readers must drain it.
+    * Cancellation may close early without fetching the rest of a large object.
+    */
+  final class Slice(input: InputStream, private var left: Long, sha256: String) extends InputStream {
+    require(left >= 0 && sha256.matches("[0-9a-f]{64}"))
+    private val digest = MessageDigest.getInstance("SHA-256")
+    private def verify(): Unit = {
+      if (left == 0 && java.util.HexFormat.of().formatHex(digest.digest()) != sha256)
+        throw new IOException("Checkpoint SHA-256 mismatch")
+    }
+    verify()
+    override def read(): Int = {
+      if (left == 0) return -1
+      val b = input.read()
+      if (b == -1) throw new EOFException("Truncated checkpoint")
+      digest.update(b.toByte)
+      left -= 1
+      verify()
+      b
+    }
+    override def read(bytes: Array[Byte], offset: Int, size: Int): Int = {
+      java.util.Objects.checkFromIndexSize(offset, size, bytes.length)
+      if (size == 0) return 0
+      if (left == 0) return -1
+      val n = input.read(bytes, offset, math.min(left, size.toLong).toInt)
+      if (n == -1) throw new EOFException("Truncated checkpoint")
+      digest.update(bytes, offset, n)
+      left -= n
+      verify()
+      n
+    }
+    override def close(): Unit = input.close()
   }
 
   /** Hash a sorted set of fixed-size entry digests. No data pages are read on restart.
@@ -29,6 +126,7 @@ private[ha] object Storage {
     */
   def manifest(path: String, conf: Configuration): String = {
     val root = new Path(path)
+    requireFileOrHdfs(conf, root)
     val files = root.getFileSystem(conf).listFiles(root, true)
     val entries = new java.util.ArrayList[Array[Byte]]()
     val hash = MessageDigest.getInstance("SHA-256")
@@ -45,15 +143,27 @@ private[ha] object Storage {
 
   def clean(batch: Batch): Unit = {
     val run = batch.db.retired(batch.retention)
-    require(run.matches("ha[0-9a-f]{32}"))
-    val conf = SparkHadoopUtil.get.newConfiguration(batch.sparkConf)
-    val directory = new Path(batch.checkpoints, run)
-    val fs = directory.getFileSystem(conf)
-    if (fs.exists(directory)) {
-      require(!fs.getFileLinkStatus(directory).isSymlink && fs.delete(directory, true),
-        "Failed to remove checkpoint directory")
-    }
+    // Administrative Pods only need the configured storage clients.
+    val storage = new org.apache.spark.SparkConf(false)
+      .setAll(batch.options.filter(_._1.startsWith("spark.hadoop.")))
+    val conf = SparkHadoopUtil.get.newConfiguration(storage)
+    cleanRun(conf, batch.checkpoints, run)
     println(s"HA CLEANED run=$run")
+  }
+
+  def cleanRun(conf: Configuration, root: String, run: String): Unit = {
+    require(run.matches("ha[0-9a-f]{32}"))
+    if (new Path(root).toUri.getScheme == "s3a") S3.validateRoot(root)
+    val directory = new Path(root, run)
+    val fs = checkpointFs(conf, directory)
+    try {
+      val status = fs.getFileLinkStatus(directory)
+      require(status.isDirectory && !status.isSymlink, "Unsafe checkpoint directory")
+      fs.delete(directory, true)
+    } catch {
+      case _: FileNotFoundException => // Already collected or no checkpoint was ever written.
+    }
+    require(!fs.exists(directory), "Failed to remove checkpoint directory")
   }
 }
 
@@ -62,6 +172,7 @@ private[ha] object Storage {
   */
 private[ha] final class OutputJournal(store: RunStore, owner: Owner, step: String, base: String,
     conf: Configuration, last: Boolean) {
+  Storage.requireFileOrHdfs(conf, new Path(base))
   private def key(term: Long) = s"write/$step/$term"
   private def path(term: Long) = s"$base/$step/$term"
 

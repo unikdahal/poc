@@ -20,13 +20,13 @@ cp -R README.md DESIGN.md examples deploy docs "$root/"
   cp "$source" "$root/lib/$jar"
   echo "$jar" >> "$root/lib/classpath"
   case "$jar" in
-    batch-ha-*.jar|comet-spark-*.jar|celeborn-client-spark-*.jar)
+    batch-ha-*.jar|comet-spark-*.jar|celeborn-client-spark-*.jar|iceberg-*.jar|hadoop-aws-*.jar|aws-java-sdk-bundle-*.jar)
       ln -s "../lib/$jar" "$root/executor/$jar" ;;
   esac
 done
 (
   cd "$root"
-  find lib bin -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+  find lib bin deploy/kubernetes/entrypoint deploy/kubernetes/executor.yaml -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 )
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$stage" -cf - "$name" \
   | gzip -1n > "$stage/$name.tar.gz"

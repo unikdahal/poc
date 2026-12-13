@@ -44,18 +44,21 @@ class ArchiveTest {
   @Test def validatePackingAndTruncation(): Unit = {
     val totals = Array(Proof(10, 1), Proof(), Proof(20, 1))
     assertEquals(Vector((0, 1), (1, 3)), Archive.grouping(totals, 10))
-    val packs = Array(Pack(0, "a", Array(0, 5)), Pack(1, "b", Array(0, 0, 9)))
+    val packs = Array(Pack(0, "a", Array(0, 5), Array(Digest("first"))),
+      Pack(1, "b", Array(0, 0, 9), Array(Digest(""), Digest("last"))))
     val checkpoint = Archive("app", packs)
     checkpoint.validate(totals)
     assertThrows(classOf[IllegalArgumentException], () =>
       checkpoint.copy(packs = packs.drop(1)).validate(totals))
     assertThrows(classOf[IllegalArgumentException], () =>
-      checkpoint.copy(packs = Array(Pack(0, "a", Array(0, 5, 5, 4)))).validate(totals))
+      checkpoint.copy(packs = Array(Pack(0, "a", Array(0, 5, 5, 4), Array.fill(3)(Digest(""))))).validate(totals))
     val bytes = Array[Byte](1, 2, 3, 4)
-    val stream = new Archive.Slice(new ByteArrayInputStream(bytes), 2)
+    val digest = java.util.HexFormat.of().formatHex(
+      java.security.MessageDigest.getInstance("SHA-256").digest(bytes.take(2)))
+    val stream = new Storage.Slice(new ByteArrayInputStream(bytes), 2, digest)
     assertArrayEquals(bytes.take(2), stream.readAllBytes())
     assertEquals(-1, stream.read())
     assertThrows(classOf[EOFException], () =>
-      new Archive.Slice(new ByteArrayInputStream(bytes), 6).readAllBytes())
+      new Storage.Slice(new ByteArrayInputStream(bytes), 6, digest).readAllBytes())
   }
 }

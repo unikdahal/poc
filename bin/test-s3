@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Run the storage tests with an isolated HTTP S3 server and dummy credentials."""
+import logging
+import os
+import subprocess
+import sys
+
+# Avoid discovery of any real account or custom SDK endpoints.
+for name in list(os.environ):
+    if name.startswith("AWS_"):
+        del os.environ[name]
+os.environ.update(AWS_ACCESS_KEY_ID="ha-test-access", AWS_SECRET_ACCESS_KEY="ha-test-secret",
+                  AWS_DEFAULT_REGION="us-east-1", AWS_EC2_METADATA_DISABLED="true",
+                  AWS_SHARED_CREDENTIALS_FILE=os.devnull, AWS_CONFIG_FILE=os.devnull,
+                  NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+
+import boto3
+from moto.server import ThreadedMotoServer
+
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
+server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
+server.start()
+try:
+    _, port = server.get_host_and_port()
+    os.environ["HA_S3_TEST_PORT"] = str(port)
+    boto3.client("s3", endpoint_url=f"http://127.0.0.1:{port}").create_bucket(Bucket="ha-test")
+    command = sys.argv[1:] or ["mvn", "-B", "-Dtest=S3StorageTest", "test"]
+    sys.exit(subprocess.run(command, check=False).returncode)
+finally:
+    server.stop()

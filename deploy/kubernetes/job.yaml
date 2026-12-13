@@ -1,0 +1,93 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rollup-001
+  namespace: batch-ha
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 10
+  ttlSecondsAfterFinished: 86400
+  podFailurePolicy:
+    rules:
+      - action: FailJob
+        onExitCodes:
+          containerName: driver
+          operator: In
+          values: [20]
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: batch-ha
+        app.kubernetes.io/component: driver
+    spec:
+      serviceAccountName: batch-ha-driver
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 185
+        runAsGroup: 185
+        fsGroup: 185
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: driver
+          image: &release registry.example.com/batch-ha:replace-with-immutable-release
+          args: ["pod", "rollup-001", "/etc/batch-ha/job.properties"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: "2", memory: 6Gi}
+            limits: {cpu: "2", memory: 6Gi}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+            - name: POD_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
+            - {name: SPARK_LOCAL_IP, value: "$(POD_IP)"}
+            - {name: SPARK_LOCAL_HOSTNAME, value: "$(POD_IP)"}
+            - {name: CELEBORN_LOCAL_HOSTNAME, value: "$(POD_IP)"}
+            - {name: HA_EXECUTOR_IMAGE, value: *release}
+            - {name: HA_DRIVER_MEMORY, value: 4g}
+            - {name: JAVA_TOOL_OPTIONS, value: "-XX:+ExitOnOutOfMemoryError"}
+            - {name: HA_KEY_FILE, value: /run/batch-ha/keys/frame.key}
+            - {name: HA_SPARK_SECRET_FILE, value: /run/batch-ha/keys/spark}
+            - {name: HA_DB_PASSWORD_FILE, value: /run/batch-ha/db/password}
+            - {name: HA_DB_USER, value: batch_ha}
+            - name: HA_JDBC_URL
+              value: jdbc:postgresql://postgres.internal:5432/batch_ha?sslmode=verify-full&sslrootcert=/run/batch-ha/db/ca.crt
+          startupProbe:
+            exec:
+              command: ["test", "-f", "/tmp/batch-ha-live"]
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            exec:
+              command: ["bash", "-ec", '(( $(date +%s) - $(stat -c %Y /tmp/batch-ha-live) < 30 ))']
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          volumeMounts:
+            - {name: request, mountPath: /etc/batch-ha, readOnly: true}
+            - {name: postgres, mountPath: /run/batch-ha/db, readOnly: true}
+            - {name: shared-keys, mountPath: /run/batch-ha/keys, readOnly: true}
+      volumes:
+        - name: request
+          configMap:
+            name: rollup-001
+        - name: postgres
+          secret:
+            secretName: batch-ha-db-v1
+            defaultMode: 288 # 0440
+        - name: shared-keys
+          secret:
+            secretName: batch-ha-keys-v1
+            defaultMode: 288 # 0440

@@ -1,0 +1,35 @@
+# Spark Pod template, loaded from the image. Do not apply as a standalone Pod.
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app.kubernetes.io/name: batch-ha
+    app.kubernetes.io/component: executor
+spec:
+  serviceAccountName: batch-ha-executor
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 185
+    runAsGroup: 185
+    fsGroup: 185
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: spark-kubernetes-executor
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: shared-keys
+          mountPath: /run/batch-ha/keys
+          readOnly: true
+  volumes:
+    - name: shared-keys
+      secret:
+        secretName: batch-ha-keys-v1
+        defaultMode: 288 # 0440
+        items:
+          - {key: frame.key, path: frame.key}
+          - {key: spark, path: spark}

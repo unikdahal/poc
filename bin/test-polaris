@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Run the snapshot test against a private Apache Polaris 1.7.0 integration server."""
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+from urllib import error, parse, request
+
+IMAGE = "docker.io/apache/polaris@sha256:f4e4cbf46538c37d20a49e2277868075ec2792b487ffe4564b1e897dd6e7ae88"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def podman(*args):
+    return subprocess.check_output(["podman", *args], text=True).strip()
+
+
+def test(container, directory, credential):
+    address = podman("port", container, "8181/tcp")
+    host, port = address.split(":")
+    assert host == "127.0.0.1"
+    base = "http://" + address
+    client_id, secret = credential.read_text().split(":")
+    form = parse.urlencode(dict(grant_type="client_credentials", client_id=client_id,
+                                client_secret=secret, scope="PRINCIPAL_ROLE:ALL")).encode()
+    opener = request.build_opener(request.ProxyHandler({}))
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            with opener.open(base + "/api/catalog/v1/oauth/tokens", form, timeout=10) as reply:
+                token = json.load(reply)["access_token"]
+            break
+        except error.HTTPError:
+            raise
+        except OSError:
+            if time.monotonic() >= deadline or podman("inspect", "-f", "{{.State.Running}}", container) != "true":
+                raise
+            time.sleep(1)
+    uri = directory.as_uri()
+    catalog = {"type": "INTERNAL", "name": "test", "properties": {"default-base-location": uri},
+               "storageConfigInfo": {"storageType": "FILE", "allowedLocations": [uri]}}
+    create = request.Request(base + "/api/management/v1/catalogs", json.dumps({"catalog": catalog}).encode(),
+                             {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with opener.open(create, timeout=30) as reply:
+        assert reply.status == 201
+    cp = os.pathsep.join((str(ROOT / "target/test-classes"), str(ROOT / "target/classes"),
+                          (ROOT / "target/runtime.cp").read_text().strip()))
+    java = Path(os.environ["JAVA_HOME"]) / "bin/java"
+    subprocess.run([java, "-Xmx1g", "-XX:ActiveProcessorCount=2", "@" + str(ROOT / "bin/java17.options"),
+                    "-cp", cp, "org.apache.spark.sql.ha.PolarisRecoveryIT", port, credential],
+                   cwd=directory.parent, check=True, timeout=240)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="ha-polaris-") as tmp:
+        root = Path(tmp).resolve()
+        warehouse = root / "warehouse"
+        warehouse.mkdir()
+        key = root / "oauth"
+        secret = secrets.token_hex(24)
+        key.write_text("recovery:" + secret)
+        # The integration profile allows a file warehouse. Expose only loopback
+        # and share only this empty directory with the disposable catalog.
+        instance = podman("run", "-d", "-p", "127.0.0.1::8181", "--memory=1g", "--cpus=2",
+                          "--userns=keep-id:uid=10000,gid=10001",
+                          "-e", "QUARKUS_PROFILE=it", "-e", "QUARKUS_HTTP_PORT=8181",
+                          "-e", "POLARIS_REALM_CONTEXT_REALMS=POLARIS",
+                          "-e", "POLARIS_BOOTSTRAP_CREDENTIALS=POLARIS,recovery," + secret,
+                          "-v", f"{warehouse}:{warehouse}:Z", IMAGE)
+        try:
+            test(instance, warehouse, key)
+        finally:
+            podman("rm", "--force", instance)

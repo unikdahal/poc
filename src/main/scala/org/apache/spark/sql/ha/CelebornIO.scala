@@ -64,6 +64,11 @@ case class Seal(shuffle: Int, first: Int, winners: Array[Int], totals: Array[Pro
     copy(locations = Array.empty, locationDigest = Codec.digest(locations))
   }
 
+  /** Never change data sources halfway through a fetch. A durable seal loses its
+    * live locations on publication, while retained-only seals never need a pack. */
+  def useArchive(application: String, retry: Boolean): Boolean =
+    archive.exists(a => locations.isEmpty || a.app != application || retry)
+
   def end: Int = first + winners.length
   def validate(reducers: Int): Unit = {
     require(shuffle > 0 && first >= 0 && winners.nonEmpty && winners.forall(_ >= 0))
@@ -254,12 +259,11 @@ object CelebornIO {
       val target = seal.totals(reducer)
       if (target == Proof()) return Iterator.empty
       shuffle = seal.shuffle
-      val app = seal.archive.get.app
-      fromArchive = seal.locations.isEmpty || app != endpoint.app || context.attemptNumber() > 0
+      val app = seal.archive.fold(endpoint.app)(_.app)
+      fromArchive = seal.useArchive(endpoint.app, context.attemptNumber() > 0)
       val crypto = endpoint.key.cipher(app, shuffle)
       checked {
-        val source = seal.archive.get
-        val input = if (fromArchive) source.open(conf, reducer)
+        val input = if (fromArchive) seal.archive.get.open(conf, reducer)
           else stream(client, seal, reducer, context, metrics)
         val frames = new Frames(input, fields, target, Some(crypto), reducer)
         active = Some(frames)
@@ -325,9 +329,22 @@ object CelebornIO {
     }
     private def rowSize(): Int = {
       val size = frame.getInt()
-      require(size >= UnsafeRow.calculateBitSetWidthInBytes(fields) + 8 * fields &&
+      if (fields == NativeFrames.Block) {
+        require(remaining == 1 && size == frame.remaining() && size >= 20,
+          "Invalid native shuffle block")
+      } else require(size >= UnsafeRow.calculateBitSetWidthInBytes(fields) + 8 * fields &&
         size % 8 == 0 && size <= frame.remaining())
       size
+    }
+
+    def nextBlock(): ByteBuffer = {
+      require(fields == NativeFrames.Block && hasNext)
+      val length = rowSize()
+      val block = frame.slice().order(java.nio.ByteOrder.LITTLE_ENDIAN)
+      require(block.getLong(0) == length - 8L, "Invalid Comet block length")
+      frame.position(frame.limit())
+      remaining -= 1
+      block
     }
 
     def verifyRemaining(): Unit = while (hasNext) {

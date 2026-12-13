@@ -1,0 +1,175 @@
+package org.apache.spark.sql.ha
+
+import java.io.{IOException, InputStream}
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.util.control.NonFatal
+
+import org.apache.comet.{CometShuffleReadFailureHandler, Native}
+import org.apache.comet.shuffle.{CelebornMapOutputPusher, NativeShuffleFrames}
+import org.apache.comet.vector.NativeUtil
+import org.apache.spark.{Partition, SparkContext, TaskContext}
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.comet.execution.shuffle.{NativeBatchDecoderIterator, RecoveryWriter}
+import org.apache.spark.sql.execution.{CoalescedPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.util.SerializableConfiguration
+
+private[ha] object NativeFrames {
+  // Distinguishes one opaque IPC block from an UnsafeRow frame during archive validation.
+  val Block = -1
+  private val Overhead = 16 + 4 + 32
+
+  def write(writer: RecoveryWriter, remote: Endpoint, id: Int, first: Int, maps: Int,
+      reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
+    val pusher = new Pusher(remote, id, first, maps, reducers, ctx)
+    try {
+      writer.write(ctx, input, id, pusher)
+      pusher.receipt
+    } finally pusher.abort()
+  }
+
+  /** Comet invokes this callback from native worker threads. Never consult Spark's
+    * task thread-local state here. A complete block is signed, encrypted and handed
+    * to the client before releasing the borrowed native frame. */
+  private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
+      reducers: Int, ctx: TaskContext) extends CelebornMapOutputPusher {
+    private val client = remote.client
+    private val crypto = remote.key.cipher(remote.app, id)
+    private val map = ctx.partitionId() - first
+    private val attempt = Math.toIntExact(ctx.taskAttemptId())
+    private val totals = Array.fill(reducers)(Proof())
+    private val sizes = new Array[Long](reducers)
+    private val closed = new AtomicBoolean()
+    private var sequence = 0
+    private var committed = false
+
+    override def numPartitions(): Int = reducers
+    override def maxFrameBytes(): Int = 16 * 1024 * 1024 - Overhead
+    override def frameCopies(): Int = 3
+    override def acceptsNativeFrames(): Boolean = true
+    override def pushNativeFrame(part: Int, frame: ByteBuffer, handle: Long, retained: Int): Unit =
+      try push(part, frame.duplicate()) finally NativeShuffleFrames.release(handle)
+    override def pushPartitionData(part: Int, bytes: Array[Byte], size: Int): Unit =
+      push(part, ByteBuffer.wrap(bytes, 0, size))
+
+    private def push(part: Int, block: ByteBuffer): Unit = synchronized {
+      require(!closed.get && !committed && !ctx.isInterrupted() && part >= 0 && part < reducers)
+      val length = block.remaining()
+      require(length >= 20 && length <= maxFrameBytes())
+      val size = length + Overhead
+      val frame = ByteBuffer.allocate(size).putInt(size).putInt(map).putInt(sequence)
+        .putInt(1).putInt(length).put(block).array()
+      totals(part) = totals(part) + CelebornIO.sign(frame)
+      sizes(part) = Math.addExact(sizes(part), length.toLong)
+      val packet = crypto.encode(frame, part, ctx.taskAttemptId(), sequence, encodedBlock = true)
+      sequence = Math.incrementExact(sequence)
+      require(client.pushData(id, map, attempt, part, packet, 0, packet.length, maps, reducers) > 0,
+        "Celeborn rejected a native frame")
+    }
+
+    override def finish(): Array[Long] = synchronized {
+      require(!closed.get && !committed && !ctx.isInterrupted())
+      client.mapperEnd(id, map, attempt, maps, reducers)
+      committed = true
+      sizes
+    }
+    override def abort(): Unit =
+      if (closed.compareAndSet(false, true)) client.cleanup(id, map, attempt)
+    def receipt: Receipt = synchronized {
+      require(committed)
+      Receipt(map, attempt, totals)
+    }
+  }
+
+  /** At most one reducer stream and one decrypted IPC block are live per reader.
+    * A short-circuit consumer still verifies the opened reducer at task completion. */
+  private final class Blocks(remote: Endpoint, pieces: Iterator[(Seal, Int)], ctx: TaskContext,
+      conf: SerializableConfiguration) extends InputStream with CometShuffleReadFailureHandler {
+    private var frames: CelebornIO.Frames = _
+    private var block = ByteBuffer.allocate(0)
+    private var id = 0
+    private var archive = false
+    private var closed = false
+
+    override def onShuffleReadFailure(cause: Throwable): Unit = {
+      val marker = if (archive) "HA_ARCHIVE_FAILED" else "HA_LIVE_READ_FAILED"
+      throw new IOException(s"$marker[$id]", cause)
+    }
+
+    private def availableBlock(): Boolean = {
+      while (!block.hasRemaining) {
+        if (frames != null && frames.hasNext) block = frames.nextBlock()
+        else {
+          frames = null
+          if (!pieces.hasNext) return false
+          val (seal, reducer) = pieces.next()
+          id = seal.shuffle
+          archive = seal.useArchive(remote.app, ctx.attemptNumber() > 0)
+          val key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
+          val source = if (archive) seal.archive.get.open(conf.value, reducer)
+            else CelebornIO.stream(remote.client, seal, reducer, ctx, CelebornIO.noMetrics)
+          frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer)
+        }
+      }
+      true
+    }
+
+    override def read(): Int = {
+      val b = new Array[Byte](1)
+      if (read(b, 0, 1) < 0) -1 else b(0) & 255
+    }
+    override def read(bytes: Array[Byte], offset: Int, len: Int): Int = synchronized {
+      java.util.Objects.checkFromIndexSize(offset, len, bytes.length)
+      if (len == 0) return 0
+      try {
+        if (closed || !availableBlock()) return -1
+        val n = math.min(len, block.remaining())
+        block.get(bytes, offset, n)
+        n
+      } catch {
+        case NonFatal(e) => onShuffleReadFailure(e); throw e
+      }
+    }
+    override def close(): Unit = synchronized {
+      if (!closed) {
+        closed = true
+        if (frames != null) {
+          try {
+            if (!ctx.isFailed() && !ctx.isInterrupted()) frames.verifyRemaining()
+          } catch {
+            case NonFatal(e) => onShuffleReadFailure(e)
+          } finally frames.close()
+        }
+      }
+    }
+  }
+
+  final class Batches(sc: SparkContext, remote: Endpoint, seals: Vector[Seal],
+      schema: Array[Byte], specs: Array[ShufflePartitionSpec]) extends RDD[ColumnarBatch](sc, Nil) {
+    private val hadoop = new SerializableConfiguration(sc.hadoopConfiguration)
+    private val decode: SQLMetric = SQLMetrics.createNanoTimingMetric(sc, "native recovery decode")
+    override def getPartitions: Array[Partition] =
+      Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
+
+    override def compute(split: Partition, ctx: TaskContext): Iterator[ColumnarBatch] = {
+      val pieces = split.asInstanceOf[RetainedPartition].spec match {
+        case CoalescedPartitionSpec(from, end, _) => for {
+          r <- (from until end).iterator
+          seal <- seals.iterator if seal.totals(r).bytes > 0
+        } yield (seal, r)
+        case other => throw new IllegalArgumentException(s"Unsupported AQE read $other")
+      }
+      val stream = new Blocks(remote, pieces, ctx, hadoop)
+      val util = new NativeUtil()
+      val decoder = try NativeBatchDecoderIterator(stream, decode, new Native(), util,
+        tracingEnabled = false, expectedSchema = Some(schema))
+      catch { case NonFatal(e) => util.close(); throw e }
+      ctx.addTaskCompletionListener[Unit] { _ =>
+        try decoder.close() finally try stream.close() finally util.close()
+      }
+      decoder
+    }
+  }
+}

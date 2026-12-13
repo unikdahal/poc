@@ -28,6 +28,33 @@ class FramesTest {
     assertThrows(classOf[IllegalArgumentException], () => rows.next())
   }
 
+  @Test def authenticateOpaqueNativeBlocksBeforeDecode(): Unit = {
+    val block = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+      .putLong(16).putLong(1).putLong(42).array()
+    val bytes = ByteBuffer.allocate(16 + 4 + block.length + 32)
+    bytes.putInt(bytes.capacity()).putInt(3).putInt(7).putInt(1).putInt(block.length).put(block)
+    val proof = CelebornIO.sign(bytes.array())
+    def reader() = new CelebornIO.Frames(new ByteArrayInputStream(bytes.array()),
+      NativeFrames.Block, proof)
+    val frames = reader()
+    assertEquals(42L, frames.nextBlock().getLong(16))
+    assertFalse(frames.hasNext)
+    reader().verifyRemaining()
+    bytes.put(24, 17.toByte)
+    assertThrows(classOf[IllegalArgumentException], () => reader().nextBlock())
+  }
+
+  @Test def chooseOneSourceForTheEntireReducer(): Unit = {
+    val retained = Seal(3, 0, Array(0), Array(Proof()), Array(Array.empty[String]))
+    val archived = retained.copy(archive = Some(Archive("producer",
+      Array(Pack(0, "checkpoint", Array(0L, 0L), Array(Digest("")))))))
+    assertFalse(retained.useArchive("replacement", retry = true))
+    assertFalse(archived.useArchive("producer", retry = false))
+    assertTrue(archived.useArchive("producer", retry = true))
+    assertTrue(archived.useArchive("replacement", retry = false))
+    assertTrue(archived.durable.useArchive("producer", retry = false))
+  }
+
   @Test def validateManifestAndEmptyPartitions(): Unit = {
     val real = frame(2, 4)._2
     val seal = Seal(1, 2, Array(0, 2), Array(real, Proof()), Array(Array("where"), Array()))

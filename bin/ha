@@ -14,6 +14,16 @@ else
   echo 'Install the release distribution or run mvn package first' >&2
   exit 1
 fi
-exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 "-Xmx${HA_SUPERVISOR_MEMORY:-512m}" \
+main=org.apache.spark.sql.ha.Supervisor
+memory=${HA_SUPERVISOR_MEMORY:-512m}
+if [[ ${1:-} == pod ]]; then
+  shift
+  main=org.apache.spark.sql.ha.KubernetesDriver
+  memory=${HA_DRIVER_MEMORY:-4g}
+elif [[ ${1:-} == check-native ]]; then
+  shift
+  main=org.apache.spark.sql.ha.CometPreflight
+fi
+exec "${JAVA_HOME:+$JAVA_HOME/bin/}java" -XX:ActiveProcessorCount=2 "-Xmx$memory" \
   @"$root/bin/java17.options" -Dha.java.options="$root/bin/java17.options" \
-  -cp "$cp" org.apache.spark.sql.ha.Supervisor "$@"
+  -cp "$cp" "$main" "$@"

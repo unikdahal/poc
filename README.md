@@ -1,77 +1,106 @@
 # Spark batch driver high availability
 
-A supervised SQL runner for **Spark 3.5.8, DataFusion Comet 1.2.0 and Celeborn 0.7.0**. When a driver disappears, a replacement Spark application reuses published steps and verified shuffle ranges. An accepted range survives loss of every original executor, the driver, both supervisors and the Celeborn files, provided the database, shared files and key remain available.
+A replacement **Spark 3.5.8** driver can reuse completed shuffle ranges after the original Spark application disappears. Submit a deterministic SQL query and a run ID. PostgreSQL selects the owner, records each accepted range and publishes the winning Parquet result. Kubernetes starts the replacement driver. Streaming, resuming arbitrary JVM code and external write transactions are outside this contract.
 
-[Architecture and nine diagrams](docs/architecture.md) · [Deployment and operations](docs/operations.md) · [Interactive recovery example](docs/recovery.html) · [Failure tests](bin/integration-test) · [Original design study](DESIGN.md)
+[Design](DESIGN.md) · [Architecture and diagrams](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md) · [Iceberg and Polaris](docs/iceberg.md) · [S3 checkpoints](docs/s3.md) · [Operations](docs/operations.md) · [Failure tests](bin/integration-test)
 
-## What changes for a job
+## Submit a query
 
-Submit deterministic named SQL steps, backed by immutable Parquet inputs. The runner publishes Parquet pointers in PostgreSQL. Existing Spark programs must adopt this interface. The unit of takeover is a new Spark application. Driver-local state, cached RDDs, incomplete ranges and unfinished output writes can be lost. Streaming and general external sink transactions are outside this release.
+Use `sql=` or set `sqlFile=/absolute/path/query.sql` for multiline queries. The runner discovers eligible hash and single-partition exchanges from the physical plan. Once the run succeeds, use [`status`](docs/kubernetes.md#inspect-or-intervene) to read the exact `HA OUTPUT result` pointer. One file can also describe a sequence of named queries for jobs that publish intermediate results.
+
+```properties
+sql=SELECT account_id, SUM(amount) AS total FROM sales GROUP BY account_id
+input.sales=hdfs://warehouse/snapshots/2026-12-12/sales
+output=hdfs://warehouse/results
+checkpointRoot=s3a://batch-ha/checkpoints
+requireProtection=true
+shuffleStorage=archive
+spark.master=k8s://https://kubernetes.default.svc:443
+spark.celeborn.master.endpoints=celeborn-master.internal:9097
+```
+
+The example assumes mounted credentials, an S3A provider and network access. Start with the [Kubernetes Job](deploy/kubernetes/job.yaml) and its [configuration](deploy/kubernetes/job.properties). For an Iceberg input, use a configured three-part reference such as `polaris.analytics.sales` directly in the query. Each run pins its table UUID and snapshot. Publication is a Parquet pointer even when inputs come from Iceberg.
 
 ```mermaid
 flowchart LR
-  S["Two supervisors"] --> P[("PostgreSQL<br/>ownership and decisions")]
-  S --> D["Spark driver"]
-  D --> X["Comet operators"]
-  X --> C["Celeborn shuffle"]
-  C --> V["Verify and archive"]
-  V --> F[("Encrypted shared files")]
-  V --> P
-  F --> R["Replacement Spark application"]
+  J["Kubernetes Job"] --> D["Driver Pod"]
+  D <--> P[("PostgreSQL<br/>lease and decisions")]
+  D --> X["Spark SQL + Comet"]
+  X --> C["Celeborn workers"]
+  C -->|retained locations| P
+  C -->|archive mode| F[("S3A / HDFS / POSIX")]
+  J --> R["Replacement driver"]
   P --> R
-  R --> O["Publish Parquet pointer"]
+  F --> R
+  C --> R
+  R --> O["Published Parquet result"]
 ```
 
-Comet accelerates supported operators and Parquet scans. The protected exchange uses Spark partitioning and a dedicated encrypted row format. The runner disables Comet native shuffle, speculative execution and adaptive features that split individual reducers. It uses stock Celeborn. The extra distributed checkpoint job and storage bandwidth are the cost of recovery after Celeborn has expired or deleted a shuffle.
+| `shuffleStorage` | What is persisted | Failure coverage |
+| --- | --- | --- |
+| `archive` (default) | Verified, encrypted packs copied by executors and indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. New pushes still need Celeborn. |
+| `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
-## Build and validate
+For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Use a private Celeborn deployment without client authentication for this path. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
 
-Use Linux, Bash, Maven 3, JDK 17 and Python 3.9 or newer. To reproduce the full suite, install the unpacked Apache Celeborn 0.7.0 binary release and PostgreSQL server tools. Run as a non-root user. The suite creates temporary clusters and destroys only its own test processes and fixtures.
+On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. Encryption and transport still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
+
+## Build the pinned forks
+
+Use Linux, JDK 17, Maven 3, Git, Bash, Rust with Cargo, a C/C++ toolchain, protoc, OpenSSL development libraries, unzip and Python 3.9+. [The build script](bin/build-forks) checks out these two revisions and installs distinct local Maven coordinates. Both Spark bindings target 3.5.8 and Scala 2.12.18.
+
+| Component | Fork branch | Pinned revision |
+| --- | --- | --- |
+| DataFusion Comet 1.2.0 | [release-1.2.0-celeborn-zero-copy](https://github.com/unikdahal/datafusion-comet/tree/release-1.2.0-celeborn-zero-copy) | [c0ed423f](https://github.com/unikdahal/datafusion-comet/commit/c0ed423ffd07b9965703b1af94740c71b31dab10) |
+| Celeborn 0.7.0 client, master and worker | [release-0.7.0-zero-copy](https://github.com/unikdahal/celeborn/tree/release-0.7.0-zero-copy) | [3a696bb4](https://github.com/unikdahal/celeborn/commit/3a696bb4af49fc6d3adfdc750969e839e05e6e03) |
 
 ```bash
 export JAVA_HOME=/path/to/jdk-17
 export PATH="$JAVA_HOME/bin:$PATH"
-export CELEBORN_HOME=/path/to/apache-celeborn-0.7.0-bin
+export HA_FORK_DIR="$HOME/.cache/batch-ha/forks"
+export CARGO_BUILD_JOBS=4
+bin/build-forks
+export CELEBORN_HOME="$HA_FORK_DIR/dist"
 export PG_BIN=/path/to/postgresql/bin
 bin/verify-release
 ```
 
-The verification command builds the distribution, extracts it into an isolated directory and uses its launcher for the PostgreSQL suite. It leaves `target/batch-ha-0.1.0.tar.gz` and a SHA-256 file. Add `--keep` to retain test logs and temporary database files under `target/crash-*/`. Protect that directory and remove it after diagnosis. `mvn -B package` runs the unit tests alone. `bin/integration-test` without `--postgres` runs the local H2 variant after packaging.
+Use the default release profile for deployment. `HA_COMET_PROFILE=debug` shortens native builds for tests. Use separate Maven caches for different profiles. The release and image builds run `bin/ha check-native` to verify that the target JVM can load the fork's native library and call its JNI methods. Distribute the exact same build to all replicas. Changing the SQL, snapshots, protocol, key fingerprint or classpath can prevent recovery. Finish existing runs with their original release.
 
-| Forced failure | Passing assertion |
+`bin/verify-release` requires a non-root user. It builds and extracts `target/batch-ha-0.1.0.tar.gz`, starts a private PostgreSQL instance and the fork's master and worker, and runs driver crash drills. `--keep` retains sensitive fixtures under `target/crash-*/`. `mvn -B package` runs the local tests alone. [S3 verification](docs/s3.md) uses a separate loopback endpoint.
+
+| Forced failure | Required result |
 | --- | --- |
-| Kill the driver after the first 2 of 8 maps seal | The replacement skips the seed and produces only the remaining 6 maps. |
-| Kill the supervisor, driver and executor, remove the Celeborn master, worker and disk, and destroy all source file contents after sealing | A third term reuses 4 archived ranges without launching a source map. |
-| Kill the driver after a 2-million-row join and aggregation have sealed | Only the final exchange is needed. The join disappears from the new plan. |
-| Damage one archive pack | Strict mode blocks publication. Approved replay rebuilds 4 maps and preserves the other 4. |
-| Freeze the driver with two supervisors observing the run | The heartbeat deadline revokes the old term. Both supervisors see the same published result. |
+| Kill the entire application, corrupt input pages, retain Celeborn | Reuse all eight maps as native IPC in a new application with zero checkpoint bytes. |
+| Kill after two of eight maps seal | Produce only six remaining maps. |
+| Lose the entire application, Celeborn and source data after sealing | Read four archived ranges with no source maps. |
+| Kill after the final exchange of a join | Skip both scans and the join. |
+| Corrupt one pack | Block publication. Approved replay replaces only that range. |
+| Freeze a driver | Revoke the term and publish one result. |
 
-[CheckOutput](src/test/scala/org/apache/spark/sql/ha/CheckOutput.scala) reads Parquet independently of Spark and checks every key, count and integer sum. [The CI workflow](.github/workflows/recovery.yml) repeats this verification on Linux. These tests use real processes on a single host. They do not certify the throughput, storage behavior or failure domains of a production installation.
+[CheckOutput](src/test/scala/org/apache/spark/sql/ha/CheckOutput.scala) checks counts and sums by reading Parquet independently. The [CI workflow](.github/workflows/recovery.yml) uses real local processes. Validate cluster scheduling, replicated storage, catalog credentials and network failure behavior in staging.
 
 ## Local example
 
-After `mvn package`, start a Celeborn master at `127.0.0.1:9097` and a worker. The [local job](examples/rollup.properties) generates data and aggregates it. Keep the key and database unchanged between attempts.
+After packaging, start the pinned Celeborn master at `127.0.0.1:9097` and a worker. On an isolated development machine, run a dedicated H2 server in a separate terminal so the local launcher and driver can share the run store. Stop it after the test. Keep the key and database unchanged between attempts.
+
+```bash
+umask 077
+mkdir -p "$PWD/target/local"
+java -cp "$(cat target/runtime.cp)" org.h2.tools.Server -tcp -tcpPort 9123 \
+  -baseDir "$PWD/target/local" -ifNotExists
+```
+
+In the job terminal, run the query and read its published output pointer.
 
 ```bash
 umask 077
 mkdir -p "$PWD/target/local"
 export HA_KEY_FILE="$PWD/target/local/frame.key"
 test -e "$HA_KEY_FILE" || head -c 32 /dev/urandom > "$HA_KEY_FILE"
-export HA_JDBC_URL="jdbc:h2:$PWD/target/local/runs;AUTO_SERVER=TRUE;LOCK_TIMEOUT=15000"
-bin/ha run local-001 examples/rollup.properties
-bin/ha status local-001 examples/rollup.properties
+export HA_JDBC_URL="jdbc:h2:tcp://127.0.0.1:9123/./runs"
+bin/ha run local-001 examples/query.properties
+bin/ha status local-001 examples/query.properties
 ```
 
-H2 is limited to local testing. For independent hosts use PostgreSQL, shared storage, dedicated keys and the [two-host installation procedure](docs/operations.md). Read the exact `HA OUTPUT` path for a published step. Globbing the parent directory can include abandoned attempts.
-
-## Code map
-
-| Component | Responsibility |
-| --- | --- |
-| [Supervisor](src/main/scala/org/apache/spark/sql/ha/Supervisor.scala) | Child launch, progress watchdog, takeover, commands and metrics |
-| [RunStore](src/main/scala/org/apache/spark/sql/ha/RunStore.scala) | Claims, fencing, immutable records, attempt history, quarantine and publication |
-| [Batch](src/main/scala/org/apache/spark/sql/ha/Batch.scala) | Job admission, pinned inputs, Spark configuration and SQL step execution |
-| [ProtectedExchange](src/main/scala/org/apache/spark/sql/ha/ProtectedExchange.scala) | Exchange identity, range scheduling, AQE and subtree replacement |
-| [CelebornIO](src/main/scala/org/apache/spark/sql/ha/CelebornIO.scala) | Partitioning, map receipts, winner checks and verified reads |
-| [Archive](src/main/scala/org/apache/spark/sql/ha/Archive.scala) | Frame encryption, compression, pack writing and bounded reducer slices |
-| [Storage](src/main/scala/org/apache/spark/sql/ha/Storage.scala) | Input and output manifests, write adoption and checkpoint reclamation |
+H2 is limited to local testing. Use [Kubernetes and PostgreSQL](docs/kubernetes.md) for deployment. The [multi-step example](examples/rollup.properties) and [interactive recovery example](docs/recovery.html) show partial map reuse. Open the HTML file locally to compare the two storage policies and simulate an unreadable range.

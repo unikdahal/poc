@@ -9,7 +9,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkConf
 import org.apache.spark.shuffle.celeborn.SparkUtils
 import org.apache.spark.sql.{Dataset, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.celeborn.client.LifecycleManager
@@ -21,8 +21,10 @@ private[ha] final class Batch(config: String, val id: String) {
     val reader = Files.newBufferedReader(Paths.get(config))
     val p = new Properties()
     try p.load(reader) finally reader.close()
-    p.stringPropertyNames().asScala.map(k => k -> p.getProperty(k)).toMap
+    val settings = p.stringPropertyNames().asScala.map(k => k -> p.getProperty(k)).toMap
+    Batch.queries(settings)
   }
+  val kubernetes: Boolean = options.get("spark.master").exists(_.startsWith("k8s://"))
   val production: Boolean = options.getOrElse("mode", "production") match {
     case "production" => true
     case "local" => false
@@ -41,8 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val db = new RunStore(sys.env("HA_JDBC_URL"), id, credentials)
-  val hash: String = Digest(Codec.encode(("batch-ha-v3/3.5.8/1.2.0/0.7.0",
+  val hash: String = Digest(Codec.encode(("batch-ha-v4/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/3a696bb4af49fc6d3adfdc750969e839e05e6e03",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -73,22 +74,35 @@ private[ha] final class Batch(config: String, val id: String) {
   val limits = Deadlines(seconds("launchTimeoutSeconds", 180), seconds("heartbeatTimeoutSeconds", 60),
     seconds("progressTimeoutSeconds", 1800), seconds("attemptTimeoutSeconds", 86400))
   val retention = seconds("retentionSeconds", 86400)
+  val retained: Boolean = options.getOrElse("shuffleStorage", "archive") match {
+    case "archive" => false
+    case "celeborn" =>
+      require(!production || seconds("celebornRetentionSeconds", 1) >
+        leaseMs + limits.launch + limits.heartbeat,
+        "Attest the Celeborn application timeout covers lease, launch and heartbeat deadlines")
+      true
+    case _ => throw new IllegalArgumentException("Expected shuffleStorage=archive or celeborn")
+  }
   val strict: Boolean = options.getOrElse("strict", "true").toBoolean
   val rangeMaps: Int = options.getOrElse("rangeMaps", "256").toInt
   require(maxAttempts >= 1 && maxAttempts <= 100 && leaseMs >= 3000 && leaseMs <= 600000 && rangeMaps >= 0)
   require(limits.heartbeat >= 4000 && (!production || leaseMs >= 20000))
   require(!production || retention >= 3600000L, "Keep checkpoints for at least an hour in production")
   require(!production || options.get("sharedFileSystem").contains("true") ||
-    Seq(root, checkpoints).forall(_.startsWith("hdfs://")),
+    (root.startsWith("hdfs://") && Seq("hdfs://", "s3a://").exists(checkpoints.startsWith)),
     "Use HDFS or explicitly attest a shared, strongly consistent POSIX mount")
   Storage.validatePaths(inputs.values.toSeq, root, checkpoints)
+  S3.validate(checkpoints, options, production)
+  val db = new RunStore(sys.env("HA_JDBC_URL"), id, credentials)
+
   def sparkConf: SparkConf = {
     val conf = new SparkConf(false).setAll(options.filter(_._1.startsWith("spark.")))
     require(conf.contains("spark.master") && conf.contains("spark.celeborn.master.endpoints"))
     if (production) {
       val secret = mountedText(sys.env("HA_SPARK_SECRET_FILE"))
       require(secret.length >= 32 && !secret.contains("\n"), "Supply a dedicated Spark authentication secret")
-      conf.set("spark.authenticate", "true").set("spark.authenticate.secret", secret)
+      if (!kubernetes) conf.set("spark.authenticate.secret", secret)
+      conf.set("spark.authenticate", "true")
         .set("spark.network.crypto.enabled", "true")
         .set("spark.network.crypto.saslFallback", "false")
         .set("spark.io.encryption.enabled", "true")
@@ -99,6 +113,7 @@ private[ha] final class Batch(config: String, val id: String) {
       .set("spark.sql.extensions", classOf[HAExtensions].getName + ",org.apache.comet.CometSparkSessionExtensions")
       .set("spark.shuffle.manager", "org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager")
       .set("spark.comet.enabled", "true")
+      .set("spark.comet.nativeLoadRequired", "true")
       .set("spark.comet.exec.enabled", "true")
       .set("spark.comet.shuffle.enabled", "false")
       .set("spark.memory.offHeap.enabled", "true")
@@ -119,18 +134,47 @@ private[ha] final class Batch(config: String, val id: String) {
       .set("spark.sql.files.ignoreCorruptFiles", "false")
       .setIfMissing("spark.sql.session.timeZone", "UTC")
     require(conf.get("spark.master").startsWith("spark://") ||
-      conf.get("spark.master").startsWith("local"), "Use Spark standalone client mode or a local cluster")
+      kubernetes || conf.get("spark.master").startsWith("local"),
+      "Use Kubernetes or Spark standalone client mode in production")
+    IcebergSnapshots.configure(conf, options)
+    if (kubernetes) KubernetesDriver.configure(conf)
+    if (retained) conf.set("spark.celeborn.client.application.unregister.enabled", "false")
     val ce = SparkUtils.fromSparkConf(conf)
+    require(!retained || (!ce.applicationUnregisterEnabled && !ce.authEnabledOnClient),
+      "Retained locations require a private Celeborn deployment without client authentication")
     require(!ce.clientShuffleIntegrityCheckEnabled,
       "The retained reader uses its own end-to-end proofs and cannot call a previous manager")
     conf
   }
 }
 
+private[ha] object Batch {
+  def queries(settings: Map[String, String]): Map[String, String] = {
+    require(Seq("steps", "sql", "sqlFile").count(settings.contains) == 1,
+      "Supply exactly one of sql, sqlFile or steps")
+    if (settings.contains("steps")) return settings
+    require(!settings.keys.exists(_.startsWith("sql.")), "Do not mix named and unnamed SQL")
+    val query = settings.getOrElse("sql", {
+      val path = Paths.get(settings("sqlFile"))
+      require(path.isAbsolute, "Mount sqlFile at an absolute path")
+      Files.readString(path)
+    })
+    require(query.trim.nonEmpty, "Empty SQL query")
+    val normalized = settings - "sql" ++ Map("steps" -> "result", "sql.result" -> query)
+    settings.get("requireProtection") match {
+      case Some("true") => normalized.updated("requireProtection", "result")
+      case Some("false") => normalized - "requireProtection"
+      case _ => normalized
+    }
+  }
+}
+
 /** A replacement can consume the archive without contacting the old manager. Never
   * open a writer session (or wait for a Celeborn master) for an all-hit plan. */
-private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef) {
-  val app = s"${run}t$term"
+private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef,
+    val retained: Boolean = false) {
+  // Only the fenced database allocator assigns IDs inside a shared run namespace.
+  val app = if (retained) run else s"${run}t$term"
   private var manager: Option[LifecycleManager] = None
 
   def writer(): Endpoint = synchronized {
@@ -153,19 +197,24 @@ object Driver {
   def main(args: Array[String]): Unit = {
     val batch = new Batch(args(1), args(0))
     val owner = Owner(args(2).toLong, sys.env("HA_OWNER"))
+    try run(batch, owner) finally batch.db.close()
+  }
+
+  private[ha] def run(batch: Batch, owner: Owner): Unit = {
     batch.db.verify(batch.hash)
     val conf = batch.sparkConf
     val spark = SparkSession.builder().config(conf).getOrCreate()
     val health = new DriverHealth(batch, owner, spark.sparkContext)
-    val shuffle = new DriverShuffle(batch.db.status.application, owner.term, conf, batch.key)
+    val shuffle = new DriverShuffle(batch.db.status.application, owner.term, conf, batch.key, batch.retained)
     try {
       require(spark.version == "3.5.8" &&
         spark.sparkContext.getConf.get("spark.comet.version") == "1.2.0")
       println(s"HA DRIVER Spark=${spark.version} Comet=1.2.0 term=${owner.term}")
+      if (batch.retained) shuffle.writer() // resume heartbeats before catalog and input validation
       execute(batch, owner, shuffle, spark)
     } finally {
       health.close()
-      try spark.stop() finally try shuffle.close() finally batch.db.close()
+      try spark.stop() finally shuffle.close()
     }
   }
 
@@ -200,9 +249,12 @@ object Driver {
           val parser = spark.sessionState.sqlParser
           // parsePlan checks for trailing statements. Only execute the query grammar.
           parser.parsePlan(query)
-          val parsed = parser.parseQuery(query)
-          validateInputs(parsed, batch.inputs.keySet ++ batch.steps.take(index))
-          val data = Dataset.ofRows(spark, parsed)
+          // Spark expands WITH bindings into ordinary plan children. Admission must
+          // see every definition, including relations hidden inside a CTE.
+          val parsed = CTESubstitution(parser.parseQuery(query))
+          val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, batch.options)
+          validateInputs(bound, batch.inputs.keySet ++ batch.steps.take(index))
+          val data = Dataset.ofRows(spark, bound)
           checkDeterminism(data.queryExecution.analyzed)
           val recovery = new Recovery(step, shuffle, db, owner, batch.rangeMaps, batch.strict,
             s"${batch.checkpoints}/${shuffle.run}", batch.packBytes)
@@ -237,6 +289,8 @@ object Driver {
       require(!p.isInstanceOf[Command] && p.subqueries.isEmpty,
         "Only batch queries without nested subqueries are supported")
       p match {
+        case r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
+          require(IcebergSnapshots.isBound(r), "Unpinned catalog relation")
         case r: UnresolvedRelation =>
           require(r.multipartIdentifier.size == 1 && allowed(r.multipartIdentifier.head),
             "Use registered immutable inputs or previously published steps")

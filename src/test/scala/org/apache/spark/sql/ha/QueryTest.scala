@@ -18,6 +18,28 @@ class QueryTest {
     }
   }
 
+  @Test def queryIdentityAndCteAdmission(): Unit = {
+    val query = "WITH totals AS (SELECT sum(id) n FROM source) SELECT n FROM totals"
+    val parsed = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
+      CatalystSqlParser.parseQuery(query))
+    Driver.validateInputs(parsed, Set("source"))
+    assertThrows(classOf[IllegalArgumentException], () => Driver.validateInputs(parsed, Set.empty))
+    val file = java.nio.file.Files.createTempFile("ha-query", ".sql")
+    try {
+      java.nio.file.Files.writeString(file, query)
+      val settings = Map("sqlFile" -> file.toString, "requireProtection" -> "true")
+      val first = Batch.queries(settings)
+      assertEquals("result", first("steps"))
+      assertEquals("result", first("requireProtection"))
+      assertEquals(query, first("sql.result"))
+      java.nio.file.Files.writeString(file, "SELECT 1")
+      assertNotEquals(first, Batch.queries(settings))
+      assertEquals(query, Batch.queries(Map("sql" -> query))("sql.result"))
+      assertThrows(classOf[IllegalArgumentException], () => Batch.queries(settings + ("sql" -> query)))
+      assertThrows(classOf[IllegalArgumentException], () => Batch.queries(settings + ("steps" -> "old")))
+    } finally java.nio.file.Files.delete(file)
+  }
+
   @Test def rejectVolatileFields(): Unit = {
     Driver.checkDeterminism(Project(Seq(Alias(Literal(2), "value")()), OneRowRelation()))
     Seq(CurrentTimestamp(), Rand(99L)).foreach { field =>

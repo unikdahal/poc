@@ -1,10 +1,10 @@
 package org.apache.spark.sql.ha
 
-import java.io.{DataInputStream, EOFException, FilterInputStream, InputStream}
+import java.io.{DataInputStream, FilterInputStream, InputStream}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
-import java.security.MessageDigest
+import java.security.{DigestOutputStream, MessageDigest}
 import javax.crypto.{Cipher, Mac}
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 
@@ -60,11 +60,14 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     cipher.updateAAD(ByteBuffer.allocate(4).putInt(reducer).array())
   }
 
-  def encode(plain: Array[Byte], reducer: Int, attempt: Long, sequence: Int): Array[Byte] = {
+  def encode(plain: Array[Byte], reducer: Int, attempt: Long, sequence: Int,
+      encodedBlock: Boolean = false): Array[Byte] = {
     require(plain.length <= Max && attempt >= 0 && sequence >= 0)
-    val compressed = Zstd.compress(plain, 1)
+    // Native IPC is already encoded by Comet. The authenticated sign bit on the
+    // plaintext size records that the outer frame has no second compression layer.
+    val compressed = if (encodedBlock) plain else Zstd.compress(plain, 1)
     val size = Header + compressed.length + Tag
-    val bytes = ByteBuffer.allocate(size).putInt(size).putInt(plain.length)
+    val bytes = ByteBuffer.allocate(size).putInt(size).putInt(if (encodedBlock) -plain.length else plain.length)
       .putLong(attempt).putInt(sequence).array()
     setup(Cipher.ENCRYPT_MODE, bytes, reducer)
     require(cipher.doFinal(compressed, 0, compressed.length, bytes, Header) == size - Header)
@@ -80,16 +83,23 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     in.readFully(bytes, 4, length - 4)
     setup(Cipher.DECRYPT_MODE, bytes, reducer)
     val compressed = cipher.doFinal(bytes, Header, length - Header)
-    val size = ByteBuffer.wrap(bytes).getInt(4)
+    val raw = ByteBuffer.wrap(bytes).getInt(4)
+    val size = math.abs(raw)
     require(size > 0 && size <= Max)
-    val plain = Zstd.decompress(compressed, size)
+    val plain = if (raw < 0) compressed else Zstd.decompress(compressed, size)
     require(plain.length == size && ByteBuffer.wrap(plain).getInt == size)
     plain
   }
 }
 
-case class Pack(first: Int, file: String, offsets: Array[Long]) {
+case class Pack(first: Int, file: String, offsets: Array[Long], sha256: Array[String] = Array.empty) {
   def end: Int = first + offsets.length - 1
+
+  def digest(index: Int): String = {
+    require(sha256.length == offsets.length - 1 && sha256(index).matches("[0-9a-f]{64}"),
+      "Invalid checkpoint range digest")
+    sha256(index)
+  }
 }
 
 case class Archive(app: String, packs: Array[Pack]) {
@@ -100,6 +110,7 @@ case class Archive(app: String, packs: Array[Pack]) {
       require(pack.offsets.head == 0L && pack.offsets.last >= 0)
       (pack.first until pack.end).foreach { r =>
         val i = r - pack.first
+        pack.digest(i)
         val length = Math.subtractExact(pack.offsets(i + 1), pack.offsets(i))
         require(length >= 0 && (length == 0) == (totals(r).rows == 0))
       }
@@ -111,39 +122,12 @@ case class Archive(app: String, packs: Array[Pack]) {
   def open(conf: Configuration, reducer: Int): InputStream = {
     val pack = packs.find(p => p.first <= reducer && reducer < p.end).get
     val i = reducer - pack.first
-    val path = new Path(pack.file)
-    val input = path.getFileSystem(conf).open(path)
-    try {
-      input.seek(pack.offsets(i))
-      new Archive.Slice(input, pack.offsets(i + 1) - pack.offsets(i))
-    } catch {
-      case t: Throwable => input.close(); throw t
-    }
+    Storage.openRange(conf, new Path(pack.file), pack.offsets.last,
+      pack.offsets(i), pack.offsets(i + 1), pack.digest(i))
   }
 }
 
 private[ha] object Archive {
-  // A reducer must never read its neighbor, even if the underlying stream is truncated.
-  final class Slice(input: InputStream, private var left: Long) extends InputStream {
-    require(left >= 0)
-    override def read(): Int = {
-      if (left == 0) return -1
-      val b = input.read()
-      if (b == -1) throw new EOFException("Truncated checkpoint")
-      left -= 1
-      b
-    }
-    override def read(bytes: Array[Byte], offset: Int, size: Int): Int = {
-      if (size == 0) return 0
-      if (left == 0) return -1
-      val n = input.read(bytes, offset, math.min(left, size.toLong).toInt)
-      if (n == -1) throw new EOFException("Truncated checkpoint")
-      left -= n
-      n
-    }
-    override def close(): Unit = input.close()
-  }
-
   def grouping(totals: Array[Proof], target: Long): Vector[(Int, Int)] = {
     require(target > 0)
     val packs = Vector.newBuilder[(Int, Int)]
@@ -172,13 +156,14 @@ private[ha] object Archive {
     val conf = new SerializableConfiguration(sc.hadoopConfiguration)
     val packs = sc.parallelize(groups, groups.length).map { case (first, end) =>
       val ctx = TaskContext.get()
-      val path = new Path(s"$base/${seal.shuffle}/$first-${ctx.taskAttemptId()}.pack")
-      val fs = path.getFileSystem(conf.value)
-      val output = fs.create(path, false)
+      val path = Storage.uniquePath(new Path(base, seal.shuffle.toString), ".pack")
       val offsets = new Array[Long](end - first + 1)
+      val digests = new Array[String](end - first)
       val client = endpoint.client
       val crypto = endpoint.key.cipher(endpoint.app, seal.shuffle)
-      try {
+      val length = Storage.writeFile(conf.value, path) { raw =>
+        val sha = MessageDigest.getInstance("SHA-256")
+        val output = new DigestOutputStream(raw, sha)
         (first until end).foreach { reducer =>
           if (seal.totals(reducer).bytes > 0) {
             val source = CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
@@ -197,11 +182,12 @@ private[ha] object Archive {
             val rows = new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto), reducer)
             try rows.verifyRemaining() finally rows.close()
           }
-          offsets(reducer - first + 1) = output.getPos
+          offsets(reducer - first + 1) = raw.getPos
+          digests(reducer - first) = java.util.HexFormat.of().formatHex(sha.digest())
         }
-      } finally output.close()
-      require(fs.getFileStatus(path).getLen == offsets.last, "Checkpoint size mismatch")
-      Pack(first, path.toString, offsets)
+      }
+      require(length == offsets.last, "Checkpoint offset mismatch")
+      Pack(first, path.toString, offsets, digests)
     }.collect()
     val archive = Archive(endpoint.app, packs)
     archive.validate(seal.totals)

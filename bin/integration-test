@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Crash real JVMs. Run after mvn package, with CELEBORN_HOME set to the binary release."""
+"""Crash real JVMs. Run after mvn package, with CELEBORN_HOME set to the pinned fork distribution."""
 import json
 import os
 from pathlib import Path
@@ -117,6 +117,7 @@ celeborn.worker.http.port {port()}
 celeborn.worker.storage.dirs {disk}:capacity=2g
 celeborn.worker.storage.disk.reserve.size 32m
 celeborn.worker.monitor.disk.enabled false
+celeborn.master.heartbeat.application.timeout 600s
 """)
     logging = WORK / "log4j2.xml"
     logging.write_text("""<Configuration><Appenders><Console name="stdout">
@@ -143,6 +144,17 @@ def job(master, name, sql=None, cluster=False):
                      "output": str(WORK / name), "leaseSeconds": "10"})
     if POSTGRES:
         settings.update({"mode": "production", "sharedFileSystem": "true", "leaseSeconds": "20"})
+    if "--s3" in sys.argv:
+        assert not POSTGRES and "--ranges-only" in sys.argv
+        assert os.environ["AWS_ACCESS_KEY_ID"] == "ha-test-access"
+        endpoint = "http://127.0.0.1:" + str(int(os.environ["HA_S3_TEST_PORT"]))
+        settings.update({"checkpointRoot": "s3a://ha-test/recovery",
+                         "spark.hadoop.fs.s3a.endpoint": endpoint,
+                         "spark.hadoop.fs.s3a.connection.ssl.enabled": "false",
+                         "spark.hadoop.fs.s3a.endpoint.region": "us-east-1",
+                         "spark.hadoop.fs.s3a.path.style.access": "true",
+                         "spark.hadoop.fs.s3a.aws.credentials.provider":
+                             "com.amazonaws.auth.EnvironmentVariableCredentialsProvider"})
     if cluster:
         settings.update({"spark.master": "local-cluster[1,2,1024]",
                          "spark.executor.memory": "512m", "spark.executor.cores": "2",
@@ -154,8 +166,8 @@ def job(master, name, sql=None, cluster=False):
     return [os.environ.get("HA_TEST_LAUNCHER", str(ROOT / "bin/ha")), "run", name, str(path)]
 
 
-def hide_input(name):
-    files = list((WORK / name).glob("*/seed/1/*.parquet"))
+def hide_input(name, step="seed"):
+    files = list((WORK / name).glob(f"*/{step}/1/*.parquet"))
     assert len(files) == 8, files
     # Preserve metadata for planning, but destroy all Parquet data bytes.
     for file in files:
@@ -165,13 +177,57 @@ def hide_input(name):
         os.utime(file, ns=(info.st_atime_ns, info.st_mtime_ns))
 
 
-def verify(output, term, count=200000):
+def verify(output, term, count=200000, step="rollup"):
     assert f"state=SUCCEEDED term={term}" in output
-    result = json.loads(re.search(r"^HA OUTPUT rollup (.+)$", output, re.M)[1])
+    result = json.loads(re.search(rf"^HA OUTPUT {step} (.+)$", output, re.M)[1])
     assert result["term"] == term
     subprocess.run([JAVA, "-Xmx256m", OPENS, "-cp",
                     f"{TARGET}/classes:{TARGET}/test-classes:{CP}",
                     "org.apache.spark.sql.ha.CheckOutput", result["path"], str(count)], check=True, timeout=60)
+
+
+def unnamed(cmd, sql):
+    config = Path(cmd[-1])
+    keep = [line for line in config.read_text().splitlines()
+            if not line.startswith(("steps=", "sql.", "requireProtection="))]
+    config.write_text("\n".join(keep + ["sql=" + sql, ""]))
+
+
+def retained(master):
+    seed = job(master, "snapshot")
+    unnamed(seed, "SELECT id, id % 7 AS k FROM range(0, 200000, 1, 8)")
+    first = start("snapshot.log", seed)
+    output = "".join(lines(first, "snapshot.log"))
+    assert first.returncode == 0
+    source = json.loads(re.search(r"^HA OUTPUT result (.+)$", output, re.M)[1])["path"]
+    cmd = job(master, "retained", cluster=True)
+    unnamed(cmd, "SELECT k, SUM(id) AS total, COUNT(*) AS n FROM source GROUP BY k")
+    with Path(cmd[-1]).open("a") as props:
+        props.write(f"input.source={source}\nrequireProtection=true\n"
+                    "shuffleStorage=celeborn\ncelebornRetentionSeconds=600\n")
+    live = start("retained.log", cmd)
+    count = 0
+    for line in lines(live, "retained.log"):
+        if line.startswith("HA SEALED"):
+            count += 1
+            if count == 4:
+                stop_group(live)
+                hide_input("snapshot", "result")
+                break
+    before = (WORK / "retained.log").read_text()
+    assert count == 4 and before.count("format=comet-ipc") == 4
+    assert "HA CHECKPOINT" not in before
+    replacement = start("retained-replacement.log", cmd)
+    after = "".join(lines(replacement, "retained-replacement.log"))
+    assert replacement.returncode == 0 and "HA START term=2" in after
+    assert after.count("source=celeborn format=comet-ipc") == 4
+    assert "HA PRODUCE" not in after and "HA CHECKPOINT" not in after
+    assert not list((WORK / "retained").rglob("*.pack"))
+    verify(after, 2, step="result")
+    cmd[1] = "metrics"
+    metrics = subprocess.check_output(cmd, cwd=WORK, text=True, timeout=30)
+    assert 'spark_ha_checkpoint_bytes_total{run="retained"} 0' in metrics
+    assert 'spark_ha_maps_reused_total{run="retained"} 8' in metrics
 
 
 def partial_and_full(master):
@@ -204,6 +260,9 @@ def partial_and_full(master):
     assert replacement.returncode == 0 and "HA START term=3" in output
     assert output.count("HA HIT") == 4 and "HA PRODUCE" not in output
     assert "RetainedInput" in output and "CometNativeScan" not in output
+    assert output.count("source=archive format=comet-ipc") == 4
+    if "--s3" in sys.argv:
+        assert not list((WORK / "ranges").rglob("*.pack"))
     verify(output, 3)
     duplicate = subprocess.check_output(cmd, text=True, cwd=WORK, timeout=30)
     assert "HA START" not in duplicate and "state=SUCCEEDED term=3" in duplicate
@@ -290,10 +349,13 @@ if __name__ == "__main__":
     try:
         endpoint = services()
         if "--ranges-only" not in sys.argv:
-            join(endpoint)
-            corruption(endpoint)
-            frozen(endpoint)
-        partial_and_full(endpoint)
+            retained(endpoint)
+        if "--celeborn-only" not in sys.argv:
+            if "--ranges-only" not in sys.argv:
+                join(endpoint)
+                corruption(endpoint)
+                frozen(endpoint)
+            partial_and_full(endpoint)
     finally:
         for child in reversed(CHILDREN):
             if child.poll() is None:

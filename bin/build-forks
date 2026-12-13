@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Build the two release forks under distinct coordinates. Never install over an upstream jar.
+set -euo pipefail
+: "${JAVA_HOME:?Set JAVA_HOME to JDK 17}"
+export PATH="$JAVA_HOME/bin:$PATH"
+root=${HA_FORK_DIR:-"$HOME/.cache/batch-ha/forks"}
+mkdir -p "$root"
+root=$(cd "$root" && pwd)
+comet=c0ed423ffd07b9965703b1af94740c71b31dab10
+celeborn=3a696bb4af49fc6d3adfdc750969e839e05e6e03
+
+checkout_source() {
+  local repo=$1 branch=$2 sha=$3 dir=$4
+  if [[ ! -d $dir/.git ]]; then
+    git init -q "$dir"
+    git -C "$dir" fetch --no-tags "https://github.com/unikdahal/$repo.git" "refs/heads/$branch"
+    git -C "$dir" merge-base --is-ancestor "$sha" FETCH_HEAD
+    git -C "$dir" checkout --detach "$sha"
+  fi
+  [[ $(git -C "$dir" rev-parse HEAD) == "$sha" ]] || { echo "Wrong revision in $dir" >&2; exit 1; }
+  [[ -z $(git -C "$dir" status --porcelain) ]] || { echo "Dirty source in $dir" >&2; exit 1; }
+}
+
+install_fork() {
+  mvn -B -ntp org.apache.maven.plugins:maven-install-plugin:3.1.3:install-file \
+    -DgeneratePom=true -Dpackaging=jar -DgroupId=io.github.unikdahal.forks \
+    -DartifactId="$1" -Dversion="$2" -Dfile="$3"
+}
+
+cd "$root"
+checkout_source celeborn release-0.7.0-zero-copy "$celeborn" "$root/celeborn"
+checkout_source datafusion-comet release-1.2.0-celeborn-zero-copy "$comet" "$root/comet"
+(
+  cd celeborn
+  mvn -B -ntp -Pspark-3.5 -pl client-spark/spark-3-shaded,master,worker -am \
+    -DskipTests -Dscalastyle.skip=true -Dspotless.check.skip=true clean package
+)
+client=celeborn-client-spark-3-shaded_2.12
+install_fork "$client" "0.7.0-zero-copy-${celeborn:0:8}" \
+  "$root/celeborn/client-spark/spark-3-shaded/target/$client-0.7.0.jar"
+
+dist=$(mktemp -d "$root/celeborn-dist.XXXXXXXX")
+for role in master worker; do
+  dir="$root/celeborn/$role/target"
+  mkdir "$dist/$role-jars"
+  cp "$dir/celeborn-${role}_2.12-0.7.0.jar" "$dir"/scala-2.12/jars/*.jar "$dist/$role-jars/"
+done
+echo "$celeborn" > "$dist/REVISION"
+ln -sfn "$dist" "$root/dist"
+
+profile=${HA_COMET_PROFILE:-release}
+(
+  cd comet/native
+  case "$profile" in
+    release) cargo build --release --locked --lib -p datafusion-comet ;;
+    debug) CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false cargo build --locked --lib -p datafusion-comet ;;
+    *) echo "Expected HA_COMET_PROFILE=release or debug" >&2; exit 1 ;;
+  esac
+)
+(
+  cd comet
+  mvn -B -ntp -Pspark-3.5 -Dspark.version=3.5.8 -pl spark -am -Dmaven.test.skip=true \
+    -Djni.dir="$root/comet/native/target/$profile" -Dspotless.check.skip=true clean package
+)
+plugin=comet-spark-spark3.5_2.12
+jar="$root/comet/spark/target/$plugin-1.2.0.jar"
+unzip -Z1 "$jar" | grep -E '^org/apache/comet/linux/(amd64|x86_64|aarch64)/libcomet.so$'
+install_fork "$plugin" "1.2.0-zero-copy-${comet:0:8}" "$jar"
+printf 'export CELEBORN_HOME=%q\n' "$root/dist"

@@ -3,16 +3,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${JAVA_HOME:?Set JAVA_HOME to JDK 17}"
-: "${CELEBORN_HOME:?Set CELEBORN_HOME to the unpacked 0.7.0 release}"
+: "${CELEBORN_HOME:?Set CELEBORN_HOME to the build-forks dist directory}"
 : "${PG_BIN:?Set PG_BIN to the directory containing initdb and postgres}"
+[[ $(cat "$CELEBORN_HOME/REVISION") == 3a696bb4af49fc6d3adfdc750969e839e05e6e03 ]]
 mvn -B -ntp clean package
 bin/distribution
 release=$(mktemp -d "$PWD/target/installed.XXXXXXXX")
 trap 'rm -rf "$release"' EXIT
 tar -xzf target/batch-ha-0.1.0.tar.gz -C "$release"
-export HA_TEST_LAUNCHER="$release/batch-ha-0.1.0/bin/ha"
-if command -v systemd-analyze >/dev/null; then
-  sed "s|/opt/batch-ha/bin/ha|$HA_TEST_LAUNCHER|" deploy/batch-ha@.service > "$release/batch-ha@.service"
-  systemd-analyze verify "$release/batch-ha@.service"
-fi
+deployment="$release/batch-ha-0.1.0/deploy/kubernetes"
+export HA_TEST_LAUNCHER="$deployment/entrypoint"
+test -x "$HA_TEST_LAUNCHER"
+test -s "$deployment/executor.yaml"
+test -s "$deployment/job.yaml"
+test -s "$deployment/rbac.yaml"
+test -s "$release/batch-ha-0.1.0/lib/spark-kubernetes_2.12-3.5.8.jar"
+bash -n "$HA_TEST_LAUNCHER"
+"$HA_TEST_LAUNCHER" check-native
 bin/integration-test --postgres "$@"

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 : "${CELEBORN_HOME:?Use the distribution from bin/build-forks}"
 dist=$(cd "$CELEBORN_HOME" && pwd -P)
 [[ $(cat "$dist/REVISION") == 3a696bb4af49fc6d3adfdc750969e839e05e6e03 ]]
-"${HA_CONTAINER_CLI:-docker}" run --rm --network=none -i \
+"${HA_CONTAINER_CLI:-docker}" run --rm --network=none --hostname localhost -i \
   -v "$dist:/celeborn:ro,z" -v "$PWD/examples/rollup.properties:/tmp/job.properties:ro,z" \
   --entrypoint /bin/bash "$1" -s <<'CONTAINER'
 set -euo pipefail
@@ -14,7 +14,11 @@ umask 077
 test "$(id -u)" = 185
 cd /tmp
 export SPARK_LOCAL_IP=127.0.0.1 CELEBORN_LOCAL_HOSTNAME=127.0.0.1
-export JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=2
+export SPARK_LOCAL_HOSTNAME=localhost
+export JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2 -Dh2.bindAddress=127.0.0.1"
+for role in master worker; do
+  test -r "/celeborn/$role-jars/celeborn-${role}_2.12-0.7.0.jar"
+done
 export HA_KEY_FILE=/tmp/frame.key HA_JDBC_URL=jdbc:h2:tcp://127.0.0.1:9123/./test
 head -c 32 /dev/urandom > "$HA_KEY_FILE"
 mkdir disk
@@ -34,15 +38,20 @@ XML
 trap 'tail -n 50 /tmp/*.log >&2' ERR
 java -Xmx128m -cp /opt/batch-ha/lib/h2-*.jar org.h2.tools.Server \
   -tcp -tcpPort 9123 -baseDir /tmp -ifNotExists > db.log 2>&1 &
+dbpid=$!
+pids=("$dbpid")
 for role in master worker; do
   java -Xmx512m @/opt/batch-ha/bin/java17.options -Dlog4j.configurationFile=/tmp/logging.xml \
     -cp "/celeborn/$role-jars/*" "org.apache.celeborn.service.deploy.$role.${role^}" \
     --properties-file /tmp/celeborn.conf > "$role.log" 2>&1 &
+  pids+=("$!")
 done
 for ((i=0; i<60; ++i)); do
-  if grep -qs 'Register worker successfully' worker.log; then break; fi
+  for pid in "${pids[@]}"; do kill -0 "$pid"; done
+  if grep -qs 'TCP server running' db.log && grep -qs 'Register worker successfully' worker.log; then break; fi
   sleep 1
 done
+grep -q 'TCP server running' db.log
 grep -q 'Register worker successfully' worker.log
 timeout -k 10s 300s /opt/batch-ha/deploy/kubernetes/entrypoint run image-test /tmp/job.properties > driver.log 2>&1
 grep '^HA RUN id=image-test state=SUCCEEDED term=1' driver.log

@@ -10,6 +10,7 @@
     <spark.version>3.5.8</spark.version>
     <comet.version>1.2.0-zero-copy-c0ed423f</comet.version>
     <celeborn.version>0.7.0-zero-copy-3a696bb4</celeborn.version>
+    <project.build.outputTimestamp>2026-01-01T00:00:00Z</project.build.outputTimestamp>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
   <dependencies>
@@ -61,6 +62,9 @@
   </dependencies>
   <build>
     <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.2</version>
+      </plugin>
       <plugin>
         <groupId>net.alchim31.maven</groupId><artifactId>scala-maven-plugin</artifactId><version>4.9.2</version>
         <executions><execution><goals><goal>compile</goal><goal>testCompile</goal></goals></execution></executions>

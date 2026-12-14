@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the two release forks under distinct coordinates. Never install over an upstream jar.
 set -euo pipefail
+umask 022
 : "${JAVA_HOME:?Set JAVA_HOME to JDK 17}"
 export PATH="$JAVA_HOME/bin:$PATH"
 root=${HA_FORK_DIR:-"$HOME/.cache/batch-ha/forks"}
@@ -44,6 +45,14 @@ for role in master worker; do
   dir="$root/celeborn/$role/target"
   mkdir "$dist/$role-jars"
   cp "$dir/celeborn-${role}_2.12-0.7.0.jar" "$dir"/scala-2.12/jars/*.jar "$dist/$role-jars/"
+done
+# The temporary directory defaults to mode 0700. The smoke container and Pods
+# run as uid 185 and must traverse the mount even when its host owner differs.
+chmod 0755 "$dist" "$dist"/{master,worker}-jars
+chmod 0644 "$dist"/*-jars/*.jar
+for role in master worker; do
+  unzip -Z1 "$dist/$role-jars/celeborn-${role}_2.12-0.7.0.jar" |
+    grep -Fx "org/apache/celeborn/service/deploy/$role/${role^}.class"
 done
 echo "$celeborn" > "$dist/REVISION"
 ln -sfn "$dist" "$root/dist"

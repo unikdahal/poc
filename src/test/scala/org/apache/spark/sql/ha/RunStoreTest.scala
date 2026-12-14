@@ -40,6 +40,27 @@ class RunStoreTest {
     } finally workers.shutdownNow()
   }
 
+  @Test def compactionKeepsOnlyTheWinningOutputAndTombstone(): Unit = {
+    val first = claim()
+    val application = store.status.application
+    val exchange = Digest("example")
+    store.seal(first, s"seal/$exchange/0", "large" * 1000, 2, 32768L)
+    store.retry(first)
+    assertThrows(classOf[IllegalArgumentException], () => store.compact(0))
+    val next = claim()
+    store.publish(next, "result", "winner", last = true)
+    assertThrows(classOf[IllegalArgumentException], () => store.compact(60000))
+    assertEquals(Set(0), store.sealedStarts(exchange))
+    store.compact(0)
+    store.compact(0)
+    assertTrue(store.sealedStarts(exchange).isEmpty)
+    assertEquals(Some("winner"), store.read("output/result"))
+    assertEquals(Vector(2L), store.history.map(_.term))
+    store.init("request")
+    assertTrue(store.claim(10000, 3).isEmpty)
+    assertEquals(application, store.status.application)
+  }
+
   @Test def expiredLeasesAndBoundedRetries(): Unit = {
     val old = store.claim(1, 2).get
     Thread.sleep(20)

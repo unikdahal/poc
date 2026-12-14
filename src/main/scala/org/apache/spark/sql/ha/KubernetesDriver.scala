@@ -68,15 +68,18 @@ object KubernetesDriver {
   private[ha] def run(db: RunStore, leaseMs: Long, maxAttempts: Int, limits: Deadlines,
       live: () => Unit, halt: Int => Unit)(start: Owner => Unit): Int = {
     val interval = math.max(1L, math.min(5000L, leaseMs / 4))
+    var requested = System.nanoTime()
     var claim = db.claim(leaseMs, maxAttempts)
     while (claim.isEmpty) {
       val result = outcome(db.status.state)
       if (result != Retry) return result
       live()
       Thread.sleep(interval)
+      requested = System.nanoTime()
       claim = db.claim(leaseMs, maxAttempts)
     }
     val owner = claim.get
+    val lease = new LeaseMonitor(leaseMs, requested)
     val driver = new FutureTask[Unit](new Callable[Unit] {
       override def call(): Unit = start(owner)
     })
@@ -110,7 +113,7 @@ object KubernetesDriver {
     try {
       try {
         while (!finished(interval)) {
-          db.monitor(owner, leaseMs, limits) match {
+          lease.renew(db.monitor(owner, leaseMs, limits)) match {
             case Some(reason) =>
               System.err.println(s"HA REVOKED term=${owner.term} reason=$reason")
               return stop(Retry)

@@ -65,6 +65,34 @@ class IcebergSnapshotsTest {
       try {
         spark.sparkContext.setLogLevel("WARN")
         spark.sql("CREATE NAMESPACE lake.sales")
+        val output = "lake.sales.result"
+        spark.sql(s"CREATE TABLE $output (id BIGINT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
+        Seq(false, true).foreach { concurrent =>
+          val writes = new RunStore(url, "write-" + concurrent)
+          try {
+            writes.init("append")
+            val first = writes.claim(600000, 3).get
+            val sink = new IcebergAppend(spark, writes, first, output, "result", options)
+            val n = spark.table(output).count()
+            val decision = sink.stage(spark.range(0, 11, 1, 2).toDF())
+            assertEquals(n, spark.table(output).count())
+            assertThrows(classOf[IllegalArgumentException], () => writes.cancel())
+            if (concurrent) spark.sql(s"INSERT INTO $output VALUES (999)")
+            // Lose the driver after catalog commit but before the DB outcome.
+            val published = sink.promote(decision)
+            writes.retry(first)
+            assertTrue(writes.claim(600000, 1).isEmpty)
+            assertEquals("FAILED", writes.status.state)
+            assertThrows(classOf[IllegalArgumentException], () => writes.compact(0))
+            writes.reconcile()
+            val second = writes.claim(600000, 1).get
+            val next = new IcebergAppend(spark.newSession(), writes, second, output, "result", options)
+            next.publish(next.recover().get)
+            assertEquals(published, Codec.decode(writes.read("output/result").get, classOf[PublishedAppend]))
+            assertEquals(n + (if (concurrent) 12 else 11), spark.table(output).count())
+            assertThrows(classOf[Fenced], () => sink.publish(decision))
+          } finally writes.close()
+        }
         val create = "CREATE TABLE lake.sales.orders (id INT) USING iceberg"
         spark.sql(create)
         val catalog = spark.sessionState.catalogManager.catalog("lake").asInstanceOf[SparkCatalog]
@@ -75,7 +103,8 @@ class IcebergSnapshotsTest {
         val first = store.claim(600000, 3).get
         def query(session: SparkSession, owner: Owner, sql: String, step: String = "query"): Dataset[Row] = {
           val plan = IcebergSnapshots.bind(session.sessionState.sqlParser.parseQuery(sql),
-            session, store, owner, step, options)
+            session, store, owner, step, if (sql.contains("lake."))
+              options.updated("icebergTagRetentionSeconds", "3600") else options)
           val scans = plan.collect { case r: DataSourceV2Relation => r }
           assertTrue(scans.nonEmpty && scans.forall(IcebergSnapshots.isBound))
           Dataset.ofRows(session, plan)
@@ -91,6 +120,11 @@ class IcebergSnapshotsTest {
         assertFalse(spark.sparkContext.getConf.toDebugString.contains("fake-secret"))
         val key = "iceberg/" + Digest("lake.sales.orders")
         val pin = Codec.decode(store.read(key).get, classOf[IcebergPin])
+        val tag = "ha_read_" + Digest(store.status.application + "/lake.sales.orders")
+        assertEquals(original, table.refs().get(tag).snapshotId())
+        assertTrue(table.refs().get(tag).maxRefAgeMs() >= 3600000L)
+        val splits = IcebergSplits.digest(bound.queryExecution.toRdd.partitions)
+        assertTrue("Iceberg file task fingerprint", splits.isDefined)
         assertEquals(original, pin.snapshotId)
         assertEquals(table.uuid().toString, pin.uuid)
         spark.sql("INSERT INTO lake.sales.orders VALUES (22)")
@@ -100,6 +134,8 @@ class IcebergSnapshotsTest {
         store.retry(first)
         val retry = store.claim(600000, 3).get
         val replacement = spark.newSession()
+        assertEquals(splits, IcebergSplits.digest(query(replacement, retry, local)
+          .queryExecution.toRdd.partitions))
         assertEquals(List(Row(11)), query(replacement, retry, local).collect().toList)
         assertEquals(List(Row(11)), query(replacement, retry, rest, "rest").collect().toList)
         val join = "SELECT a.id FROM lake.sales.orders a JOIN lake.sales.orders b ON a.id=b.id"
@@ -122,7 +158,8 @@ class IcebergSnapshotsTest {
             () => query(replacement, retry, s"SELECT * FROM $source"))
         }
         table.updateSchema().renameColumn("id", "changed").commit()
-        assertThrows(classOf[IllegalArgumentException], () => query(replacement, retry, local))
+        assertEquals(List(Row(11)), query(replacement, retry, local).collect().toList)
+        table.manageSnapshots().removeTag(tag).commit()
         table.expireSnapshots().expireSnapshotId(original).cleanExpiredFiles(false).commit()
         assertThrows(classOf[IllegalStateException], () => query(replacement, retry, local))
         spark.sql("DROP TABLE lake.sales.orders")

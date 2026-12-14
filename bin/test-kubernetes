@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Crash an actual driver JVM under a disposable, single-node kind Job.
+
+Requires a dedicated kind-spark-ha-lab context, the two preloaded images and
+the pinned Celeborn distribution on that node. Only touches its own namespace.
+"""
+import base64
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import time
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1] / "deploy/kubernetes"
+CTX = "kind-spark-ha-lab"
+NS = "spark-ha-test-" + secrets.token_hex(4)
+IMAGE = "localhost/batch-ha:lab"
+if not os.environ.get("KUBECONFIG") or subprocess.check_output(
+        ["kubectl", "config", "current-context"], text=True).strip() != CTX:
+    raise SystemExit("Use a dedicated KUBECONFIG for kind-spark-ha-lab")
+
+
+def kube(*args, body=None, check=True):
+    p = subprocess.run(["kubectl", "--context", CTX, "-n", NS, *args], text=True,
+                       input=body, capture_output=True, timeout=40)
+    if check and p.returncode:
+        raise RuntimeError(p.stderr)
+    return p.stdout
+
+
+def create(obj):
+    kube("create", "-f", "-", body=json.dumps(obj))
+
+
+def secret(name, data):
+    create(dict(apiVersion="v1", kind="Secret", metadata=dict(name=name),
+                data={k: base64.b64encode(v).decode() for k, v in data.items()}))
+
+
+def pod_ip():
+    return dict(name="POD_IP", valueFrom=dict(fieldRef=dict(fieldPath="status.podIP")))
+
+
+def fixtures():
+    for doc in yaml.safe_load_all((ROOT / "rbac.yaml").read_text()):
+        if doc["kind"] == "Namespace":
+            doc["metadata"]["name"] = NS
+        else:
+            doc["metadata"]["namespace"] = NS
+        for subject in doc.get("subjects", []):
+            subject["namespace"] = NS
+        create(doc)
+    password = secrets.token_hex(32).encode()
+    secret("batch-ha-db-v1", {"password": password})
+    secret("batch-ha-keys-v1", {"spark": secrets.token_hex(32).encode(),
+                                "frame.key": secrets.token_bytes(32)})
+    key = dict(secretKeyRef=dict(name="batch-ha-db-v1", key="password"))
+    containers = [dict(name="postgres", image="docker.io/library/postgres:16-alpine",
+                       imagePullPolicy="Never",
+                       env=[dict(name="POSTGRES_PASSWORD", valueFrom=key),
+                            dict(name="POSTGRES_USER", value="batch_ha")])]
+    for role in ("master", "worker"):
+        files = f"/celeborn/{role}-jars/*"
+        main = f"org.apache.celeborn.service.deploy.{role}.{role.title()}"
+        script = f"""set -eu
+cat >/tmp/celeborn.conf <<CONF
+celeborn.master.host $POD_IP
+celeborn.master.port 9097
+celeborn.master.endpoints $POD_IP:9097
+celeborn.worker.host $POD_IP
+celeborn.worker.storage.dirs /tmp/disk:capacity=2g
+celeborn.worker.storage.disk.reserve.size 32m
+celeborn.worker.monitor.disk.enabled false
+CONF
+exec java -Xmx512m -XX:ActiveProcessorCount=2 @/opt/batch-ha/bin/java17.options -cp '{files}' {main} --properties-file /tmp/celeborn.conf"""
+        containers.append(dict(name=role, image=IMAGE, imagePullPolicy="Never",
+                               command=["bash", "-c", script], env=[pod_ip(),
+                                dict(name="CELEBORN_LOCAL_HOSTNAME", value="$(POD_IP)")],
+                               volumeMounts=[dict(name="dist", mountPath="/celeborn", readOnly=True)]))
+    create(dict(apiVersion="v1", kind="Pod", metadata=dict(name="services"),
+                spec=dict(containers=containers, volumes=[dict(name="dist",
+                    hostPath=dict(path="/opt/celeborn", type="Directory"))])))
+    kube("wait", "--for=condition=Ready", "pod/services", "--timeout=35s")
+    return kube("get", "pod/services", "-o", "jsonpath={.status.podIP}")
+
+
+def job(ip):
+    props = (Path(__file__).resolve().parents[1] / "examples/rollup.properties").read_text()
+    config = dict(line.split("=", 1) for line in props.splitlines() if line and not line.startswith("#"))
+    config.update({"mode": "production", "spark.master": "k8s://https://kubernetes.default.svc:443",
+                   "leaseSeconds": "20", "spark.celeborn.master.endpoints": ip + ":9097",
+                   "spark.kubernetes.container.image.pullPolicy": "Never", "sharedFileSystem": "true",
+                   "output": "/shared/" + NS, "spark.executor.instances": "1",
+                   "spark.executor.memory": "1g", "spark.executor.cores": "2",
+                   "spark.kubernetes.executor.volumes.hostPath.shared.options.path": "/tmp/ha-test",
+                   "spark.kubernetes.executor.volumes.hostPath.shared.mount.path": "/shared",
+                   "rangeConcurrency": "1", "asyncCheckpoint": "false"})
+    create(dict(apiVersion="v1", kind="ConfigMap", metadata=dict(name="rollup-001"),
+                data={"job.properties": "".join(f"{k}={v}\n" for k, v in config.items())}))
+    spec = yaml.safe_load((ROOT / "job.yaml").read_text())
+    spec["metadata"]["namespace"] = NS
+    pod = spec["spec"]["template"]["spec"]
+    pod["volumes"].append(dict(name="shared", hostPath=dict(path="/tmp/ha-test", type="Directory")))
+    driver = pod["containers"][0]
+    driver["volumeMounts"].append(dict(name="shared", mountPath="/shared"))
+    driver.update(image=IMAGE, imagePullPolicy="Never")
+    for env in driver["env"]:
+        if env["name"] == "HA_EXECUTOR_IMAGE":
+            env["value"] = IMAGE
+        if env["name"] == "HA_JDBC_URL":
+            env["value"] = f"jdbc:postgresql://{ip}:5432/batch_ha"
+    # Deliberate SIGKILL immediately after the first durable range. Leave the
+    # failed Pod object in the API to exercise replacement with a stale owner.
+    driver["command"] = ["bash", "-c", """
+/opt/batch-ha/deploy/kubernetes/entrypoint "$@" > /tmp/driver.log 2>&1 &
+pid=$!
+tail -n +1 -f /tmp/driver.log &
+while kill -0 "$pid" 2>/dev/null; do
+  if grep -q '^HA START term=1 ' /tmp/driver.log && grep -q '^HA SEALED ' /tmp/driver.log; then
+    echo HA_KILL_AFTER_SEAL
+    kill -9 "$pid"
+    break
+  fi
+  sleep 0.1
+done
+wait "$pid"
+result=$?
+cat /tmp/driver.log
+exit "$result"
+""", "ha"]
+    create(spec)
+
+
+def exercise_reaper(failed):
+    # Keep the failed Pod object. A Pending executor cannot notice RPC loss.
+    owner = dict(apiVersion="v1", kind="Pod", name=failed["metadata"]["name"],
+                 uid=failed["metadata"]["uid"], controller=True)
+    labels = {"app.kubernetes.io/name": "batch-ha", "app.kubernetes.io/component": "executor"}
+    for name in ("orphan", "unowned"):
+        create(dict(apiVersion="v1", kind="Pod", metadata=dict(name=name, labels=labels,
+                    ownerReferences=[owner] if name == "orphan" else []),
+                    spec=dict(nodeSelector={"reaper-fixture": NS}, restartPolicy="Never",
+                              containers=[dict(name="executor", image=IMAGE, imagePullPolicy="Never")])))
+    for doc in yaml.safe_load_all((ROOT / "reaper.yaml").read_text()):
+        doc["metadata"]["namespace"] = NS
+        for subject in doc.get("subjects", []):
+            subject["namespace"] = NS
+        if doc["kind"] == "CronJob":
+            doc["kind"] = "Job"
+            doc["spec"] = doc["spec"]["jobTemplate"]["spec"]
+            doc["spec"]["template"]["spec"]["containers"][0].update(image=IMAGE, imagePullPolicy="Never")
+        create(doc)
+    kube("wait", "--for=condition=complete", "job/batch-ha-reaper", "--timeout=35s")
+    assert "HA REAP executor=orphan" in kube("logs", "job/batch-ha-reaper")
+    assert not kube("get", "pod/orphan", "--ignore-not-found", "-o", "name").strip()
+    assert kube("get", "pod/unowned", "-o", "name").strip() == "pod/unowned"
+    print("Reaper removed only the Pending executor of the failed owner")
+
+
+def check():
+    deadline = time.monotonic() + 480
+    observed = {}
+    while time.monotonic() < deadline:
+        items = json.loads(kube("get", "pod", "-l", "job-name=rollup-001", "-o", "json"))["items"]
+        for p in items:
+            name = p["metadata"]["name"]
+            phase = p["status"]["phase"]
+            if observed.get(name) != phase:
+                observed[name] = phase
+                print(name, phase, flush=True)
+            if phase == "Succeeded":
+                logs = kube("logs", name)
+                assert "HA START term=2 " in logs and "HA HIT " in logs, logs[-3000:]
+                assert "HA COMMIT step=rollup term=2" in logs
+                assert any("HA_KILL_AFTER_SEAL" in kube("logs", other)
+                           for other in observed if other != name)
+                exercise_reaper(next(p for p in items if p["status"]["phase"] == "Failed"))
+                print("Kubernetes replacement reused a sealed range and published successfully")
+                return
+        if len(items) > 2:
+            raise RuntimeError("Unexpected additional retry")
+        time.sleep(3)
+    raise TimeoutError("Kubernetes recovery")
+
+
+if __name__ == "__main__":
+    print("Test namespace", NS, flush=True)
+    try:
+        job(fixtures())
+        check()
+    except Exception:
+        print(kube("get", "pods", "-o", "wide", check=False))
+        for pod in kube("get", "pods", "-l", "job-name=rollup-001", "-o", "name", check=False).splitlines():
+            print(kube("logs", pod, "--tail=80", check=False))
+        raise
+    else:
+        kube("delete", "namespace", NS, "--wait=false")

@@ -52,14 +52,20 @@ The example runs a deterministic SQL aggregation. To mount a separate SQL file, 
 
 ## Failure handling
 
-- A candidate initializes or verifies the durable request, waits for any prior owner and claims at most one term. Only the winner starts Spark. The downward API supplies the current Pod name, namespace and IP. Spark sets executor owner references to that Pod's UID. Normal shutdown removes executors. After a hard crash executors can remain until they notice the lost driver or Kubernetes deletes the owning Pod. Failed Pod objects can persist until the finished Job is collected.
-- The driver thread reports scheduler health and progress. A separate thread in the same JVM calls the transactional lease monitor at most five seconds apart under normal conditions. A deadline violation revokes the term before stopping the JVM. Database errors cause a retry and the next candidate waits for lease expiry. A whole-JVM stall stops updates to the liveness file. The kubelet terminates a stale container and the Job replaces the Pod. Startup allows about three minutes for classpath verification and database admission. Probe and node eviction delays, controller backoff, scheduling and image pulls all affect takeover time.
+- A candidate initializes or verifies the durable request, waits for any prior owner and claims at most one term. Only the winner starts Spark. The downward API supplies the current Pod name, namespace and IP. Spark sets executor owner references to that Pod's UID. Normal shutdown removes executors. After a hard crash the [executor reaper](../deploy/kubernetes/reaper.yaml) can reclaim executors while the owning Pod is still present. Failed Pod objects can persist until the finished Job is collected.
+- The driver thread reports scheduler health and progress. A separate thread in the same JVM calls the transactional lease monitor at most five seconds apart under normal conditions. A deadline violation revokes the term before stopping the JVM. Transient database errors retry within the monotonic renewal budget. Failure to confirm renewal before the safety margin stops the JVM and the next candidate waits for lease expiry. A whole-JVM stall stops updates to the liveness file. The kubelet terminates a stale container and the Job replaces the Pod. Startup allows about three minutes for classpath verification and database admission. Probe and node eviction delays, controller backoff, scheduling and image pulls all affect takeover time.
 - Exit 0 follows durable success, including rediscovery after a lost success response. Exit 20 signals `FAILED`, `CANCELLED` or `REPLAY_BLOCKED` and makes the Job fail immediately. Other failures consume Kubernetes retries. A replacement can finalize an exhausted attempt budget without launching Spark. Keep `backoffLimit` above `maxAttempts` with room for startup failures. If Kubernetes exhausts its own budget first, check the database before resubmission.
 - Collect logs from every driver Pod before the 24-hour Job TTL. Test with an expendable run by deleting the active Pod after a seal, then verify a new Pod and term, changed executor owner UID, retained-range hits, a single final output pointer and correct result rows. Separately test scheduler stalls, complete JVM freezes and database failover in staging.
 
+### Reclaiming stranded executors
+
+Set the reaper image in `deploy/kubernetes/reaper.yaml` to the same immutable release as the Job and apply the manifest in the dedicated namespace. The separate CronJob runs once a minute. Its identity can list, get and delete Pods in that namespace. Keep the namespace closed to other workloads. The reaper requires matching application and component labels, one Pod owner reference, an exact owner name and UID, and a terminal driver phase. Deletes use a resource version precondition. A live, unknown or replaced owner is left alone. Kubernetes garbage collection still handles deleted owners. Monitor failed or missed CronJobs and `HA REAP` logs.
+
+For retained-only production runs set `celebornRetentionSeconds` to the actual master timeout. Admission checks the sum of lease, launch, heartbeat, a 300-second Job backoff allowance and `podSchedulingSeconds`. The default scheduling allowance is 300 seconds. Repeated failures can exhaust even that budget. Use archive or hybrid if the outage length is uncertain.
+
 ## Inspect or intervene
 
-Use a short-lived administrative Pod with the original image and mounts. The following uses the edited Job file and removes driver probes and API credentials. Choose one action from `status`, `metrics`, `cancel`, `retry-read`, `allow-replay` or `gc`.
+Use a short-lived administrative Pod with the original image and mounts. The following uses the edited Job file and removes driver probes and API credentials. Choose one action from `status`, `metrics`, `cancel`, `retry-read`, `allow-replay`, `reconcile` or `gc`.
 
 ```bash
 action=status
@@ -78,3 +84,30 @@ kubectl -n batch-ha delete "$pod"
 ```
 
 Cancel through the database to fence publication. Deleting only a Pod triggers replacement. After repairing a quarantined seal, use `retry-read` to keep it, or authorize recomputation with `allow-replay`. These commands only update the database for Kubernetes requests. Submit a fresh Job with a different `metadata.name`, the **same** run ID in `args` and unchanged ConfigMap and image. Do this only with remaining attempt budget. Inspect the published paths and follow the [retention procedure](operations.md) before garbage collection.
+
+## Single-node failure drill
+
+[bin/test-kubernetes](../bin/test-kubernetes) requires a disposable single-node kind cluster, kubectl, Python 3 with PyYAML, and the pinned Celeborn distribution in `CELEBORN_HOME`. The following uses rootless Podman. Run it in a dedicated test environment. The script refuses any current context other than `kind-spark-ha-lab`. The hostPath and loopback fixtures are test-only.
+
+```bash
+set -eo pipefail
+export KIND_EXPERIMENTAL_PROVIDER=podman
+lab=$(mktemp -d)
+export KUBECONFIG="$lab/config"
+systemd-run --user --scope -p Delegate=yes kind create cluster --name spark-ha-lab \
+  --kubeconfig "$KUBECONFIG" --wait 120s
+node=spark-ha-lab-control-plane
+podman cp "$CELEBORN_HOME" "$node:/opt/celeborn"
+podman exec "$node" install -d -m 0750 -o 185 -g 185 /tmp/ha-test
+podman pull docker.io/library/postgres:16-alpine
+podman build -f "$release/deploy/kubernetes/Dockerfile" -t localhost/batch-ha:lab "$release"
+for image in docker.io/library/postgres:16-alpine localhost/batch-ha:lab; do
+  podman save "$image" | podman exec -i "$node" ctr -n k8s.io images import -
+done
+bin/test-kubernetes
+kind delete cluster --name spark-ha-lab
+```
+
+The test creates a fresh namespace, real Spark driver and executor Pods, PostgreSQL, and a Celeborn master and worker. It sends SIGKILL to the first driver JVM immediately after a seal, keeps its failed Pod, and verifies takeover, a seal hit and publication in term two. It then creates two Pending executor fixtures. The reaper must delete the one owned by the failed driver while leaving the unowned one. The namespace is deleted on success. Failed fixtures remain available for inspection on the disposable cluster.
+
+This test passed on Kubernetes v1.34.0 under kind. It exercises the control plane and real Pods on one physical host. Multi-node eviction, unavailable zones, network policies, cloud workload identity, remote durable volumes and a managed PostgreSQL failover still need qualification in the target environment.

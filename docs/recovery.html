@@ -40,7 +40,7 @@ svg {display:block;width:100%;height:32px;color:var(--dim)}
 </style>
 <main>
 <div class="row"><h1>Which maps run again?</h1>
-<label>Shuffle storage<select id="storage"><option value="archive">Archive</option><option value="celeborn">Celeborn</option></select></label></div>
+<label>Shuffle storage<select id="storage"><option value="archive">Archive</option><option value="celeborn">Celeborn</option><option value="hybrid">Hybrid</option></select></label></div>
 <p id="policy"></p>
 <div class="row"><label for="after"><strong>Driver fails after</strong></label><output id="count" for="after"></output></div>
 <input type="range" min="0" max="8" value="5" step="1" id="after" aria-label="Finished map tasks before the driver fails">
@@ -56,7 +56,7 @@ svg {display:block;width:100%;height:32px;color:var(--dim)}
 <div aria-live="polite">
 <div class="tallies" id="totals"></div><p id="summary"></p>
 </div>
-<small>One protected SQL exchange with eight stable file splits and four reducers. Each completed pair has a database seal. The final result is still unpublished. The example assumes the original input and a working Celeborn cluster are available for any new maps.</small>
+<small>One protected SQL exchange with eight stable file splits and four reducers. This serial example seals each completed pair. Parallel producers can seal out of order. The final result is still unpublished. The example assumes the original input and a working Celeborn cluster are available for any new maps.</small>
 </main>
 <script>
 const byId=id=>document.getElementById(id);
@@ -65,7 +65,8 @@ let permitted=false;
 function draw() {
   const n=Number(after.value),sealed=Math.floor(n/2);
   const retained=storage.value==="celeborn";
-  byId("policy").textContent=retained?
+  byId("policy").textContent=storage.value==="hybrid"?
+    "The producing term can read from workers. A replacement reads verified durable packs even if every worker is gone. Simulate loss of the first pack below.":retained?
     "The driver records worker locations and map winners. No checkpoint jobs run. Workers must keep the files until the replacement reads them.":
     "Executors verify and copy encrypted ranges to S3A, HDFS or shared POSIX storage before sealing. These copies survive the loss of Celeborn.";
   byId("problem").textContent=retained?"First range lost on all workers":"First archive is unreadable";

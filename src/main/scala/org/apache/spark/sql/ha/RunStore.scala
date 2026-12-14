@@ -20,12 +20,13 @@ case class Attempt(term: Long, started: Long, heartbeat: Long, progress: Long, e
 class Fenced extends IllegalStateException("Driver ownership expired or was revoked")
 
 /** One short transaction per decision. No Spark calls or network file reads under the row lock. */
-final class RunStore(url: String, val id: String, properties: Properties = new Properties) {
+final class RunStore(url: String, val id: String, properties: Properties = new Properties,
+    sharedPool: Option[javax.sql.DataSource] = None) {
   require(id.matches("[A-Za-z0-9_-]{1,100}"), "Invalid run ID")
   require(url.startsWith("jdbc:postgresql:") || url.startsWith("jdbc:h2:"))
   private val postgres = url.startsWith("jdbc:postgresql:")
 
-  private val pool = if (postgres) {
+  private val pool = if (postgres && sharedPool.isEmpty) {
     val c = new HikariConfig()
     c.setJdbcUrl(url)
     c.setDataSourceProperties(properties)
@@ -42,7 +43,9 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   def close(): Unit = pool.foreach(_.close())
 
   private def transaction[A](action: Connection => A): A = {
-    val db = pool.map(_.getConnection).getOrElse(DriverManager.getConnection(url, properties))
+    val db = sharedPool.orElse(pool).map(_.getConnection)
+      .getOrElse(DriverManager.getConnection(url, properties))
+    var error: Throwable = null
     try {
       db.setAutoCommit(false)
       if (postgres) {
@@ -53,16 +56,22 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       db.commit()
       result
     } catch {
-      case t: Throwable => db.rollback(); throw t
-    } finally db.close()
+      case t: Throwable =>
+        error = t
+        RunStore.preserve(t)(db.rollback())
+        throw t
+    } finally if (error == null) db.close() else RunStore.preserve(error)(db.close())
   }
 
   private def statement[A](db: Connection, sql: String, args: Seq[Any])(f: PreparedStatement => A): A = {
     val p = db.prepareStatement(sql)
+    var error: Throwable = null
     try {
       args.zipWithIndex.foreach { case (v, n) => p.setObject(n + 1, v) }
       f(p)
-    } finally p.close()
+    } catch {
+      case t: Throwable => error = t; throw t
+    } finally if (error == null) p.close() else RunStore.preserve(error)(p.close())
   }
   private def update(db: Connection, sql: String, args: Any*): Int =
     statement(db, sql, args)(_.executeUpdate())
@@ -90,6 +99,8 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       update(db, """create table if not exists ha_artifacts (
         run_id varchar(100) not null, item varchar(200) not null, payload text not null,
         digest varchar(64) not null, primary key(run_id,item))""")
+      if (postgres) update(db, """create index if not exists ha_artifact_prefix
+        on ha_artifacts (run_id, item varchar_pattern_ops)""")
       update(db, """create table if not exists ha_attempts (
         run_id varchar(100) not null, term bigint not null, started bigint not null,
         heartbeat bigint not null default 0, progress bigint not null default 0,
@@ -128,7 +139,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     val time = now(db)
     if (r.state == "READY" || (r.state == "RUNNING" && r.deadline <= time)) {
       if (r.state == "RUNNING") finish(db, r.term, "lease_expired")
-      if (r.term >= maxAttempts) {
+      if (r.term >= maxAttempts && !get(db, s"reconcile/${r.term}").contains(IcebergAppend.Intent)) {
         update(db, "update ha_runs set state='FAILED' where run_id=?", id)
         None
       } else {
@@ -171,9 +182,22 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
-  def retired(retentionMs: Long): String = transaction { db =>
+  def retired(retentionMs: Long): String = transaction(retired(_, retentionMs))
+
+  // Preserve the run tombstone, final attempt and published outputs so a duplicate
+  // submission cannot resurrect a collected run or replace its winning results.
+  def compact(retentionMs: Long): Unit = transaction { db =>
+    retired(db, retentionMs)
+    update(db, "delete from ha_artifacts where run_id=? and item not like 'output/%'", id)
+    update(db, "delete from ha_quarantine where run_id=?", id)
+    update(db, "delete from ha_attempts where run_id=? and term < ?", id, run(db, lock = false).term)
+  }
+
+  private def retired(db: Connection, retentionMs: Long): String = {
     val r = run(db, lock = true)
     require(Set("FAILED", "CANCELLED", "SUCCEEDED")(r.state), "Cannot clean a resumable run")
+    require(r.state == "SUCCEEDED" || get(db, IcebergAppend.Intent).isEmpty,
+      "Reconcile a pending Iceberg publication before GC")
     val all = attempts(db, None)
     require(all.forall(a => a.ended > 0 && now(db) - a.ended >= retentionMs),
       "Retention period has not elapsed")
@@ -215,8 +239,20 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   def retry(owner: Owner, reason: String = "driver_exit"): Unit =
     owned(owner)(release(_, owner.term, reason))
 
+  /** Authorize exactly one additional claim to finish an already elected append.
+    * The run id, immutable decision and term sequence cannot be changed. */
+  def reconcile(): Unit = transaction { db =>
+    val r = run(db, lock = true)
+    require(r.state == "FAILED" && get(db, IcebergAppend.Intent).isDefined,
+      "Only an exhausted run with a pending Iceberg publication can be reconciled")
+    insert(db, s"reconcile/${r.term}", IcebergAppend.Intent)
+    update(db, "update ha_runs set state='READY',deadline=0,owner='' where run_id=?", id)
+  }
+
   def cancel(): Unit = transaction { db =>
     val r = run(db, lock = true)
+    require(r.state == "SUCCEEDED" || get(db, IcebergAppend.Intent).isEmpty,
+      "An elected Iceberg append is irrevocable. Reconcile the original run")
     if (r.state == "RUNNING") finish(db, r.term, "cancelled")
     update(db, """update ha_runs set state='CANCELLED',deadline=0,owner='' where run_id=?
       and state in ('READY','RUNNING','REPLAY_BLOCKED')""", id)
@@ -253,7 +289,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   private def get(db: Connection, key: String): Option[String] =
     one(db, "select payload,digest from ha_artifacts where run_id=? and item=?", id, key) { rs =>
-      val value = rs.getString(1)
+      val value = RunStore.unpack(rs.getString(1))
       require(Digest(value) == rs.getString(2), s"Corrupt artifact $key")
       value
     }
@@ -275,7 +311,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   private def insert(db: Connection, key: String, value: String): Unit =
     get(db, key) match {
       case Some(previous) => require(previous == value, s"Conflicting value for $key")
-      case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, value, Digest(value))
+      case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, RunStore.pack(value), Digest(value))
     }
 
   def record(owner: Owner, key: String, value: String): Unit = owned(owner)(insert(_, key, value))
@@ -300,4 +336,31 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
     matches
   }
+}
+
+object RunStore {
+  private val prefix = "zstd:"
+  private[ha] def pack(value: String): String = {
+    if (value.length < 2048 && !value.startsWith(prefix)) return value
+    val bytes = value.getBytes(UTF_8)
+    require(bytes.length <= 256 * 1024 * 1024, "Artifact too large")
+    val encoded = java.util.Base64.getEncoder.encodeToString(
+      com.github.luben.zstd.Zstd.compress(bytes, 1))
+    val packed = s"$prefix${bytes.length}:$encoded"
+    if (packed.length < value.length || value.startsWith(prefix)) packed else value
+  }
+  private[ha] def unpack(value: String): String = {
+    if (!value.startsWith(prefix)) return value
+    val end = value.indexOf(':', prefix.length)
+    val length = value.substring(prefix.length, end).toInt
+    require(length > 0 && length <= 256 * 1024 * 1024)
+    val bytes = java.util.Base64.getDecoder.decode(value.substring(end + 1))
+    new String(com.github.luben.zstd.Zstd.decompress(bytes, length), UTF_8)
+  }
+
+  private[ha] def preserve(primary: Throwable)(cleanup: => Unit): Unit =
+    try cleanup catch {
+      case scala.util.control.NonFatal(other) if other ne primary => primary.addSuppressed(other)
+      case same: Throwable if same eq primary => ()
+    }
 }

@@ -1,0 +1,113 @@
+package org.apache.spark.sql.ha
+
+import java.nio.file.{Files, Paths}
+import java.util.{Properties, UUID}
+import java.util.concurrent.{Callable, CyclicBarrier, Executors, TimeUnit}
+import scala.collection.JavaConverters._
+
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.SparkSession
+
+/** Time planning through collect, including lease/store setup and manager shutdown.
+  * All modes consume the same files. There is no warm result or retained run reuse. */
+object OverheadBenchmark {
+  def main(args: Array[String]): Unit = {
+    val Array(mode, master, directory, count, warmups, repeats) = args
+    val stock = mode == "stock"
+    val rows = count.toLong
+    val extensions = (if (stock) "" else classOf[HAExtensions].getName + ",") +
+      "org.apache.comet.CometSparkSessionExtensions"
+    val conf = new SparkConf(false).setMaster("local[2]").setAppName("ha-benchmark-" + mode)
+      .set("spark.sql.extensions", extensions)
+      .set("spark.plugins", "org.apache.spark.CometPlugin")
+      .set("spark.shuffle.manager", "org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager")
+      .set("spark.celeborn.master.endpoints", "127.0.0.1:" + master)
+      .set("spark.celeborn.client.shuffle.compression.codec", "NONE")
+      .set("spark.celeborn.client.application.unregister.enabled", stock.toString)
+      .set("spark.comet.enabled", "true").set("spark.comet.exec.enabled", "true")
+      .set("spark.comet.nativeLoadRequired", "true")
+      .set("spark.comet.shuffle.mode", "native").set("spark.comet.shuffle.enabled", stock.toString)
+      .set("spark.memory.offHeap.enabled", "true").set("spark.memory.offHeap.size", "512m")
+      .set("spark.sql.shuffle.partitions", "8").set("spark.sql.files.maxPartitionBytes", "4194304")
+      .set("spark.sql.adaptive.localShuffleReader.enabled", "false").set("spark.ui.enabled", "false")
+      .set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", "false")
+      .set("spark.sql.warehouse.dir", directory + "/warehouse")
+    val spark = SparkSession.builder().config(conf).getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    val key = KeyRef.admit(sys.env("HA_KEY_FILE"))
+    val url = sys.env("HA_JDBC_URL")
+    val creds = new Properties
+    sys.env.get("HA_DB_USER").foreach { user =>
+      creds.setProperty("user", user)
+      creds.setProperty("password", Files.readString(Paths.get(sys.env("HA_DB_PASSWORD_FILE"))).trim)
+    }
+    val path = directory + "/input"
+    val sql = "SELECT k, sum(id), count(*) FROM bench GROUP BY k"
+    def measured(): Unit = {
+      val start = System.nanoTime()
+      val result = if (stock) {
+        val df = spark.sql(sql)
+        val out = df.collect()
+        val tree = df.queryExecution.executedPlan.treeString
+        require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
+        out
+      } else {
+        val db = new RunStore(url, UUID.randomUUID().toString, creds)
+        try {
+          db.init(Digest(sql))
+          val owner = db.claim(120000, 1).get
+          val remote = new DriverShuffle(db.status.application, owner.term, conf, key, mode == "celeborn")
+          try {
+            db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
+            RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
+              Map("shuffleStorage" -> mode), directory, required = true) { frame =>
+              val out = frame.collect()
+              db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
+              out
+            }
+          } finally remote.close()
+        } finally db.close()
+      }
+      val elapsed = (System.nanoTime() - start) / 1000000.0
+      require(result.length == 4096)
+      result.foreach { row =>
+        val k = row.getLong(0)
+        val n = (rows - 1 - k) / 4096 + 1
+        require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
+      }
+      println(f"BENCH $mode $elapsed%.3f")
+    }
+    try {
+      if (!Files.exists(Paths.get(path))) spark.range(0, rows, 1, 8)
+        .selectExpr("id", "id % 4096 AS k").write.parquet(path)
+      spark.read.parquet(path).createOrReplaceTempView("bench")
+      if (mode == "concurrent") {
+        val ops = new SqlOperations(spark, id => new RunStore(url, id, creds), key, directory,
+          "benchmark", Map("shuffleStorage" -> "hybrid", "rangeMaps" -> "2",
+            "input.bench" -> path, "requireProtection" -> "true"))
+        val handle = UUID.randomUUID()
+        val pool = Executors.newFixedThreadPool(2)
+        val barrier = new CyclicBarrier(2)
+        try { (0 to 1).map { i =>
+          pool.submit(new Callable[Unit] {
+            def call(): Unit = {
+              val id = OperationId("tenant" + i, "alice", handle)
+              barrier.await(30, TimeUnit.SECONDS)
+              val result = ops.execute(id, sql.replace("sum(id)", s"sum(id) + $i AS s") + " ORDER BY k DESC")
+              val records = result.pages.indices.flatMap(index => ops.rows(id, index))
+              require(records.map(_.getLong(0)) == (4095L to 0L by -1L))
+              require(records.map(_.getLong(1)).sum == rows * (rows - 1) / 2 + 4096 * i)
+            }
+          })
+        }.foreach(_.get(180, TimeUnit.SECONDS)) } finally pool.shutdownNow()
+        val broadcast = OperationId("tenant0", "alice", UUID.randomUUID())
+        val result = ops.execute(broadcast,
+          "SELECT /*+ BROADCAST(b) */ count(*) AS n FROM bench a " +
+          "JOIN (SELECT k FROM bench WHERE id < 3) b ON a.k = b.k")
+        require(result.rows == 1 && ops.rows(broadcast, 0).head.getLong(0) ==
+          3L * (rows / 4096) + math.min(3L, rows % 4096))
+        println("CONCURRENT PASSED")
+      } else (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())
+    } finally spark.stop()
+  }
+}

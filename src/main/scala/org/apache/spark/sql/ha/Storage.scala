@@ -21,7 +21,7 @@ private[ha] object Storage {
       else require(Set("file", "hdfs")(scheme), "Parquet requires HDFS or POSIX rename semantics")
       s"$scheme://${Option(uri.getAuthority).getOrElse("")}${uri.getPath.stripSuffix("/")}/"
     }
-    val destinations = Seq(normalize(output), normalize(checkpoints, checkpoint = true))
+    val destinations = Seq(normalize(output, checkpoint = true), normalize(checkpoints, checkpoint = true))
     require(destinations.distinct.size == 2)
     inputs.map(normalize(_)).foreach { source =>
       require(!destinations.exists(d => source.startsWith(d) || d.startsWith(source)),
@@ -47,10 +47,11 @@ private[ha] object Storage {
     path.getFileSystem(conf)
   }
 
-  private def checkLength(fs: FileSystem, path: Path, length: Long): Unit = {
+  private def checkLength(fs: FileSystem, path: Path, length: Long): org.apache.hadoop.fs.FileStatus = {
     val status = fs.getFileStatus(path)
     if (!status.isFile || status.getLen != length)
       throw new IOException(s"Checkpoint size mismatch at $path, expected $length bytes")
+    status
   }
 
   def writeFile(conf: Configuration, path: Path)(write: FSDataOutputStream => Unit): Long = {
@@ -77,8 +78,8 @@ private[ha] object Storage {
       sha256: String): InputStream = {
     require(0L <= start && start <= end && end <= length, "Invalid checkpoint bounds")
     val fs = checkpointFs(conf, path)
-    checkLength(fs, path, length)
-    val input = fs.open(path)
+    val status = checkLength(fs, path, length)
+    val input = fs.openFile(path).withFileStatus(status).build().get()
     try {
       input.seek(start)
       new Slice(input, end - start, sha256)
@@ -87,10 +88,48 @@ private[ha] object Storage {
     }
   }
 
+  private case class PackKey(fs: FileSystem, path: Path, length: Long, stage: Int, attempt: Int)
+  private val packStatuses = com.google.common.cache.CacheBuilder.newBuilder()
+    .maximumSize(4096).expireAfterWrite(60, java.util.concurrent.TimeUnit.SECONDS)
+    .build[PackKey, org.apache.hadoop.fs.FileStatus]()
+
+  // An immutable UUID pack can be shared by many reducer tasks. Collapse
+  // concurrent HEADs on this executor within one stage attempt. A task retry
+  // revalidates against storage. A cached status never replaces a slice digest.
+  private[ha] def packStatus(fs: FileSystem, path: Path, length: Long, stage: Int,
+      attempt: Int, retry: Boolean): org.apache.hadoop.fs.FileStatus = {
+    if (path.toUri.getScheme != "s3a" || retry) return checkLength(fs, path, length)
+    val key = PackKey(fs, path, length, stage, attempt)
+    try packStatuses.get(key, () => checkLength(fs, path, length))
+    catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
+  }
+
+  /** A task consumes adjacent slices from the same pack in order. Preserve
+    * the open stream across reducer boundaries and verify each digest separately. */
+  final class PackCursor(conf: Configuration, ctx: org.apache.spark.TaskContext) {
+    private var current: Pack = _
+    private var in: org.apache.hadoop.fs.FSDataInputStream = _
+    ctx.addTaskCompletionListener[Unit](_ => if (in != null) in.close())
+    def open(pack: Pack, i: Int): InputStream = {
+      if (current ne pack) {
+        if (in != null) in.close()
+        val path = new Path(pack.file)
+        val fs = checkpointFs(conf, path)
+        val status = packStatus(fs, path, pack.offsets.last, ctx.stageId(),
+          ctx.stageAttemptNumber(), ctx.attemptNumber() > 0)
+        in = fs.openFile(path).withFileStatus(status).build().get()
+        current = pack
+      }
+      val start = pack.offsets(i)
+      if (start != in.getPos) in.seek(start)
+      new Slice(in, pack.offsets(i + 1) - start, pack.digest(i), closeInput = false)
+    }
+  }
+
   /** Hash the exact range, including skipped bytes. Successful readers must drain it.
     * Cancellation may close early without fetching the rest of a large object.
     */
-  final class Slice(input: InputStream, private var left: Long, sha256: String) extends InputStream {
+  final class Slice(input: InputStream, private var left: Long, sha256: String, closeInput: Boolean = true) extends InputStream {
     require(left >= 0 && sha256.matches("[0-9a-f]{64}"))
     private val digest = MessageDigest.getInstance("SHA-256")
     private def verify(): Unit = {
@@ -118,7 +157,7 @@ private[ha] object Storage {
       verify()
       n
     }
-    override def close(): Unit = input.close()
+    override def close(): Unit = if (closeInput) input.close()
   }
 
   /** Hash a sorted set of fixed-size entry digests. No data pages are read on restart.
@@ -126,7 +165,7 @@ private[ha] object Storage {
     */
   def manifest(path: String, conf: Configuration): String = {
     val root = new Path(path)
-    requireFileOrHdfs(conf, root)
+    if (root.toUri.getScheme != "s3a") requireFileOrHdfs(conf, root)
     val files = root.getFileSystem(conf).listFiles(root, true)
     val entries = new java.util.ArrayList[Array[Byte]]()
     val hash = MessageDigest.getInstance("SHA-256")
@@ -148,6 +187,25 @@ private[ha] object Storage {
       .setAll(batch.options.filter(_._1.startsWith("spark.hadoop.")))
     val conf = SparkHadoopUtil.get.newConfiguration(storage)
     cleanRun(conf, batch.checkpoints, run)
+    val terms = batch.db.history.map(_.term)
+    if (batch.icebergOutput.isEmpty) batch.steps.foreach { step =>
+      val winner = batch.db.read(s"output/$step").map(Codec.decode(_, classOf[Output]).path)
+      terms.foreach { term =>
+        batch.db.read(s"write/$step/$term").foreach { data =>
+          val out = Codec.decode(data, classOf[Output])
+          require(out.path == s"${batch.root}/$run/$step/$term" && out.term == term)
+          if (!winner.contains(out.path)) {
+            val path = new Path(out.path)
+            val fs = checkpointFs(conf, path)
+            if (fs.exists(path)) {
+              require(!fs.getFileLinkStatus(path).isSymlink, "Unsafe output directory")
+              require(fs.delete(path, true) || !fs.exists(path), "Failed to remove abandoned output")
+            }
+          }
+        }
+      }
+    }
+    batch.db.compact(batch.retention)
     println(s"HA CLEANED run=$run")
   }
 
@@ -172,7 +230,8 @@ private[ha] object Storage {
   */
 private[ha] final class OutputJournal(store: RunStore, owner: Owner, step: String, base: String,
     conf: Configuration, last: Boolean) {
-  Storage.requireFileOrHdfs(conf, new Path(base))
+  private val s3 = new Path(base).toUri.getScheme == "s3a"
+  if (!s3) Storage.requireFileOrHdfs(conf, new Path(base))
   private def key(term: Long) = s"write/$step/$term"
   private def path(term: Long) = s"$base/$step/$term"
 
@@ -185,7 +244,15 @@ private[ha] final class OutputJournal(store: RunStore, owner: Owner, step: Strin
   private def committed(output: Output): Boolean = {
     val success = new Path(output.path, "_SUCCESS")
     val fs = success.getFileSystem(conf)
-    fs.exists(success) && fs.getFileStatus(success).isFile
+    if (!fs.exists(success) || !fs.getFileStatus(success).isFile) false
+    else if (!s3) true
+    else {
+      val marker = org.apache.hadoop.fs.s3a.commit.files.SuccessData.load(fs, success)
+      marker.validate()
+      require(marker.getCommitter.toLowerCase(java.util.Locale.ROOT).contains("magic"),
+        "Expected an S3A magic commit marker")
+      true
+    }
   }
 
   def adopt(): Option[Output] =

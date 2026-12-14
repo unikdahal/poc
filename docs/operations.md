@@ -17,17 +17,27 @@ The [Kubernetes example](../deploy/kubernetes/job.properties) uses HDFS. Provide
 
 | Setting | Default | Operator guidance |
 | --- | --- | --- |
-| `mode` | `production` | Requires PostgreSQL, a mounted Spark secret, authenticated encrypted Spark networking, and HDFS or an explicitly shared filesystem. `local` is for development. |
+| `mode` | `production` | Requires PostgreSQL, a mounted Spark secret, authenticated encrypted Spark networking, and HDFS, S3A or an explicitly shared filesystem. `local` is for development. |
 | `sql`, `sqlFile` | one query | Supply SQL text or an absolute UTF-8 file on every driver. The published output is `result`. |
 | `steps`, `sql.<step>` | optional | Ordered comma-separated identifiers and one query each. Use lowercase names starting with a letter, up to 64 characters. |
 | `input.<alias>` | optional | Absolute immutable Parquet snapshot. Earlier steps are registered automatically. No globs. |
-| `output` | required | Shared tree for immutable Parquet writer directories, outside inputs. |
-| `shuffleStorage` | `archive` | Use `celeborn` to skip durable pack writes and rely on retained worker files. See [retention](architecture.md#cross-application-celeborn-reads). |
+| `output` | required for Parquet | HDFS, shared POSIX or S3A prefix outside inputs. |
+| `icebergOutput` | unset | One qualified WAP-enabled table and one SELECT. Supply an explicit checkpoint root when omitting `output`. |
+| `icebergTagRetentionSeconds` | unset | Create or extend per-run read tags for 60 seconds to 365 days. Requires catalog write permission. |
+| `shuffleStorage` | `archive` | Use `hybrid` for both worker and archive descriptors. Use `celeborn` to skip durable pack writes and rely on retained worker files. See [retention](architecture.md#cross-application-celeborn-reads). |
 | `celebornRetentionSeconds` | required for production retained mode | Actual master application timeout. Budget for the entire gap between driver heartbeats. |
 | `checkpointRoot` | `<output>/_checkpoints` | Prefer a separate directory with its own storage policy, replication and monitoring. |
 | `requireProtection` | empty | Set true for a single query or list comma-separated steps whose initial plan must have a protected exchange on every source path. Use this on expensive steps. |
 | `strict` | `true` | Check protected root identity and pause on recognized retained or archive read failure. Conservative operator intervention is the default. |
 | `rangeMaps` | `256` | Maximum maps per stable file range. Set 0 to disable splitting. Other exchanges form one generation. |
+| `rangeConcurrency` | `2` | Maximum concurrent producer jobs per query, 1–16. |
+| `archiveConcurrency` | `1` | Maximum concurrent archive jobs per query, 1–16. |
+| `asyncCheckpoint` | `true` | Admit extra ranges while the archive slots are busy. For fully serial execution also set `rangeConcurrency=1`. |
+| `adaptiveRanges` | `false` | Size the first layout from cluster parallelism, bounded by `rangeMaps`. Persist the choice for partial takeover. |
+| `checkpointMinMiB` | `0` | Skip exchanges with a smaller known logical input estimate. Required coverage overrides the estimate. |
+| `spark.ha.rowBufferBytes` | `64m` | Per-task buffered row payload budget, 128 KiB to 1 GiB. Allow additional memory for encoding and large rows. |
+| `spark.speculation` | `false` | Opt in to Spark attempt authorization before mapper commit. Winner disagreement fails the generation. |
+| `podSchedulingSeconds` | `300` | Added to a 300-second Job retry allowance in the production retained-mode timeout check. |
 | `checkpointPackMiB` | `128` | Target plaintext size per pack, between 1 and 4096 MiB. A reducer is never split across packs. |
 | `maxAttempts` | `3` | Total driver terms, including launch failures and takeovers. Use 1–100. Resume commands need remaining budget. |
 | `leaseSeconds` | `30` | Production minimum 20 seconds. Allow for database latency and GC pauses. The Pod monitor checks at one quarter of the lease interval, capped at five seconds. |
@@ -98,7 +108,11 @@ Choose the command matching the authorized operational decision.
 
 Run one of the two resume commands, never both. On Kubernetes each command updates only the database. [Start a new Job for the same run](kubernetes.md) after the command succeeds. A blocked run cannot be cleaned. Cancel through the database before removing the Job when the intent is permanent cancellation. Stopping only the current driver can trigger takeover.
 
-The `gc` command checks terminal state, attempt end times and the stable random namespace. It only removes `<checkpointRoot>/<run namespace>`, including abandoned packs. It does not remove metadata, Parquet results or abandoned private Parquet writes. After ensuring all writers have stopped, use the authoritative output pointers to exclude every published path before applying a separate retention policy to orphans. Never delete a term directory just because a newer term succeeded. An older writer can be the published winner.
+The `gc` command checks terminal state, attempt end times and the stable random namespace. After all writers have stopped it removes `<checkpointRoot>/<run namespace>`, including abandoned packs. It deletes only losing Parquet directories whose recorded writer intents match the exact namespace, step and term. It compacts the artifacts, quarantine and attempt history in PostgreSQL. The tombstone, winning output pointers and final attempt survive. Archive metrics before collecting the run. An unresolved Iceberg intent blocks cancellation and GC. Use `bin/ha reconcile RUN_ID JOB.properties` for an exhausted pending publication. Never delete a term directory just because a newer term succeeded. An older writer can be the published winner.
+
+The database monitor retries transient connection, failover, serialization and timeout errors with delays from 100 ms to 1 second. Only a confirmed renewal moves the monotonic deadline. The safety margin is 20% of a lease, capped at five seconds. Ownership loss and non-transient errors take effect immediately. Investigate `HA MONITOR_RETRY` separately from scheduler heartbeat loss.
+
+Use `spark.celeborn.auth.enabled=true` with an authentication-enabled Celeborn master and workers for archive or hybrid. Configure the internal port and internal master endpoints on the server side. Keep the internal ports restricted to Celeborn services. Retained-only mode cannot transfer a client secret across managers in the pinned release and rejects this setting. The run store fences accepted decisions. It cannot revoke credentials inside a worker.
 
 ## Rollout checks
 

@@ -28,6 +28,15 @@ class FramesTest {
     assertThrows(classOf[IllegalArgumentException], () => rows.next())
   }
 
+  @Test def wideRowsSurviveTheOldFrameBoundary(): Unit = {
+    val size = 17 * 1024 * 1024
+    val b = ByteBuffer.allocate(16 + 4 + size + 32)
+    b.putInt(b.capacity()).putInt(0).putInt(0).putInt(1).putInt(size)
+    b.order(ByteOrder.nativeOrder()).putLong(0).putLong(42)
+    val proof = CelebornIO.sign(b.array())
+    assertEquals(List(42L), read(b.array(), proof))
+  }
+
   @Test def authenticateOpaqueNativeBlocksBeforeDecode(): Unit = {
     val block = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
       .putLong(16).putLong(1).putLong(42).array()

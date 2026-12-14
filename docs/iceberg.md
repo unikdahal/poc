@@ -1,4 +1,4 @@
-# Recovering Iceberg reads through Apache Polaris
+# Iceberg snapshot reads and recoverable appends through Apache Polaris
 
 Use a qualified Iceberg table in an ordinary batch query. A driver records the numeric snapshot ID before Spark plans the scan. If a writer appends rows while the driver is down, the replacement reads the original snapshot. Start a new run ID to pick up new data.
 
@@ -32,13 +32,13 @@ The warehouse is the Polaris catalog name. The last two lines assume an S3 wareh
 
 A replacement loads fresh catalog metadata, checks the original UUID and finds the recorded snapshot by ID. Spark plans a DataSource V2 scan on that exact table object and snapshot. Aliases, self-joins and qualified columns work without registering temporary views. Each named step referencing the same qualified name reuses its run-wide pin. Different tables are admitted independently on first use. There is no atomic cross-table snapshot. Completed output adoption and already published steps can bypass planning entirely.
 
-**Preserve the original snapshots and files for the entire recovery window.** Pinning records a decision in the run database. It does not create catalog tags or modify Iceberg's expiration policy. Keep data, manifests, delete files and metadata immutable. Preserve the run database and its artifacts together. Clearing shuffle checkpoints cannot restore an expired snapshot.
+**Preserve the original snapshots and files for the entire recovery window.** The default records the pin in PostgreSQL. With `icebergTagRetentionSeconds=86400`, the driver also creates a deterministic `ha_read_` tag per run and table. It sets the maximum reference age to the age of the pinned snapshot plus the requested window. A retry can extend the same tag. A conflicting reference fails admission. Grant the service permission to manage tags and run Iceberg snapshot expiration according to your maintenance policy. Set a window covering the longest job and subsequent outage. Keep data, manifests, delete files and metadata immutable. Preserve the run database and its artifacts together. Clearing shuffle checkpoints cannot restore an expired snapshot.
 
-Recovery stops on a missing admitted pin, missing snapshot, replacement table, inaccessible catalog or schema mismatch. The current schema ID must match the snapshot's schema ID, including on first admission. A metadata-only schema edit can therefore block a new run until a data commit uses that schema. Restore the required metadata and files before retrying, or submit a new run against a deliberately chosen current snapshot. An older pin is never advanced automatically.
+Recovery stops on a missing admitted pin, missing snapshot, replacement table, inaccessible catalog or schema mismatch. The reader resolves `snapshot.schemaId` through the table's schema history. A later rename can coexist with replay of the original columns. Removing the historical schema blocks recovery. Restore the required metadata and files before retrying, or submit a new run against a deliberately chosen current snapshot. An older pin is never advanced automatically.
 
 ## Supported queries and local verification
 
-Use three simple identifier components, `catalog.namespace.table`, with the exact catalog spelling from the job. Only base tables with a UUID, committed snapshot, schema ID and manifest list are eligible. Tables without a first commit, metadata tables, branches and tags, explicit time travel, dynamic identifiers, nested subqueries and writes are outside this read path. The normal deterministic batch query checks still apply. Results use the runner's Parquet publication protocol.
+Use three simple identifier components, `catalog.namespace.table`, with the exact catalog spelling from the job. Only base tables with a UUID, committed snapshot, schema ID and manifest list are eligible. Tables without a first commit, metadata tables, branches and tags, explicit time travel, and dynamic identifiers are outside this read path. Nested queries use the same admission rules. The normal deterministic batch query checks still apply. For partial recovery the planner fingerprints the ordered file task groups. An unrecognized task representation uses a whole exchange.
 
 Run `mvn -B -Dtest=IcebergSnapshotsTest test` with JDK 17. The [test](../src/test/scala/org/apache/spark/sql/ha/IcebergSnapshotsTest.scala) writes real Iceberg files through a temporary HadoopCatalog, then exercises Iceberg's REST client against a loopback OAuth and catalog fixture serving that metadata. It changes the current snapshot, transfers ownership, opens a fresh Spark session and checks the returned rows. It also exercises fencing, missing records, expiration, schema changes and table recreation. The test uses generated local fixtures and requires no live credentials. It does not validate a deployed Polaris service, TLS or S3 credential vending.
 
@@ -50,8 +50,45 @@ spark.sql.catalog.lake.type=hadoop
 spark.sql.catalog.lake.warehouse=file:///tmp/iceberg-warehouse
 ```
 
+## Recovering an append
+
+Use a single deterministic SELECT, a pre-existing Iceberg table with `write.wap.enabled=true`, a dedicated session without another WAP ID or branch and a writable catalog identity. The query must match the target schema by name. Supply an explicit checkpoint root when omitting Parquet output. For example, after setting the catalog and engine properties above, add the following settings.
+
+```properties
+sql=SELECT account_id, SUM(amount) AS total FROM polaris.sales.events GROUP BY account_id
+icebergOutput=polaris.sales.daily_totals
+checkpointRoot=s3a://ha-store/sales-checkpoints
+icebergTagRetentionSeconds=86400
+shuffleStorage=archive
+```
+
+[IcebergAppend](../src/main/scala/org/apache/spark/sql/ha/IcebergAppend.scala) pins the destination UUID, binds the checked table to Spark's by-name append and stages with a run-specific write-audit-publish (WAP) identifier. No main-branch rows are visible at this point. If the driver dies, a replacement can adopt an existing stage before reading the original inputs.
+
+```mermaid
+sequenceDiagram
+    participant A as Driver A
+    participant DB as PostgreSQL
+    participant I as Iceberg catalog
+    participant B as Driver B
+    A->>DB: Bind target UUID
+    A->>I: Stage append under run WAP ID
+    A->>DB: Elect one staged snapshot under lease
+    A->>I: Cherry-pick and create result tag in one transaction
+    Note over A,I: Driver disappears before publishing the database result
+    B->>DB: Claim replacement term and read immutable election
+    B->>I: Resolve result tag and verify WAP ID and table UUID
+    I-->>B: Original committed snapshot
+    B->>DB: Publish snapshot and finish run
+```
+
+The election is the point of no cancellation. Only that snapshot may be promoted. Iceberg's transaction cherry-picks the staged append onto the current main branch and creates the deterministic `ha_write_` tag at the resulting snapshot. A competing writer's append can stay visible. Recovery verifies the tag and either the staged or the published WAP ID. If the catalog response was lost, retry the same run. Never change the run ID to resolve an uncertain commit. A fresh ID represents a second append.
+
+Keep staged snapshots, result tags, table metadata and files through reconciliation. Protect tags against external mutation, branch rewinds, independent publication of HA stages and automatic expiry. Catalog privileges must include append, snapshot management and tag creation. Unreferenced staged attempts may be expired only after the run has a known outcome and every old writer has stopped. The runner does not expire Iceberg data. In the event of missing or conflicting evidence stop and restore the original metadata. The guarantee covers one append under these retention and catalog assumptions. Multi-table transactions, arbitrary SQL writes, MERGE, overwrite and upstream side effects are outside this protocol.
+
+After the term limit, an unresolved election prevents GC. `bin/ha reconcile RUN_ID JOB.properties` grants one additional claim for the elected append only. In Kubernetes, submit a new Job for the same run after this administrative command. A replacement with a saved election can finish without reopening the source files.
+
 ## Verify with a real Polaris server
 
 After `mvn package`, run `bin/test-polaris` on Linux with rootless Podman and JDK 17. The [test harness](../bin/test-polaris) starts a digest-pinned Polaris 1.7.0 integration server on loopback. A disposable in-memory catalog and a temporary shared file warehouse let the client read real metadata and Parquet data. Keep this test-only profile isolated from production.
 
-[PolarisRecoveryIT](../src/test/scala/org/apache/spark/sql/ha/PolarisRecoveryIT.scala) creates a table, pins a query with a CTE and appends a row after releasing the first owner. A new Spark session sees a current sum of 42 and a recovered sum of 11 from the original snapshot. This exercises OAuth and REST metadata resolution. Test delegated object-store credentials against your own production configuration.
+[PolarisRecoveryIT](../src/test/scala/org/apache/spark/sql/ha/PolarisRecoveryIT.scala) creates a table, pins a query with a CTE and appends a row after releasing the first owner. A new Spark session sees a current sum of 42 and a recovered sum of 11 from the original snapshot. The test also creates a read tag, stages an append, inserts a competing row, commits the WAP transaction, transfers the lease before database acknowledgement and checks the exact final row count. This exercises OAuth and REST metadata resolution. Test delegated object-store credentials against your own production configuration.

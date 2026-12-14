@@ -1,0 +1,99 @@
+package org.apache.spark.sql.ha
+
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import scala.util.control.NonFatal
+
+import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.CTESubstitution
+import org.apache.spark.sql.execution.SQLExecution
+
+/** An opaque capability travels with Spark's execution properties into AQE. The
+  * plan captures the capability at planning time. Never infer ownership from
+  * the latest query, a shared thread, a Spark job name or a tenant-supplied ID. */
+private[ha] object QueryScopes {
+  private val property = "spark.ha.execution.scope"
+  private val live = new ConcurrentHashMap[String, (SparkSession, Recovery)]()
+
+  def current(spark: SparkSession): Option[(String, Recovery)] =
+    Option(spark.sparkContext.getLocalProperty(property)).flatMap { token =>
+      Option(live.get(token)).collect { case (session, recovery) if session eq spark =>
+        token -> recovery
+      }
+    }
+
+  def resolve(token: String): Recovery = Option(live.get(token)).map(_._2)
+    .getOrElse(throw new IllegalStateException("Recovery scope closed before execution"))
+
+  def within[A](spark: SparkSession, recovery: Recovery)(body: => A): A = {
+    val token = UUID.randomUUID().toString
+    val sc = spark.sparkContext
+    val previous = sc.getLocalProperty(property)
+    require(live.putIfAbsent(token, spark -> recovery) == null)
+    sc.setLocalProperty(property, token)
+    try spark.withActive(body)
+    finally {
+      sc.setLocalProperty(property, previous)
+      live.remove(token)
+      recovery.close()
+    }
+  }
+}
+
+/** Synchronous execution boundary for the batch runner and long-lived SQL engines.
+  * Materialize inside consume. Returning a lazy Dataset would outlive its lease. */
+object RecoverySQL {
+  def install(extensions: org.apache.spark.sql.SparkSessionExtensions): Unit = {
+    extensions.injectQueryStagePrepRule(s => new Protect(s))
+    extensions.injectColumnar(s => new org.apache.spark.sql.execution.ColumnarRule {
+      override def preColumnarTransitions = new Protect(s)
+    })
+  }
+
+  private[ha] def execute[A](spark: SparkSession, query: String, step: String,
+      inputs: Set[String], shuffle: DriverShuffle, db: RunStore, owner: Owner,
+      options: Map[String, String], checkpointRoot: String, required: Boolean)
+      (consume: DataFrame => A): A = spark.withActive {
+    val parser = spark.sessionState.sqlParser
+    parser.parsePlan(query)
+    val parsed = CTESubstitution(parser.parseQuery(query))
+    val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)
+    Driver.validateInputs(bound, inputs)
+    val data = Dataset.ofRows(spark, bound)
+    Driver.checkDeterminism(data.queryExecution.analyzed)
+    val policy = RecoveryPolicy(options)
+    val recovery = new Recovery(step, shuffle, db, owner, policy,
+      s"$checkpointRoot/${shuffle.run}", required)
+    QueryScopes.within(spark, recovery) {
+      try {
+        val plan = data.queryExecution.executedPlan
+        recovery.pinRoots(plan, required)
+        if (options.get("mode").contains("local")) println(s"HA PLAN step=$step\n${plan.treeString}")
+        SQLExecution.withNewExecutionId(data.queryExecution, Some(s"ha-$step")) {
+          // Bind consumers to this exact physical plan. A second optimization
+          // by DataFrameWriter or a fetch limit must not change the admitted roots.
+          consume(spark.internalCreateDataFrame(data.queryExecution.toRdd, data.schema))
+        }
+      } catch {
+        case NonFatal(e) => RunStore.preserve(e)(recovery.invalidate(e)); throw e
+      }
+    }
+  }
+}
+
+private[ha] final case class RecoveryPolicy(options: Map[String, String]) {
+  private def number(name: String, default: Int, min: Int, max: Int): Int = {
+    val n = options.get(name).fold(default)(_.toInt)
+    require(n >= min && n <= max, s"Invalid $name")
+    n
+  }
+  val strict = options.getOrElse("strict", "true").toBoolean
+  val width = number("rangeMaps", 256, 0, Int.MaxValue)
+  val adaptive = options.getOrElse("adaptiveRanges", "false").toBoolean
+  val concurrency = number("rangeConcurrency", 2, 1, 16)
+  val archives = number("archiveConcurrency", 1, 1, 16)
+  val async = options.getOrElse("asyncCheckpoint", "true").toBoolean
+  val packBytes = number("checkpointPackMiB", 128, 1, 4096) * 1024L * 1024
+  val minBytes = number("checkpointMinMiB", 0, 0, Int.MaxValue) * 1024L * 1024
+  val hybrid = options.get("shuffleStorage").contains("hybrid")
+}

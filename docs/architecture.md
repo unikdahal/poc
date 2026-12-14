@@ -4,7 +4,7 @@ The unit of ownership is a **run**. The unit of publication is a **query**. A si
 
 For example, consider eight Parquet file partitions, four hash reducers and `rangeMaps=2`. After two ranges seal, a driver failure costs at most the unsealed work in this producer and any unfinished work downstream. A new Spark application reads the first four maps from retained Celeborn files or an archive, runs the other four, then feeds all four ranges to the same four logical reducers. Once a downstream exchange seals, its parents can disappear and a replacement can skip the entire joined subtree.
 
-[Design](../DESIGN.md) describes the guarantees. [Kubernetes](kubernetes.md) covers deployment. [Operations](operations.md) covers diagnosis, restore and cleanup. [Open the interactive recovery example](recovery.html) locally to change the failure point.
+[Design](../DESIGN.md) describes the guarantees. [Kubernetes](kubernetes.md) covers deployment. [SQL engines](sql.md) covers embedding the extension, Kyuubi and Flight SQL. [Operations](operations.md) covers diagnosis, restore and cleanup. [Open the interactive recovery example](recovery.html) locally to change the failure point.
 
 1. [Processes and fault domains](#1-processes-and-fault-domains)
 2. [Ownership, detection and fencing](#2-ownership-detection-and-fencing)
@@ -33,7 +33,7 @@ flowchart TB
   C["Celeborn master and workers<br/>live encrypted shuffle"]
   F[("Immutable inputs<br/>Parquet and Iceberg snapshots")]
   R[("S3A, HDFS or POSIX<br/>encrypted checkpoint packs")]
-  O[("Shared output storage<br/>Parquet by writer term")]
+  O[("Published results<br/>Parquet, Iceberg or Arrow")]
   B <-->|"observe and claim"| DB
   A -->|"launch Pod"| D
   D <-->|"claim, renew and fenced transactions"| DB
@@ -67,14 +67,14 @@ sequenceDiagram
 
 The [local test launcher](../src/main/scala/org/apache/spark/sql/ha/Supervisor.scala) uses the same database operations with a separate child process. Its host watchdog and standby polling are specific to that deployment. Both deployment types require an available immutable query and matching release on every attempt. The database retains the request digest and decisions.
 
-[DriverShuffle](../src/main/scala/org/apache/spark/sql/ha/Batch.scala) uses a stable run identity for retained reads. In archive mode it opens a writer lazily under `<random run namespace>t<term>`. A fully archived hit needs only the SQL record, checkpoint files and matching frame key for shuffle recovery. Unprotected exchanges and new maps still need their usual services.
+[DriverShuffle](../src/main/scala/org/apache/spark/sql/ha/Batch.scala) uses a stable run identity for retained reads. In archive and hybrid modes it opens a writer lazily under `<random run namespace>t<term>`. A fully archived hit needs only the SQL record, checkpoint files and matching frame key for shuffle recovery. Unprotected exchanges and new maps still need their usual services.
 
 | Resource lost | Surviving authority | Work at risk |
 | --- | --- | --- |
 | Executor | Spark scheduler and committed ranges | Spark can retry tasks. A winner mismatch fails the generation. |
 | Driver | Job controller and PostgreSQL | Work since the last seal or successful Parquet commit marker |
 | Driver node | Kubernetes Job and database lease clock | Pod scheduling and any remaining lease delay |
-| All Celeborn files | Sealed checkpoint packs in archive mode | Retained mode needs restoration or selective replay. New shuffles need Celeborn. |
+| All Celeborn files | Sealed checkpoint packs in archive and hybrid modes | Retained-only mode needs restoration or selective replay. New shuffles need Celeborn. |
 | A checkpoint file | Other sealed ranges, upstream seals and pinned sources | The affected generation may require replay |
 | PostgreSQL quorum or primary | Database failover policy | No new publication or claims without the authority |
 | Shared output or snapshot | Storage replication and backups | SQL metadata cannot restore missing source bytes or a published result |
@@ -113,6 +113,8 @@ The predicate for an owned action is `state = RUNNING AND term = myTerm AND owne
 | `ha_artifacts` | run, item | Payload and SHA-256. An existing item accepts an identical value. Conflicting values fail. |
 | `ha_quarantine` | run | One blocked range key and the exact digest needed for operator-authorized invalidation |
 
+[LeaseMonitor](../src/main/scala/org/apache/spark/sql/ha/LeaseMonitor.scala) starts a monotonic clock before each renewal request. A successful transaction establishes the next conservative deadline. An ambiguous commit cannot extend local authority. Transient connection, failover, lock and timeout exceptions are retried with bounded exponential backoff from 100 ms to one second. The request itself runs with a time limit. At the last confirmed request time plus the lease minus the smaller of 20% or five seconds, the monitor stops the scheduler or kills the child. The independent database check still fences stale writers. Rollback and close exceptions are recorded as suppressed causes on the original failure.
+
 `DriverHealth` schedules a daemon independent of Spark tasks. It reports when the context and DAG event thread are alive. Job starts, successful task completions and stage completions advance the progress clock. The Pod monitor extends ownership. It checks launch, heartbeat, progress and overall deadlines every quarter lease, capped at five seconds. Revocation commits before the kill signal. A driver whose own database communication fails for a lease attempts to cancel Spark work. A stalled listener or a legitimate long-running task can trigger the progress timeout. Tune these bounds against the workload.
 
 ```mermaid
@@ -143,7 +145,7 @@ Budget for Job backoff, Pod scheduling and image pulls, the remaining lease, JVM
 
 [Batch](../src/main/scala/org/apache/spark/sql/ha/Batch.scala) hashes the sorted UTF-8 job properties, protocol and engine versions, frame-key fingerprint and [distribution identity](../src/main/scala/org/apache/spark/sql/ha/Distribution.scala). The latter includes the JDK runtime version and ordered driver jar names and SHA-256 hashes. Jobs under the same run ID must match this binding. Worker binaries, deployment-specific Spark settings, Hadoop configuration and cluster policies must be kept consistent by deployment automation.
 
-The runner accepts one deterministic `sql` or `sqlFile` query, or an explicit list of queries. The original SQL text participates in admission, including the contents of mounted files. An unnamed query publishes under `result`. Spark resolves WITH references using `CTESubstitution` before validation so hidden definitions cannot bypass input admission. Eligible sources are Parquet and Iceberg snapshots, earlier outputs and `range`. It parses the whole SQL text and then uses Spark's query parser. It rejects unregistered relations, expression subqueries, volatile expressions it recognizes and other table functions. This is a trusted job interface. Arbitrary SQL from an untrusted tenant is unsafe. File enumeration stores a hash over sorted entry digests of path, size and modification time. The admitted schema avoids footer inference during replay. This inventory detects ordinary drift. It cannot establish content identity when bytes change under identical metadata. Use storage-enforced snapshots.
+The runner accepts one deterministic `sql` or `sqlFile` query, or an explicit list of queries. The original SQL text participates in admission, including the contents of mounted files. An unnamed query publishes under `result`. Spark resolves WITH references using `CTESubstitution` before validation so hidden definitions cannot bypass input admission. Eligible sources are Parquet and Iceberg snapshots, earlier outputs and `range`. It parses the whole SQL text and then uses Spark's query parser. Admission traverses nested queries including IN, EXISTS and scalar expressions. It rejects unregistered relations, recognized volatile expressions and other table functions. An exchange containing an unevaluated subquery expression is excluded from protection. This is a trusted job interface. Arbitrary SQL from an untrusted tenant is unsafe. File enumeration stores a hash over sorted entry digests of path, size and modification time. The admitted schema avoids footer inference during replay. This inventory detects ordinary drift. It cannot establish content identity when bytes change under identical metadata. Use storage-enforced snapshots.
 
 [IcebergSnapshots](../src/main/scala/org/apache/spark/sql/ha/IcebergSnapshots.scala) loads each configured three-part identifier and freezes a run-wide snapshot before Spark optimization. The first admission records the UUID, snapshot ID, schema ID, schema digest and manifest-list path digest. The query also seals a digest of its pin set. On retry the current catalog head may advance. The original snapshot and schema must still exist and match. A new DataSource V2 relation is built from the verified table object for every occurrence. A second name lookup could bind a replacement table. [Polaris setup](iceberg.md) describes OAuth and snapshot retention.
 
@@ -163,7 +165,7 @@ flowchart LR
   Q --> X["Discover and key exchanges"]
 ```
 
-[HAExtensions and Protect](../src/main/scala/org/apache/spark/sql/ha/ProtectedExchange.scala) run in query-stage preparation and before columnar transitions. They replace eligible Spark hash and single-partition exchanges. The runner pins the inspected query execution by passing its internal-row RDD to the Parquet writer. A writer that independently planned the query could otherwise change the protected boundaries.
+[HAExtensions and Protect](../src/main/scala/org/apache/spark/sql/ha/ProtectedExchange.scala) run in query-stage preparation and before columnar transitions. They replace eligible Spark hash, single-partition and range exchanges. A synchronous consumer receives a DataFrame backed by the admitted physical plan's RDD. A writer that independently planned the query could otherwise change the protected boundaries.
 
 ```mermaid
 flowchart LR
@@ -189,13 +191,15 @@ The dashed path is the replacement plan when Z is complete. Its executable linea
 | Layout | Partitioning expression, reducer count, map count, row or IPC format, range width and split digest where applicable | Prevent combinations of overlapping or incompatible physical ranges |
 | Generation | Run namespace, producer term, monotonically allocated Celeborn ID, exact Spark/Celeborn winners, locations or location digest, reducer proofs and optional archive offsets | Identify the bytes belonging to one accepted generation |
 
-Spark plan numbers and JVM expression UUIDs are removed. The rule substitutes a child exchange's own key when hashing its parent. This works whether the child is still a Spark exchange, a protected exchange or a materialized AQE stage. A placeholder preserves the logical link AQE needs to build a stage. The retained RDD has no parents. Its partition specs support contiguous whole reducers, including coalesced reads. Adaptive local shuffle reads, skew splitting, speculative tasks and dynamic partition pruning are disabled. Other partition specs fail explicitly.
+Spark plan numbers and JVM expression UUIDs are removed. The rule substitutes a child exchange's own key when hashing its parent. This works whether the child is still a Spark exchange, a protected exchange or a materialized AQE stage. A placeholder preserves the logical link AQE needs to build a stage. The retained RDD has no parents. Its partition specs support contiguous whole reducers, including coalesced reads. Each accepted range contributes one synthetic mapper status to a query-local Spark size index. Spark's AQE skew optimizer can request a `PartialReducerPartitionSpec` slicing whole ranges. The reader honors that interval for one reducer and never fetches an ordinary Spark block through the index. A single hot range cannot be subdivided by this method. Cleanup unregisters each synthetic shuffle ID. Local shuffle reads and rebalance-specific skew optimization are disabled. Other partition specs fail explicitly. Dynamic partition pruning can run. The actual selected splits must still match on a partial retry.
 
-`strict=true` compares the ordered outermost protected keys to the previous attempt. With `requireProtection=true` for a single query or `requireProtection=rollup` for a named step, every initial leaf path of that query must pass through a protected exchange. This catches branches with only scans or broadcast inputs outside a protected path. It does not guarantee that every intermediate operator is protected. A change in adaptive planning can still reduce reuse. This is a version-specific planner integration. Before changing Spark, Comet, compiler flags, SQL semantics or the canonicalization rules, rerun the failure suite and use new run IDs.
+For `ORDER BY` and range repartitioning, Spark samples projected sort keys and uses a `RangePartitioner` with the planned sort direction and null ordering. The sampled bounds belong to a single physical generation on the row path. A partial retry never combines samples. A complete generation can be read without sampling again.
+
+`strict=true` compares the ordered outermost protected keys to the previous attempt. With `requireProtection=true` for a single query or `requireProtection=rollup` for a named step, every initial leaf path of that query must pass through a protected exchange. The runner suppresses automatic broadcast for required queries. For a hinted broadcast the rule can materialize the build input through a single-partition exchange. A path that still lacks protection causes admission to fail. It does not guarantee that every intermediate operator is protected. A change in adaptive planning can still reduce reuse. This is a version-specific planner integration. Before changing Spark, Comet, compiler flags, SQL semantics or the canonicalization rules, rerun the failure suite and use new run IDs.
 
 ### File splits and partial progress
 
-The Spark partition ID is global within the input RDD. For a range beginning at `first`, Celeborn receives dense map IDs `partitionId - first`. The last range may be shorter. The ordered manifest for Spark `FilePartition` includes the URL-encoded path, offset, length, size, modification time and partition values. A fused Comet writer hashes the partition index and the [native scan payload][comet-files] from each [shuffle input partition][comet-shuffle-part]. On the row path a [CometExecPartition][comet-part] also contributes its file paths. Splitting these Comet inputs requires one scan payload with no upstream input partitions. A mismatched layout stops partial recovery before issuing new maps.
+The Spark partition ID is global within the input RDD. For a range beginning at `first`, Celeborn receives dense map IDs `partitionId - first`. The last range may be shorter. The ordered manifest for Spark `FilePartition` includes the URL-encoded path, offset, length, size, modification time and partition values. A fused Comet writer hashes the partition index and the [native scan payload][comet-files] from each [shuffle input partition][comet-shuffle-part]. On the row path a [CometExecPartition][comet-part] also contributes its file paths. Splitting these Comet inputs requires one scan payload with no upstream input partitions. The [Iceberg task bridge](../src/main/scala/org/apache/iceberg/spark/source/RecoveryScanTasks.scala) preserves partition grouping, task order, file paths, offsets, delete files, residuals and spec information using Iceberg's own file task encoding. Unsupported task groups fall back to one indivisible generation. A mismatched layout stops partial recovery before issuing new maps.
 
 ```mermaid
 flowchart TB
@@ -214,6 +218,27 @@ flowchart TB
 ```
 
 Each range is an independent physical shuffle. A reducer consumes the same logical reducer number from every range. Range order is deterministic. Row order inside each partition has the ordinary shuffle ordering constraints. Non-file inputs, composite Comet inputs and `rangeMaps=0` use one physical shuffle. With an empty input the layout has zero starts and the aggregate receives an empty read.
+
+### Overlap and admission limits
+
+[RangePipeline](../src/main/scala/org/apache/spark/sql/ha/RangePipeline.scala) shares producer and archive semaphores across all exchanges in the query. The admission window for each exchange is `rangeConcurrency` plus `archiveConcurrency` when asynchronous checkpointing is enabled. Results can commit out of order. Reads preserve original map-range order. On failure, stop admitting work, drain submitted jobs and propagate the first exception. Other already sealed ranges remain valid. Every archive is still fully verified before the corresponding database seal.
+
+```mermaid
+flowchart LR
+  P["Pinned file layout"] --> Q["Bounded admission"]
+  Q --> A["Produce range A"]
+  Q --> B["Produce range B"]
+  A --> V["Verify and archive A"]
+  B --> W["Verify and archive B"]
+  A -->|producer slot freed| C["Produce range C"]
+  C --> X["Verify and archive C"]
+  V --> DB[("Individually fenced seals")]
+  W --> DB
+  X --> DB
+  DB --> R["Read ranges in layout order"]
+```
+
+`adaptiveRanges=true` computes the initial width as the smaller of `rangeMaps` and the ceiling of Spark default parallelism divided by producer concurrency. The saved width wins on retry. `checkpointMinMiB` is an input size heuristic, using logical statistics when available. Unknown or large inputs remain protected, and required paths override the threshold. This policy has no measured CPU or network cost model.
 
 ## 4. Sealing a range
 
@@ -251,8 +276,8 @@ sequenceDiagram
 1. The driver persists the layout before launch. It allocates an ID from a database counter and registers even a range whose maps might all be empty. Abandoned IDs are never reassigned.
 2. Comet-native producers evaluate their partition expressions in DataFusion. On the row path [CelebornIO](../src/main/scala/org/apache/spark/sql/ha/CelebornIO.scala) evaluates Spark's own hash partition expression and converts rows into `UnsafeRow`. Each push has a range-local map ID and the exact Spark task attempt ID. Overflow in the 32-bit Celeborn attempt representation fails the producer.
 3. Spark's accepted results are folded into one winner vector and one array of reducer totals. Duplicates, gaps, conflicting winners, failed-batch exclusions or a nonempty reducer without file locations fail acceptance. A lone `mapperEnd` acknowledgment is insufficient.
-4. In archive mode [Archive.persist](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) schedules a separate distributed job. Each task reads committed reducer files, validates the bytes and writes one immutable pack with a unique task-attempt suffix. Pack boundaries follow estimated plaintext bytes or 128 reducers. A single reducer can exceed the target. The driver receives paths and offsets, never row payloads.
-5. After the selected policy completes, `RunStore.seal` checks ownership and commits the seal and byte/map counters together. The archive record retains a digest of the original locations and the successful pack descriptors. A retained seal includes the full locations. Neither path calls the old lifecycle manager.
+4. In archive and hybrid modes [Archive.persist](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) schedules a separate distributed job. Each task reads committed reducer files, validates the bytes and writes one immutable pack with a unique task-attempt suffix. Pack boundaries follow estimated plaintext bytes or 128 reducers. A single reducer can exceed the target. The driver receives paths and offsets, never row payloads.
+5. After the selected policy completes, `RunStore.seal` checks ownership and commits the seal and byte/map counters together. The archive record retains a digest of the original locations and the successful pack descriptors. A retained seal includes full locations. A hybrid seal contains both descriptors. Neither path calls the old lifecycle manager.
 
 | Crash boundary | What a successor may do |
 | --- | --- |
@@ -286,7 +311,7 @@ sequenceDiagram
 ```
 
 - [The fork's heartbeater](https://github.com/unikdahal/celeborn/blob/3a696bb4af49fc6d3adfdc750969e839e05e6e03/client/src/main/scala/org/apache/celeborn/client/ApplicationHeartbeater.scala) normally unregisters an application on orderly shutdown. Retained mode forces `spark.celeborn.client.application.unregister.enabled=false`. Cleanup after the last driver exits follows the master's inactivity policy. Database garbage collection only removes archive objects.
-- Set `celeborn.master.heartbeat.application.timeout` on the masters. For example, a master value of `900s` corresponds to `celebornRetentionSeconds=900` in job properties. Production checks that the declaration exceeds lease, launch and heartbeat deadlines combined. The declaration is an operator assertion. Measure time from the last successful heartbeat to the first replacement heartbeat, including eviction, pending Pods and controller backoff. Size replication and disk capacity for the corresponding retained data.
+- Set `celeborn.master.heartbeat.application.timeout` on the masters. For example, a master value of `1800s` corresponds to `celebornRetentionSeconds=1800` in job properties. Production checks that the declaration exceeds the combined lease, launch and heartbeat deadlines plus the Kubernetes scheduling and restart allowance when applicable. The declaration is an operator assertion. Measure time from the last successful heartbeat to the first replacement heartbeat, including eviction, pending Pods and controller backoff. Size replication and disk capacity for the corresponding retained data.
 - The [read client](../src/main/scala/org/apache/spark/sql/ha/CelebornIO.scala) reconstructs protobuf locations and supplies them with the winning attempts to `readPartition`. Any empty reducer requires a zero receipt. Missing nonempty bytes, a changed winner vector, wrong keys or invalid frame totals fail recovery. Read-time validation does not preflight every remote replica at seal time.
 - This path needs a private, restricted cluster. The fork has no server-side retention token or credential-transfer handshake. Client authentication is rejected on this path. A master timeout, lost final replica or long manual intervention can exhaust the recovery window. Choose archive mode when this is unacceptable.
 
@@ -309,9 +334,9 @@ flowchart TB
 
 The [bridge](../src/main/scala/org/apache/spark/sql/comet/execution/shuffle/RecoveryBridge.scala) uses the fork's native context, plan-data slices, metrics and task-local input iterator. A Comet-native producer with a serializable schema can use single partition or hash partitioning on supported primitive attributes and decimals. Unsupported partition expressions and producer types use the row path. The pinned layout includes the format even for an empty input. The runner bypasses automatic [Comet manager selection][comet-manager] for protected shuffles because the standard manager excludes Spark I/O encryption. It invokes the native writer with its own encrypted destination. Automatic Comet shuffle replacement is disabled so it cannot preempt HA planning.
 
-The [task callback](../src/main/scala/org/apache/spark/sql/ha/NativeFrames.scala) receives encoded frames from native threads. It serializes a task's packet counter, computes per-reducer evidence and releases each borrowed native buffer exactly once. The HA envelope copies bytes for signing and encryption. There is no JVM row materialization in the native shuffle writer, checkpoint verifier or recovery reader. The decoder validates the expected logical schema and imports Arrow vectors. Spark can still require a row transition at another operator or at the output writer. Block counts are never reported to AQE as row counts.
+The [task callback](../src/main/scala/org/apache/spark/sql/ha/NativeFrames.scala) receives encoded frames from native threads. It serializes a task's packet counter, computes per-reducer evidence and releases each borrowed native buffer exactly once. The native callback hashes the borrowed IPC block and encrypts directly into a pooled Netty buffer. It passes a release callback to the fork's `pushRawData` API. JCE can still allocate internal buffers and the read path materializes decrypted data. There is no JVM row materialization in the native shuffle writer, checkpoint verifier or recovery reader. The decoder validates the expected logical schema and imports Arrow vectors. Spark can still require a row transition at another operator or at the output writer. Block counts are never reported to AQE as row counts.
 
-The standard [archive writer](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) is shared by both formats. It writes a unique key for each successful task attempt and seals the winning paths only. The [S3A backend](s3.md) uses direct object writes and exact-range reads. A missing or short object, wrong length or same-size corruption fails the read. Output publication continues to use the HDFS or POSIX commit protocol.
+The standard [archive writer](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) is shared by both formats. It writes a unique key for each successful task attempt and seals the winning paths only. The [S3A backend](s3.md) uses direct object writes and exact-range reads. A missing or short object, wrong length or same-size corruption fails the read. S3A Parquet output uses a separate magic committer.
 
 ## 5. Storage and integrity
 
@@ -332,7 +357,7 @@ flowchart LR
   J --> K["Spark rows or native Arrow batches"]
 ```
 
-A row frame consists of four 32-bit integers (frame size, map ID, sequence, row count), repeated 32-bit row lengths followed by row bytes, then a 32-byte digest over the preceding bytes. The total plaintext size is bounded at 16 MiB. The row writer compresses the complete signed frame with Zstandard level 1. A native frame carries one sized IPC block. A negative plaintext length in the authenticated envelope marks a block already encoded by Comet and skips outer compression. The encrypted envelope contains its total length, plaintext length and 12-byte nonce, followed by ciphertext and a 16-byte authentication tag.
+A row frame consists of four 32-bit integers (frame size, map ID, sequence, row count), repeated 32-bit row lengths followed by row bytes, then a 32-byte digest over the preceding bytes. The total signed row frame is bounded at 64 MiB. A Comet block including its internal envelope remains bounded at 16 MiB. The row writer compresses the complete signed frame with Zstandard level 1. A native frame carries one sized IPC block. A negative plaintext length in the authenticated envelope marks a block already encoded by Comet and skips outer compression. The encrypted envelope contains its total length, plaintext length and 12-byte nonce, followed by ciphertext and a 16-byte authentication tag.
 
 A 32-byte raw key is mounted separately on each node. The executor receives its path and SHA-256 fingerprint. Key bytes are loaded into a transient field and checked before use. HMAC-SHA-256 derives one AES key per producer application and physical shuffle. A 64-bit task attempt ID plus a checked 32-bit sequence counter makes up the nonce. The authenticated data binds the header and reducer. Never roll back allocation state and then reuse an old run namespace and key.
 
@@ -368,13 +393,15 @@ flowchart TD
 
 In archive mode the producing attempt initially reads from Celeborn. A retried task or replacement driver reads the archive using the original producer identity for decryption. A live-source error leaves the durable copy intact. In retained mode retries reopen the recorded worker files. The first recognized error on the authoritative read source reaching the driver identifies a physical shuffle in the step's consumed-range map. Under the current owner lock, `invalidate` checks the digest again. This prevents a delayed failure from removing a newer generation.
 
+Hybrid mode keeps both the live and archive descriptors. The original task uses Celeborn. A retried task or a new driver uses the archive. Hybrid, like archive, assigns a distinct authenticated application per term when `spark.celeborn.auth.enabled=true`. New writes cannot use another term's application secret. A replacement can finish an all-hit plan with the master and workers offline. A missing producer range still needs a live manager.
+
 With strict replay, the error records a quarantine row and moves the run to `REPLAY_BLOCKED` in one transaction. The seal stays intact. `retry-read` retains it and permits another driver after the storage problem is fixed. `allow-replay` deletes only that matching seal before resuming. Both consume a term. With `strict=false`, the failed record is removed automatically and normal retry limits apply. Failures that cannot be attributed to a specific consumed generation never authorize deletion. A transient filesystem outage can look like corruption. Diagnose storage first.
 
 If a complete descendant seal is usable, the ancestor's availability does not matter. If that descendant fails and is explicitly invalidated, its original computation can be reconstructed on the next attempt. Other intact branches remain reusable. There is no arbitrary JVM heap restore. Cache contents, broadcast materializations, pending tasks and unsealed work can be recreated.
 
 ## 7. Publishing output
 
-[OutputJournal and Storage](../src/main/scala/org/apache/spark/sql/ha/Storage.scala) use a unique private Parquet directory per writer term and the Hadoop file output committer's final `_SUCCESS` marker. The deployment must provide the expected HDFS or shared POSIX visibility and rename behavior. The job forces committer algorithm 1 and successful job markers.
+[OutputJournal and Storage](../src/main/scala/org/apache/spark/sql/ha/Storage.scala) use a unique private Parquet directory per writer term and the Hadoop file output committer's final `_SUCCESS` marker. On HDFS and shared POSIX the deployment must provide atomic rename and the job uses algorithm 1. [S3A](s3.md) uses multipart upload completion and a validated magic committer marker. [Iceberg appends](iceberg.md#recovering-an-append) and [Arrow manifests](sql.md) have separate publication protocols.
 
 ```mermaid
 sequenceDiagram
@@ -402,7 +429,7 @@ sequenceDiagram
 | Published pointer | Validate its stored manifest when loading the step and skip execution |
 | Final pointer and lost database reply | A replacement exits successfully without starting Spark. Retrieve the original pointer with `status`. |
 
-A reader follows `HA OUTPUT <step>` or the equivalent `output/<step>` row. Reading all terms by wildcard can duplicate results. The publication guarantee is one pointer per query. Multiple physical writes may exist. Arbitrary catalog mutations, non-idempotent callbacks, driver-side user code and exactly-once external sinks are outside this contract. Completing an earlier step makes it visible even if a later step fails. A consumer requiring the entire batch waits for `SUCCEEDED`.
+A reader follows `HA OUTPUT <step>` or the equivalent `output/<step>` row. Reading all terms by wildcard can duplicate results. The publication guarantee is one pointer per query. Multiple physical writes may exist. The Iceberg append protocol is limited to one WAP table and one immutable decision. Arbitrary catalog mutations, non-idempotent callbacks and driver-side user code are outside this contract. Completing an earlier step makes it visible even if a later step fails. A consumer requiring the entire batch waits for `SUCCEEDED`.
 
 ### Metadata index
 
@@ -413,6 +440,8 @@ A reader follows `HA OUTPUT <step>` or the equivalent `output/<step>` row. Readi
 | `roots/<step>` | Original outer protected keys for a strict step |
 | `layout/<exchange>` | Map count, range width, reducer count, native format flag, optional split hash |
 | `seal/<exchange>/<first map>` | Winners, reducer evidence and either retained locations or an archive index |
+| `operation/domain` and `output/arrow` | Server policy identity and ordered encrypted page descriptors |
+| `iceberg-target` and `iceberg-publish` | Qualified target, UUID and the irrevocably elected WAP snapshot |
 | `write/<step>/<term>` | Admitted writer path and schema |
 | `output/<step>` | Published writer path, writer term, schema and manifest digest |
 
@@ -422,14 +451,29 @@ A run UUID is distinct from the operator's ID and the Spark application ID. The 
 
 ### Cost model
 
-For `M` maps, `R` reducers and a stable file range of width `W`, an exchange requires `ceil(M / W)` sequential generations. Each generation schedules the producer. Archive mode adds a distributed verification job. Reducing W lowers potential lost map work but raises scheduler and metadata overhead. W controls the first eligible file exchange only. A non-file exchange can still repeat as a whole.
+For `M` maps, `R` reducers and a stable file range of width `W`, an exchange requires `ceil(M / W)` independently schedulable generations. Each generation schedules the producer. Archive mode adds a distributed verification job. Reducing W lowers potential lost map work but raises scheduler and metadata overhead. W controls the first eligible file exchange only. A non-file exchange can still repeat as a whole.
 
-- Map tasks have a bounded set of row buffers. A task can keep up to 4,096 active reducers. Its target frame size is the smaller of 128 KiB and a 16 MiB budget divided by the number of active slots. Individual rows can temporarily require more memory.
+- Map tasks have a bounded set of row buffers. The default payload budget is 64 MiB per task. Producers target 128 KiB frames regardless of reducer count. On memory pressure the writer flushes the largest of a sample of cold buffers. Individual rows can temporarily require more memory.
 - Spark delivers one receipt vector of size `O(R)` per accepted map. The driver folds receipts online and retains `O(W + R)` proof state for that generation. Network transfer and Spark's aggregate result-size accounting can still grow with `W × R`.
+- The PostgreSQL prefix index uses `varchar_pattern_ops`. The store tries Zstandard compression for larger artifacts, keeps the shorter representation and checks a digest over the original content. GC retains a run tombstone and the committed result, then prunes intermediate records and older attempts.
 - Durable metadata retains all winner IDs, reducer proof arrays, pack paths and offsets. Across many generations this is `O(M + R × generations)` plus paths. A very large descriptor can hit Spark result, broadcast, Jackson or PostgreSQL size limits. Size partitions and ranges before admitting a new workload.
 - Archive mode pays a Celeborn push, a verification read and a durable write in addition to the downstream fetch. The archive is compressed before encryption. A recovery read trades source scans, joins and producer tasks for reads of the archived slices. Use `HA CHECKPOINT` records to measure actual bytes and elapsed milliseconds. File pack size is based on plaintext, so compressed sizes will differ.
 - Retained mode avoids the entire archive job but stores worker descriptors in the run database. Bound the number of physical generations, worker replicas and split locations per reducer. Check maximum serialized seal sizes with real partition counts.
 - Native producers avoid converting each shuffled row. They still need memory for encoded IPC, frame protection and the Celeborn transport. Monitor native memory, spill and peak JVM heap with the intended batch size.
+
+### Normal-path measurement
+
+[bin/benchmark](../bin/benchmark) runs the [same keyed aggregate](../src/test/scala/org/apache/spark/sql/ha/OverheadBenchmark.scala) in a fresh JVM per mode. Each mode uses Spark 3.5.8, Comet 1.2.0, the pinned Celeborn manager, the same eight Parquet input files, eight shuffle partitions, one million rows and 4,096 keys. It checks every count and sum. The stock plan must contain both `CometNativeScan` and `CometNativeShuffle`. HA plans must produce Comet IPC. Use `bin/benchmark --postgres --concurrent` to repeat after packaging. Run `bin/benchmark --planner-only` for the separate [adaptive planning drill](../src/test/scala/org/apache/spark/sql/ha/PlannerRecoveryIT.scala). It checks Spark's executed plan for skewed reads and dynamic pruning, verifies each sum and then repeats the query under a new owner with zero new maps.
+
+One isolated local run used two Spark threads, a 2 GiB heap, 512 MiB off-heap, JDK 17, a debug build of Comet, loopback PostgreSQL, one local Celeborn worker and local disk for archive storage. Two warm-ups preceded five measured executions per mode. Each HA trial received a new run and included store setup, claim, source fingerprint, SQL planning, collect, result digest publication and manager shutdown. JVM startup, input generation, final Parquet or Arrow delivery and crash recovery are outside the timer.
+
+| Mode | Five samples in milliseconds | Median | Relative to stock |
+| --- | --- | ---: | ---: |
+| Stock native shuffle | 1143, 906, 821, 812, 795 | 821 ms | baseline |
+| Retained Celeborn | 1360, 1524, 1218, 1159, 1179 | 1218 ms | +48.3% |
+| Verified archive | 1714, 1497, 1318, 1221, 1371 | 1371 ms | +66.9% |
+
+Fixed startup and publication work is substantial for this short query. Stock Comet also planned a native final aggregate where the protected plan used a Spark aggregate above the exchange. The measured deltas therefore cover the entire execution path. They cannot predict the overhead for a distributed workload, optimized Rust build, remote object store or an already pooled gateway. Measure representative skew, throughput, failure frequency and time saved by reuse before enabling the policy. The concurrent phase uses separate tenant identities with the same UUID, a hybrid shuffle, descending range order and a forced broadcast query. It verifies all ordered keys and distinct sums outside the timed samples.
 
 ### Trust boundaries
 
@@ -448,10 +492,14 @@ The production profile enables Spark RPC authentication, network encryption and 
 | Relation binding and volatile expressions | [QueryTest](../src/test/scala/org/apache/spark/sql/ha/QueryTest.scala) |
 | Snapshot pinning, table replacement, schema changes and catalog authentication | [IcebergSnapshotsTest](../src/test/scala/org/apache/spark/sql/ha/IcebergSnapshotsTest.scala) and the [Polaris drill](../bin/test-polaris) |
 | Pod configuration, executor mounts, term takeover and retry decisions | [KubernetesDriverTest](../src/test/scala/org/apache/spark/sql/ha/KubernetesDriverTest.scala) |
+| Concurrent statements, absolute result offsets, principal separation, blocked JDBC calls | [OperationsTest](../src/test/scala/org/apache/spark/sql/ha/OperationsTest.scala) |
+| Kyuubi backend replacement, operation replay and Thrift paging | [RecoveringKyuubiTest](../gateways/src/test/scala/org/apache/kyuubi/engine/spark/operation/RecoveringKyuubiTest.scala) |
+| Server replacement and ticket replay | [RecoveryFlightTest](../gateways/src/test/scala/org/apache/spark/sql/ha/RecoveryFlightTest.scala) |
+| Driver SIGKILL, Job replacement and selective executor cleanup | [Kubernetes drill](../bin/test-kubernetes) |
 | S3A endpoint validation, byte-range integrity and cleanup | [S3StorageTest](../src/test/scala/org/apache/spark/sql/ha/S3StorageTest.scala) against a [loopback S3 service](../bin/test-s3) |
 | Real Spark, native Comet, Celeborn, PostgreSQL, process loss and incorrect archive bytes | [Integration suite](../bin/integration-test) and [independent Parquet checker](../src/test/scala/org/apache/spark/sql/ha/CheckOutput.scala) |
 
-The integration suite runs on a single machine. It cannot establish a remote cluster's availability, cross-zone network behavior, database failover durability, HDFS authorization or workload-specific throughput. See the [rollout checks](operations.md#rollout-checks).
+The PostgreSQL outage drill stops the private test primary during a running term and waits for a failed monitor request before restarting it. Recovery must commit in that same term. The authenticated hybrid drill runs a SASL-enabled master and worker, verifies distinct term identities, then stops both servers and reads the S3A archives. The integration suite runs on a single machine. It cannot establish a remote cluster's availability, cross-zone network behavior, database failover durability, HDFS authorization or workload-specific throughput. See the [rollout checks](operations.md#rollout-checks).
 
 [comet-files]: https://github.com/unikdahal/datafusion-comet/blob/c0ed423ffd07b9965703b1af94740c71b31dab10/spark/src/main/scala/org/apache/spark/sql/comet/CometNativeScanExec.scala#L214-L238
 [comet-part]: https://github.com/unikdahal/datafusion-comet/blob/c0ed423ffd07b9965703b1af94740c71b31dab10/spark/src/main/scala/org/apache/spark/sql/comet/CometExecRDD.scala#L98-L106

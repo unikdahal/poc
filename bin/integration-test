@@ -119,6 +119,15 @@ celeborn.worker.storage.disk.reserve.size 32m
 celeborn.worker.monitor.disk.enabled false
 celeborn.master.heartbeat.application.timeout 600s
 """)
+    if "--authenticated" in sys.argv:
+        assert "--ranges-only" in sys.argv
+        internal = port()
+        with settings.open("a") as out:
+            out.write(f"""celeborn.auth.enabled true
+celeborn.internal.port.enabled true
+celeborn.master.internal.endpoints 127.0.0.1:{internal}
+celeborn.master.internal.port {internal}
+""")
     logging = WORK / "log4j2.xml"
     logging.write_text("""<Configuration><Appenders><Console name="stdout">
 <PatternLayout pattern="%level %msg%n"/></Console></Appenders>
@@ -141,9 +150,12 @@ def job(master, name, sql=None, cluster=False):
                     (ROOT / "examples/rollup.properties").read_text().splitlines()
                     if line and not line.startswith("#"))
     settings.update({"spark.celeborn.master.endpoints": f"127.0.0.1:{master}",
-                     "output": str(WORK / name), "leaseSeconds": "10"})
+                     "output": str(WORK / name), "leaseSeconds": "10",
+                     "rangeConcurrency": "1", "asyncCheckpoint": "false"})
     if POSTGRES:
         settings.update({"mode": "production", "sharedFileSystem": "true", "leaseSeconds": "20"})
+    if "--authenticated" in sys.argv:
+        settings.update({"spark.celeborn.auth.enabled": "true"})
     if "--s3" in sys.argv:
         assert not POSTGRES and "--ranges-only" in sys.argv
         assert os.environ["AWS_ACCESS_KEY_ID"] == "ha-test-access"
@@ -232,6 +244,9 @@ def retained(master):
 
 def partial_and_full(master):
     cmd = job(master, "ranges", cluster=True)
+    if "--hybrid" in sys.argv:
+        with Path(cmd[-1]).open("a") as config:
+            config.write("shuffleStorage=hybrid\nspark.speculation=true\n")
     live = start("active.log", cmd)
     count = 0
     for line in lines(live, "active.log"):
@@ -250,6 +265,9 @@ def partial_and_full(master):
                 break
     first = (WORK / "active.log").read_text()
     assert count == 4 and first.count("HA START") == 2
+    if "--authenticated" in sys.argv:
+        authenticated = set(re.findall(r"client authenticated for (ha[0-9a-f]{32}t[12])", first))
+        assert len(authenticated) == 2, authenticated
     assert "CometNativeScan" in first and "CometHashAggregate" in first
     assert "Registered executor" in first and "HA SKIP step=seed" in first
     assert first.count("HA HIT") == 1
@@ -260,7 +278,8 @@ def partial_and_full(master):
     assert replacement.returncode == 0 and "HA START term=3" in output
     assert output.count("HA HIT") == 4 and "HA PRODUCE" not in output
     assert "RetainedInput" in output and "CometNativeScan" not in output
-    assert output.count("source=archive format=comet-ipc") == 4
+    source = "hybrid" if "--hybrid" in sys.argv else "archive"
+    assert output.count(f"source={source} format=comet-ipc") == 4
     if "--s3" in sys.argv:
         assert not list((WORK / "ranges").rglob("*.pack"))
     verify(output, 3)
@@ -290,6 +309,47 @@ def join(master):
     assert process.returncode == 0 and "SortMergeJoin" not in after
     assert sum(map(int, re.findall(r"HA CHECKPOINT .* bytes=(\d+)", before))) > 1000000
     verify(after, 2, 2000000)
+
+
+def database_outage(master):
+    """Force a real Hikari reconnect while the monitor owns a healthy term."""
+    cmd = job(master, "dboutage")
+    config = Path(cmd[-1])
+    config.write_text(config.read_text().replace("leaseSeconds=20", "leaseSeconds=32"))
+    active = start("outage.log", cmd)
+    pg = CHILDREN[0]
+    assert POSTGRES and pg.args[0] == Path(os.environ["PG_BIN"]).resolve() / "postgres"
+    assert pg.args[2] == WORK / "postgres"
+    driver = None
+    restarted = False
+    for line in lines(active, "outage.log"):
+        if line.startswith("HA START term=1 "):
+            driver = int(line.split("pid=")[1])
+        if line.startswith("HA COMMIT step=seed term=1"):
+            # Pause the workload at a deterministic boundary. The real supervisor
+            # continues to renew. Restart only this test's disposable postmaster.
+            os.kill(driver, signal.SIGSTOP)
+            try:
+                pg.send_signal(signal.SIGINT)
+                pg.wait(timeout=10)
+                deadline = time.monotonic() + 16
+                while "HA MONITOR_RETRY " not in (WORK / "outage.log").read_text():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("monitor did not report a transient failure")
+                    time.sleep(0.1)
+                start("db-restarted.log", pg.args)
+                deadline = time.monotonic() + 6
+                while "ready to accept connections" not in (WORK / "db-restarted.log").read_text():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("PostgreSQL restart")
+                    time.sleep(0.1)
+                restarted = True
+            finally:
+                os.kill(driver, signal.SIGCONT)
+    output = (WORK / "outage.log").read_text()
+    assert restarted and active.returncode == 0 and output.count("HA START") == 1
+    assert "HA MONITOR_RETRY " in output and "HA COMMIT step=rollup term=1" in output
+    verify(output, 1)
 
 
 def frozen(master):
@@ -348,9 +408,11 @@ if __name__ == "__main__":
     print(f"Logs in {WORK}", flush=True)
     try:
         endpoint = services()
-        if "--ranges-only" not in sys.argv:
+        if POSTGRES and "--ranges-only" not in sys.argv and "--celeborn-only" not in sys.argv:
+            database_outage(endpoint)
+        if "--ranges-only" not in sys.argv and "--outage-only" not in sys.argv:
             retained(endpoint)
-        if "--celeborn-only" not in sys.argv:
+        if "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
             if "--ranges-only" not in sys.argv:
                 join(endpoint)
                 corruption(endpoint)

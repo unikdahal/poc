@@ -14,6 +14,7 @@ object PolarisRecoveryIT {
     val credential = Paths.get(args(1)).toAbsolutePath
     val options = Map(
       "mode" -> "local",
+      "icebergTagRetentionSeconds" -> "3600",
       "spark.sql.catalog.polaris" -> "org.apache.iceberg.spark.SparkCatalog",
       "spark.sql.catalog.polaris.type" -> "rest",
       "spark.sql.catalog.polaris.uri" -> base,
@@ -52,7 +53,21 @@ object PolarisRecoveryIT {
       spark.sql(s"INSERT INTO $table VALUES (31)")
       val replacement = spark.newSession()
       require(replacement.sql(s"SELECT SUM(id) FROM $table").head().getLong(0) == 42L)
-      require(result(replacement, store.claim(300000, 2).get) == 11L)
+      val owner = store.claim(300000, 3).get
+      require(result(replacement, owner) == 11L)
+      val sink = s"polaris.$namespace.result"
+      spark.sql(s"CREATE TABLE $sink (id BIGINT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
+      val writer = new IcebergAppend(replacement, store, owner, sink, "result", options)
+      val intent = writer.stage(replacement.range(0, 17, 1, 2).toDF())
+      require(spark.table(sink).count() == 0)
+      spark.sql(s"INSERT INTO $sink VALUES (100)")
+      writer.promote(intent)
+      store.retry(owner)
+      val recovered = new IcebergAppend(spark.newSession(), store, store.claim(300000, 3).get,
+        sink, "result", options)
+      recovered.publish(recovered.recover().get)
+      require(spark.table(sink).count() == 18)
+      println("Polaris recovered an acknowledged Iceberg transaction without repeating the append.")
       println("Polaris snapshot recovery passed. Current sum 42, recovered sum 11.")
     } finally {
       try spark.stop() finally store.close()

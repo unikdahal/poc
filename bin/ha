@@ -20,6 +20,9 @@ if [[ ${1:-} == pod ]]; then
   shift
   main=org.apache.spark.sql.ha.KubernetesDriver
   memory=${HA_DRIVER_MEMORY:-4g}
+elif [[ ${1:-} == reap-executors ]]; then
+  shift
+  main=org.apache.spark.sql.ha.ExecutorReaper
 elif [[ ${1:-} == check-native ]]; then
   shift
   main=org.apache.spark.sql.ha.CometPreflight

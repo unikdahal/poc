@@ -1,0 +1,89 @@
+package org.apache.spark.sql.ha
+
+import java.nio.file.Files
+import java.sql.SQLException
+import java.util.UUID
+import java.util.concurrent.{Callable, CountDownLatch, Executors, TimeUnit, TimeoutException}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.util.Utils
+import org.junit.Assert._
+import org.junit.Test
+
+class OperationsTest {
+  @Test def transientMonitorAndSuppressedRollback(): Unit = {
+    val lease = new LeaseMonitor(4000, System.nanoTime())
+    var calls = 0
+    assertEquals("ok", lease.renew {
+      calls += 1
+      if (calls <= 2) throw new SQLException("connection failure", "08006")
+      "ok"
+    })
+    assertEquals(3, calls)
+    val original = new SQLException("statement failure", "42000")
+    assertSame(original, assertThrows(classOf[SQLException], () => lease.renew(throw original)))
+    assertThrows(classOf[Fenced], () => lease.renew(throw new Fenced()))
+    val blocked = new LeaseMonitor(300, System.nanoTime())
+    assertThrows(classOf[TimeoutException], () => blocked.renew(Thread.sleep(5000L)))
+    val rollback = new SQLException("rollback failure")
+    RunStore.preserve(original)(throw rollback)
+    assertSame(rollback, original.getSuppressed.head)
+  }
+
+  @Test def coexistingOperationsAndDurableArrowFetch(): Unit = {
+    val dir = Files.createTempDirectory("ha-ops")
+    val key = KeyRef.admit(Files.write(dir.resolve("key"), new Array[Byte](32)).toString)
+    val url = s"jdbc:h2:mem:${UUID.randomUUID()};DB_CLOSE_DELAY=-1"
+    val spark = SparkSession.builder().master("local[2]").appName("operations")
+      .config("spark.ui.enabled", "false").config("spark.sql.warehouse.dir", dir.toString)
+      .withExtensions(RecoverySQL.install).getOrCreate()
+    val workers = Executors.newFixedThreadPool(2)
+    try {
+      def service = new SqlOperations(spark, id => new RunStore(url, id), key,
+        dir.resolve("objects").toString, "tests")
+      val ops = service
+      val handle = UUID.randomUUID()
+      val a = OperationId("alpha", "alice", handle)
+      val b = OperationId("beta", "alice", handle)
+      val ready = new CountDownLatch(2)
+      def submit(id: OperationId, n: Int) = workers.submit(new Callable[ArrowResult] {
+        def call(): ArrowResult = {
+          ready.countDown()
+          require(ready.await(20, TimeUnit.SECONDS))
+          ops.execute(id, s"SELECT id FROM range(0,$n,1,1)")
+        }
+      })
+      val left = submit(a, 5000)
+      val right = submit(b, 10)
+      val result = left.get(90, TimeUnit.SECONDS)
+      assertEquals(5000L, result.rows)
+      assertEquals(2, result.pages.length)
+      assertEquals(10L, right.get(90, TimeUnit.SECONDS).rows)
+      assertEquals(4096L, service.rows(a, 1).head.getLong(0))
+      val first = ops.fetch(a, 0)
+      assertArrayEquals(first, service.fetch(a, 0))
+      assertFalse(java.util.Arrays.equals(first, service.fetch(b, 0)))
+      assertEquals(result, service.execute(a, "SELECT id FROM range(0,5000,1,1)"))
+      assertThrows(classOf[IllegalArgumentException], () => ops.execute(a, "SELECT 1"))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        ops.fetch(a.copy(principal = "mallory"), 0))
+      assertEquals(1L, spark.sql("SELECT 42").count())
+      assertTrue(QueryScopes.current(spark).isEmpty)
+      val files = Files.walk(dir)
+      try assertFalse(files.anyMatch(p => p.toString.endsWith(".parquet"))) finally files.close()
+    } finally {
+      workers.shutdownNow()
+      spark.stop()
+      Utils.deleteRecursively(dir.toFile)
+    }
+  }
+
+  @Test def skewAndMetadata(): Unit = {
+    val proof = Array(Proof(6, 1), Proof(25, 1), Proof(3, 1))
+    assertEquals(Vector(0 -> 1, 1 -> 2, 2 -> 3), Archive.grouping(proof, 10))
+    val payload = Codec.encode(Array.fill(2000)(Proof(1024, 23)))
+    val packed = RunStore.pack(payload)
+    assertTrue(packed.length < payload.length / 8)
+    assertEquals(payload, RunStore.unpack(packed))
+    assertEquals("zstd:abc", RunStore.unpack(RunStore.pack("zstd:abc")))
+  }
+}

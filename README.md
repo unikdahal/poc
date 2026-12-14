@@ -1,12 +1,12 @@
 # Spark batch driver high availability
 
-A replacement **Spark 3.5.8** driver can reuse completed shuffle ranges after the original Spark application disappears. Submit a deterministic SQL query and a run ID. PostgreSQL selects the owner, records each accepted range and publishes the winning Parquet result. Kubernetes starts the replacement driver. Streaming, resuming arbitrary JVM code and external write transactions are outside this contract.
+A replacement **Spark 3.5.8** driver can reuse completed shuffle ranges after the original Spark application disappears. Submit a deterministic SQL query and a run ID. PostgreSQL selects the owner, records each accepted range and publishes the winning result. Kubernetes can start a replacement driver. The same SQL execution rules support interactive Arrow results, Parquet output and a single Iceberg append. Streaming and arbitrary driver code are outside the recovery contract.
 
-[Design](DESIGN.md) · [Architecture and diagrams](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md) · [Iceberg and Polaris](docs/iceberg.md) · [S3 checkpoints](docs/s3.md) · [Operations](docs/operations.md) · [Failure tests](bin/integration-test)
+[Design](DESIGN.md) · [Architecture and diagrams](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md) · [Iceberg and Polaris](docs/iceberg.md) · [S3 checkpoints and output](docs/s3.md) · [Embedding, Kyuubi and Flight SQL](docs/sql.md) · [Operations](docs/operations.md) · [Failure tests](bin/integration-test)
 
 ## Submit a query
 
-Use `sql=` or set `sqlFile=/absolute/path/query.sql` for multiline queries. The runner discovers eligible hash and single-partition exchanges from the physical plan. Once the run succeeds, use [`status`](docs/kubernetes.md#inspect-or-intervene) to read the exact `HA OUTPUT result` pointer. One file can also describe a sequence of named queries for jobs that publish intermediate results.
+Use `sql=` or set `sqlFile=/absolute/path/query.sql` for multiline queries. The runner discovers eligible hash, range and single-partition exchanges from the physical plan. Once the run succeeds, use [`status`](docs/kubernetes.md#inspect-or-intervene) to read the exact `HA OUTPUT result` pointer. One file can also describe a sequence of named queries for jobs that publish intermediate results.
 
 ```properties
 sql=SELECT account_id, SUM(amount) AS total FROM sales GROUP BY account_id
@@ -19,7 +19,7 @@ spark.master=k8s://https://kubernetes.default.svc:443
 spark.celeborn.master.endpoints=celeborn-master.internal:9097
 ```
 
-The example assumes mounted credentials, an S3A provider and network access. Start with the [Kubernetes Job](deploy/kubernetes/job.yaml) and its [configuration](deploy/kubernetes/job.properties). For an Iceberg input, use a configured three-part reference such as `polaris.analytics.sales` directly in the query. Each run pins its table UUID and snapshot. Publication is a Parquet pointer even when inputs come from Iceberg.
+The example assumes mounted credentials, an S3A provider and network access. Start with the [Kubernetes Job](deploy/kubernetes/job.yaml) and its [configuration](deploy/kubernetes/job.properties). For an Iceberg input, use a configured three-part reference such as `polaris.analytics.sales` directly in the query. Each run pins its table UUID and snapshot. Use `icebergOutput=polaris.analytics.daily_totals` and an explicit `checkpointRoot` for a [recoverable append](docs/iceberg.md#recovering-an-append). Interactive engines can use [SqlOperations](docs/sql.md) to fetch committed Arrow pages without materializing a Parquet table.
 
 ```mermaid
 flowchart LR
@@ -28,22 +28,23 @@ flowchart LR
   D --> X["Spark SQL + Comet"]
   X --> C["Celeborn workers"]
   C -->|retained locations| P
-  C -->|archive mode| F[("S3A / HDFS / POSIX")]
+  C -->|archive or hybrid| F[("S3A / HDFS / POSIX")]
   J --> R["Replacement driver"]
   P --> R
   F --> R
   C --> R
-  R --> O["Published Parquet result"]
+  R --> O["Parquet pointer, Iceberg snapshot or Arrow pages"]
 ```
 
 | `shuffleStorage` | What is persisted | Failure coverage |
 | --- | --- | --- |
 | `archive` (default) | Verified, encrypted packs copied by executors and indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. New pushes still need Celeborn. |
+| `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
-For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Use a private Celeborn deployment without client authentication for this path. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
+Archive and hybrid allow authenticated Celeborn with a fresh application per driver term. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Use a private Celeborn deployment without client authentication for this path. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
 
-On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. Encryption and transport still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
+On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. The writer encrypts a borrowed IPC buffer into pooled direct memory and hands it to Celeborn. Encryption providers and the recovery decoder can still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
 
 ## Build the pinned forks
 
@@ -76,9 +77,14 @@ Use the default release profile for deployment. `HA_COMET_PROFILE=debug` shorten
 | Lose the entire application, Celeborn and source data after sealing | Read four archived ranges with no source maps. |
 | Kill after the final exchange of a join | Skip both scans and the join. |
 | Corrupt one pack | Block publication. Approved replay replaces only that range. |
+| Stop and restart the PostgreSQL test primary during a lease | Retry the monitor and finish in the same driver term. |
 | Freeze a driver | Revoke the term and publish one result. |
 
 [CheckOutput](src/test/scala/org/apache/spark/sql/ha/CheckOutput.scala) checks counts and sums by reading Parquet independently. The [CI workflow](.github/workflows/recovery.yml) uses real local processes. Validate cluster scheduling, replicated storage, catalog credentials and network failure behavior in staging.
+
+## Verification
+
+Run `mvn -B -Pgateways package` to include the Kyuubi and Flight SQL adapters. Their APIs come from the embedding server. Run `bin/benchmark --postgres --concurrent` after packaging for the stock, retained and archive timings plus two simultaneous hybrid queries. Use `bin/benchmark --planner-only` to validate skewed joins and dynamic partition pruning across recovery. The [architecture guide](docs/architecture.md#cost-model) explains what the benchmark measures. The [Kubernetes drill](docs/kubernetes.md#single-node-failure-drill) kills a real driver and tests executor cleanup.
 
 ## Local example
 
@@ -103,4 +109,4 @@ bin/ha run local-001 examples/query.properties
 bin/ha status local-001 examples/query.properties
 ```
 
-H2 is limited to local testing. Use [Kubernetes and PostgreSQL](docs/kubernetes.md) for deployment. The [multi-step example](examples/rollup.properties) and [interactive recovery example](docs/recovery.html) show partial map reuse. Open the HTML file locally to compare the two storage policies and simulate an unreadable range.
+H2 is limited to local testing. Use [Kubernetes and PostgreSQL](docs/kubernetes.md) for deployment. The [multi-step example](examples/rollup.properties) and [interactive recovery example](docs/recovery.html) show partial map reuse. Open the HTML file locally to compare the three storage policies and simulate an unreadable range.

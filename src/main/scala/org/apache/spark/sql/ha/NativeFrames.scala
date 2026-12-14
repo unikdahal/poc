@@ -35,7 +35,7 @@ private[ha] object NativeFrames {
     * to the client before releasing the borrowed native frame. */
   private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext) extends CelebornMapOutputPusher {
-    private val client = remote.client
+    private val client = remote.taskClient(ctx)
     private val crypto = remote.key.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
@@ -58,19 +58,26 @@ private[ha] object NativeFrames {
       require(!closed.get && !committed && !ctx.isInterrupted() && part >= 0 && part < reducers)
       val length = block.remaining()
       require(length >= 20 && length <= maxFrameBytes())
-      val size = length + Overhead
-      val frame = ByteBuffer.allocate(size).putInt(size).putInt(map).putInt(sequence)
-        .putInt(1).putInt(length).put(block).array()
-      totals(part) = totals(part) + CelebornIO.sign(frame)
-      sizes(part) = Math.addExact(sizes(part), length.toLong)
-      val packet = crypto.encode(frame, part, ctx.taskAttemptId(), sequence, encodedBlock = true)
-      sequence = Math.incrementExact(sequence)
-      require(client.pushData(id, map, attempt, part, packet, 0, packet.length, maps, reducers) > 0,
-        "Celeborn rejected a native frame")
+      val capacity = length + Overhead + 36
+      val bytes = io.netty.buffer.PooledByteBufAllocator.DEFAULT.directBuffer(capacity, capacity)
+      var handedOff = false
+      try {
+        val packet = bytes.nioBuffer(0, capacity)
+        val proof = crypto.encodeBlock(block, map, part, ctx.taskAttemptId(), sequence, packet)
+        totals(part) = totals(part) + proof
+        sizes(part) = Math.addExact(sizes(part), length.toLong)
+        sequence = Math.incrementExact(sequence)
+        val release = new Runnable { def run(): Unit = { bytes.release(); () } }
+        // pushRawData owns release on every path including exception, zero and retry.
+        handedOff = true
+        require(client.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
+          "Celeborn rejected a native frame")
+      } finally if (!handedOff) bytes.release()
     }
 
     override def finish(): Array[Long] = synchronized {
       require(!closed.get && !committed && !ctx.isInterrupted())
+      CelebornIO.authorize(ctx)
       client.mapperEnd(id, map, attempt, maps, reducers)
       committed = true
       sizes
@@ -87,6 +94,8 @@ private[ha] object NativeFrames {
     * A short-circuit consumer still verifies the opened reducer at task completion. */
   private final class Blocks(remote: Endpoint, pieces: Iterator[(Seal, Int)], ctx: TaskContext,
       conf: SerializableConfiguration) extends InputStream with CometShuffleReadFailureHandler {
+    private val cursor = new Storage.PackCursor(conf.value, ctx)
+    private lazy val client = remote.taskClient(ctx)
     private var frames: CelebornIO.Frames = _
     private var block = ByteBuffer.allocate(0)
     private var id = 0
@@ -108,8 +117,8 @@ private[ha] object NativeFrames {
           id = seal.shuffle
           archive = seal.useArchive(remote.app, ctx.attemptNumber() > 0)
           val key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
-          val source = if (archive) seal.archive.get.open(conf.value, reducer)
-            else CelebornIO.stream(remote.client, seal, reducer, ctx, CelebornIO.noMetrics)
+          val source = if (archive) seal.archive.get.open(cursor, reducer)
+            else CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
           frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer)
         }
       }
@@ -154,13 +163,8 @@ private[ha] object NativeFrames {
       Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
 
     override def compute(split: Partition, ctx: TaskContext): Iterator[ColumnarBatch] = {
-      val pieces = split.asInstanceOf[RetainedPartition].spec match {
-        case CoalescedPartitionSpec(from, end, _) => for {
-          r <- (from until end).iterator
-          seal <- seals.iterator if seal.totals(r).bytes > 0
-        } yield (seal, r)
-        case other => throw new IllegalArgumentException(s"Unsupported AQE read $other")
-      }
+      val pieces = split.asInstanceOf[RetainedPartition].slices(seals)
+        .filter { case (seal, r) => seal.totals(r).bytes > 0 }
       val stream = new Blocks(remote, pieces, ctx, hadoop)
       val util = new NativeUtil()
       val decoder = try NativeBatchDecoderIterator(stream, decode, new Native(), util,

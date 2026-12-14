@@ -12,6 +12,9 @@ class QueryTest {
       Driver.validateInputs(CatalystSqlParser.parseQuery(sql), Set("source"))
     validate("SELECT * FROM source")
     validate("SELECT * FROM range(3)")
+    validate("SELECT * FROM source WHERE id IN (SELECT id FROM source)")
+    validate("SELECT (SELECT MAX(id) FROM source) FROM source")
+    validate("SELECT * FROM source s WHERE EXISTS (SELECT 1 FROM source x WHERE s.id=x.id)")
     Seq("SELECT * FROM other", "SELECT * FROM db.source", "SELECT * FROM parquet.`/unknown`",
       "SELECT * FROM source WHERE id IN (SELECT id FROM other)").foreach { sql =>
       assertThrows(classOf[IllegalArgumentException], () => validate(sql))

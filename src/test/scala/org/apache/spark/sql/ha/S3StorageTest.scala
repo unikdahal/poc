@@ -20,11 +20,10 @@ class S3StorageTest {
     prefix + "path.style.access" -> "true",
     prefix + "aws.credentials.provider" -> "com.amazonaws.auth.EnvironmentVariableCredentialsProvider")
 
-  @Test def onlyCheckpointsUseS3(): Unit = {
+  @Test def explicitDestinationsUseS3(): Unit = {
     Storage.validatePaths(Seq("/snapshot"), "hdfs://ns/results", root)
     Storage.validatePaths(Seq("/snapshot"), "/results", root)
-    assertThrows(classOf[IllegalArgumentException], () =>
-      Storage.validatePaths(Nil, root, "/local"))
+    Storage.validatePaths(Nil, root, "/local")
     assertThrows(classOf[IllegalArgumentException], () =>
       Storage.validatePaths(Seq(root), "/local", "/archives"))
     val conf = new Configuration(false)
@@ -92,10 +91,40 @@ class S3StorageTest {
       prefix + "multipart.threshold" -> "5M",
       prefix + "fast.upload.buffer" -> "array")
     S3.validate(root, config, production = false)
+    val settings = new SparkConf(false).setAll(config).setMaster("local[2]")
+      .setAppName("s3-output").set("spark.ui.enabled", "false")
+    S3.output(settings, root)
+    val spark = org.apache.spark.sql.SparkSession.builder().config(settings).getOrCreate()
+    val db = new RunStore("jdbc:h2:mem:s3output;DB_CLOSE_DELAY=-1", "object-writer")
+    try {
+      db.init("request")
+      val owner = db.claim(120000, 2).get
+      def journal(who: Owner) = new OutputJournal(db, who, "result",
+        "s3a://ha-test/results/" + db.status.application, spark.sparkContext.hadoopConfiguration, true)
+      val data = spark.range(0, 1000, 1, 2)
+      val out = journal(owner).intent(data.schema.json)
+      data.write.parquet(out.path)
+      db.retry(owner)
+      val next = db.claim(120000, 2).get
+      val adopted = journal(next).adopt().get
+      assertEquals(out.path, adopted.path)
+      assertEquals(1000L, spark.read.parquet(adopted.path).count())
+      assertEquals("SUCCEEDED", db.status.state)
+    } finally {
+      db.close()
+      spark.stop()
+    }
     val conf = SparkHadoopUtil.get.newConfiguration(new SparkConf(false).setAll(config))
     val fs = new Path(root).getFileSystem(conf)
     try {
       assertEquals("org.apache.hadoop.fs.s3a.S3AFileSystem", fs.getClass.getName)
+      val pack = Storage.uniquePath(new Path(root), ".pack")
+      val size = Storage.writeFile(conf, pack)(_.write(Array[Byte](1, 2, 3)))
+      val status = Storage.packStatus(fs, pack, size, 9, 0, retry = false)
+      assertSame(status, Storage.packStatus(fs, pack, size, 9, 0, retry = false))
+      assertNotSame(status, Storage.packStatus(fs, pack, size, 9, 1, retry = false))
+      assertNotSame(status, Storage.packStatus(fs, pack, size, 9, 0, retry = true))
+      assertTrue(fs.delete(pack, false))
       exercise(conf, root, 6 * 1024 * 1024 + 1)
     } finally fs.close()
   }

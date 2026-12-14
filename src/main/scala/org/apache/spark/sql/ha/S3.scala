@@ -11,6 +11,21 @@ import org.apache.hadoop.fs.Path
   * Do not instantiate credential providers or contact the bucket during admission.
   */
 private[ha] object S3 {
+  def output(conf: org.apache.spark.SparkConf, root: String): Unit = {
+    val bucket = validateRoot(root)
+    conf.set("spark.sql.sources.commitProtocolClass",
+      "org.apache.spark.internal.io.cloud.PathOutputCommitProtocol")
+      .set("spark.sql.parquet.output.committer.class",
+        "org.apache.spark.internal.io.cloud.BindingParquetOutputCommitter")
+      .set("spark.hadoop.mapreduce.outputcommitter.factory.scheme.s3a",
+        "org.apache.hadoop.fs.s3a.commit.S3ACommitterFactory")
+    Seq("committer.name" -> "magic", "committer.magic.enabled" -> "true",
+      "committer.abort.pending.uploads" -> "false").foreach { case (key, value) =>
+      conf.set("spark.hadoop.fs.s3a." + key, value)
+      conf.set(s"spark.hadoop.fs.s3a.bucket.$bucket.$key", value)
+    }
+  }
+
   def validateRoot(value: String): String = {
     val uri = Try(new URI(value)).getOrElse(throw new IllegalArgumentException("Invalid S3A root"))
     val bucket = uri.getHost

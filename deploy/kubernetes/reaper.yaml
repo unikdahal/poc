@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: batch-ha-reaper, namespace: batch-ha}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: batch-ha-reaper, namespace: batch-ha}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: batch-ha-reaper, namespace: batch-ha}
+subjects:
+  - {kind: ServiceAccount, name: batch-ha-reaper, namespace: batch-ha}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: batch-ha-reaper}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: batch-ha-reaper, namespace: batch-ha}
+spec:
+  schedule: "* * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 90
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: batch-ha-reaper
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 185
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: reaper
+              image: registry.example.com/batch-ha:replace-with-immutable-release
+              args: [reap-executors]
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: ["ALL"]}
+              env:
+                - name: POD_NAMESPACE
+                  valueFrom:
+                    fieldRef: {fieldPath: metadata.namespace}
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {cpu: "1", memory: 768Mi}

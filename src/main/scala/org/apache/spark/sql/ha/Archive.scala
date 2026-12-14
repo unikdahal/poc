@@ -48,11 +48,13 @@ object KeyRef {
 /** Each shuffle has a distinct subkey. Within that shuffle, the Spark task attempt ID
   * and its monotonic frame counter form a unique 96-bit nonce, including task retries.
   */
+private[ha] object FrameCipher { val Max: Int = 64 * 1024 * 1024 }
+
 private[ha] final class FrameCipher(key: SecretKeySpec) {
   private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
   private val Header = 20
   private val Tag = 16
-  private val Max = 16 * 1024 * 1024
+  private val Max = FrameCipher.Max
 
   private def setup(mode: Int, bytes: Array[Byte], reducer: Int): Unit = {
     cipher.init(mode, key, new GCMParameterSpec(128, bytes, 8, 12))
@@ -72,6 +74,31 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     setup(Cipher.ENCRYPT_MODE, bytes, reducer)
     require(cipher.doFinal(compressed, 0, compressed.length, bytes, Header) == size - Header)
     bytes
+  }
+
+  /** Consume a borrowed IPC block without copying plaintext into a JVM array.
+    * The caller retains the resulting direct ciphertext until Celeborn releases it. */
+  def encodeBlock(block: ByteBuffer, map: Int, reducer: Int, attempt: Long,
+      sequence: Int, output: ByteBuffer): Proof = {
+    val size = Math.addExact(block.remaining(), 52)
+    require(size <= Max && attempt >= 0 && sequence >= 0)
+    val header = ByteBuffer.allocate(20).putInt(size).putInt(map).putInt(sequence)
+      .putInt(1).putInt(block.remaining()).array()
+    val sha = MessageDigest.getInstance("SHA-256")
+    sha.update(header)
+    sha.update(block.duplicate())
+    val digest = sha.digest()
+    val packet = ByteBuffer.allocate(Header).putInt(size + Header + Tag).putInt(-size)
+      .putLong(attempt).putInt(sequence).array()
+    setup(Cipher.ENCRYPT_MODE, packet, reducer)
+    output.put(packet)
+    cipher.update(ByteBuffer.wrap(header), output)
+    cipher.update(block.duplicate(), output)
+    cipher.doFinal(ByteBuffer.wrap(digest), output)
+    require(output.position() == size + Header + Tag)
+    output.flip()
+    val hash = ByteBuffer.wrap(digest)
+    Proof(size, 1, hash.getLong(), hash.getLong())
   }
 
   def decode(in: DataInputStream, first: Int, reducer: Int): Array[Byte] = {
@@ -119,6 +146,11 @@ case class Archive(app: String, packs: Array[Pack]) {
     require(expected == totals.length)
   }
 
+  def open(cursor: Storage.PackCursor, reducer: Int): InputStream = {
+    val pack = packs.find(p => p.first <= reducer && reducer < p.end).get
+    cursor.open(pack, reducer - pack.first)
+  }
+
   def open(conf: Configuration, reducer: Int): InputStream = {
     val pack = packs.find(p => p.first <= reducer && reducer < p.end).get
     val i = reducer - pack.first
@@ -134,7 +166,7 @@ private[ha] object Archive {
     var first = 0
     var size = 0L
     totals.indices.foreach { i =>
-      if (size >= target || i - first >= 128) {
+      if (size >= target || (size > 0 && totals(i).bytes > target - size) || i - first >= 128) {
         packs += first -> i
         first = i
         size = 0

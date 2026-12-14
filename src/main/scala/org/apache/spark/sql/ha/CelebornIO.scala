@@ -21,8 +21,75 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, U
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 
 case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef) {
-  def client: ShuffleClient = ShuffleClient.get(app, host, port,
-    SparkUtils.fromSparkConf(SparkEnv.get.conf), UserIdentifier(tenant, user))
+  def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get())
+  def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx)
+}
+
+/** The fork caches clients by application id in each JVM. A long-lived engine
+  * must release just its own client. Active tasks pin the endpoint, including
+  * reads from native callback threads where TaskContext.get() is unavailable. */
+object Endpoint {
+  import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
+  private class Entry(val endpoint: Endpoint, val client: ShuffleClient, val driver: Boolean) {
+    val tasks = scala.collection.mutable.Set.empty[Long]
+    var lastUse = System.nanoTime()
+    var closing = false
+  }
+  private val clients = new ConcurrentHashMap[String, Entry]()
+  private val cleanup = org.apache.spark.util.ThreadUtils.newDaemonSingleThreadScheduledExecutor("ha-client-cleanup")
+  cleanup.scheduleWithFixedDelay(new Runnable {
+    override def run(): Unit = clients.keySet().asScala.foreach { id =>
+      try clients.computeIfPresent(id, (_, entry) => {
+        if (!entry.driver && entry.tasks.isEmpty &&
+            System.nanoTime() - entry.lastUse > TimeUnit.SECONDS.toNanos(30)) remove(entry)
+        else entry
+      }) catch { case NonFatal(e) =>
+        System.err.println(s"HA CLIENT_CLEANUP_FAILED cause=${e.getClass.getName}")
+      }
+    }
+  }, 15L, 15L, TimeUnit.SECONDS)
+
+  private def remove(entry: Entry): Entry = {
+    ShuffleClient.removeInstance(entry.client)
+    null
+  }
+
+  private def acquire(ep: Endpoint, ctx: TaskContext): ShuffleClient = {
+    require(ep.port > 0 && ep.host.nonEmpty, "No live Celeborn manager")
+    val entry = clients.compute(ep.app, (_, old) => {
+      if (old != null && old.endpoint != ep) {
+        require(old.tasks.isEmpty, "Old Celeborn endpoint still has active tasks")
+        remove(old)
+      }
+      val current = if (old != null && old.endpoint == ep) old else {
+        val env = SparkEnv.get
+        val client = ShuffleClient.get(ep.app, ep.host, ep.port,
+          SparkUtils.fromSparkConf(env.conf), UserIdentifier(ep.tenant, ep.user))
+        new Entry(ep, client, env.executorId == "driver")
+      }
+      require(!current.closing, "Retired Celeborn endpoint")
+      if (ctx != null && current.tasks.add(ctx.taskAttemptId())) {
+        ctx.addTaskCompletionListener[Unit] { _ =>
+          clients.computeIfPresent(ep.app, (_, held) => {
+            if (held eq current) {
+              held.tasks.remove(ctx.taskAttemptId())
+              held.lastUse = System.nanoTime()
+            }
+            if (held.closing && held.tasks.isEmpty) remove(held) else held
+          })
+        }
+      }
+      current
+    })
+    entry.client
+  }
+
+  private[ha] def release(ep: Endpoint): Unit = {
+    clients.computeIfPresent(ep.app, (_, entry) => {
+      if (entry.endpoint == ep) entry.closing = true
+      if (entry.closing && entry.tasks.isEmpty) remove(entry) else entry
+    })
+  }
 }
 
 // A reducer receives frames from multiple maps in arbitrary order. Include the map and
@@ -95,7 +162,7 @@ object Codec {
 }
 
 object CelebornIO {
-  private val MaxFrame = 16 * 1024 * 1024
+  private val MaxFrame = FrameCipher.Max
   private val TargetFrame = 128 * 1024
   private val Header = 16
   private val Footer = 32
@@ -126,10 +193,20 @@ object CelebornIO {
     bytes.write(new Array[Byte](Header))
   }
 
+  private[ha] def authorize(ctx: TaskContext): Unit = {
+    val env = SparkEnv.get
+    if (env.conf.getBoolean("spark.speculation", false) &&
+        !env.outputCommitCoordinator.canCommit(ctx.stageId(), ctx.stageAttemptNumber(),
+          ctx.partitionId(), ctx.attemptNumber())) {
+      throw new org.apache.spark.executor.CommitDeniedException("Losing shuffle attempt",
+        ctx.stageId(), ctx.partitionId(), ctx.attemptNumber())
+    }
+  }
+
   /** Each range has a new Celeborn ID and a dense, range-local map index. */
   def write(endpoint: Endpoint, shuffle: Int, first: Int, maps: Int,
       layout: Partitioning, attrs: Seq[Attribute], context: TaskContext,
-      rows: Iterator[InternalRow]): Receipt = {
+      rows: Iterator[InternalRow], bounds: Option[org.apache.spark.Partitioner] = None): Receipt = {
     val client = endpoint.client
     val map = context.partitionId() - first
     val attempt = Math.toIntExact(context.taskAttemptId())
@@ -139,19 +216,26 @@ object CelebornIO {
       case hash: HashPartitioning =>
         val projection = UnsafeProjection.create(Seq(hash.partitionIdExpression), attrs)
         (row: InternalRow) => projection(row).getInt(0)
+      case range: org.apache.spark.sql.catalyst.plans.physical.RangePartitioning =>
+        val projection = UnsafeProjection.create(range.ordering.map(_.child), attrs)
+        val partitioner = bounds.get
+        (row: InternalRow) => partitioner.getPartition(projection(row))
       case SinglePartition => (_: InternalRow) => 0
       case other => throw new IllegalArgumentException(other.toString)
     }
     val buffers = new java.util.LinkedHashMap[Int, Buffer](64, 0.75f, true)
-    // Spread the buffer budget across reducers to avoid evicting on almost every
-    // row when a query has hundreds of hash partitions.
-    val maxBuffers = math.min(4096, reducers)
-    val threshold = math.min(TargetFrame, 16 * 1024 * 1024 / maxBuffers)
+    // Allocate lazily and flush the largest active buffer at the task budget.
+    // A cold reducer keeps its rows even when thousands of others become active.
+    val budget = SparkEnv.get.conf.getSizeAsBytes("spark.ha.rowBufferBytes", "64m")
+    require(budget >= TargetFrame && budget <= 1024L * 1024 * 1024)
+    var buffered = 0L
+    val threshold = TargetFrame
     val crypto = endpoint.key.cipher(endpoint.app, shuffle)
     val totals = Array.fill(reducers)(Proof())
     var sequence = 0
     def flush(reducer: Int): Unit = {
       val buffer = buffers.remove(reducer)
+      buffered -= buffer.bytes.size()
       buffer.bytes.write(new Array[Byte](Footer))
       val frame = buffer.bytes.toByteArray
       ByteBuffer.wrap(frame).putInt(frame.length).putInt(map).putInt(sequence).putInt(buffer.count)
@@ -170,17 +254,22 @@ object CelebornIO {
         val value = toUnsafe(row)
         val size = value.getSizeInBytes
         require(size <= MaxFrame - Header - Footer - 4, "Row exceeds the protected exchange frame limit")
-        if (!buffers.containsKey(reducer) && buffers.size() >= maxBuffers)
-          flush(buffers.keySet().iterator().next())
         if (buffers.containsKey(reducer) && buffers.get(reducer).bytes.size() + 4 + size > threshold)
           flush(reducer)
-        val b = buffers.computeIfAbsent(reducer, _ => new Buffer)
+        while (buffered + Header + 4L + size > budget && !buffers.isEmpty) {
+          // Sample the cold end of the access-ordered map to bound eviction cost.
+          val cold = buffers.entrySet().iterator().asScala.take(16)
+          flush(cold.maxBy(_.getValue.bytes.size()).getKey)
+        }
+        val b = buffers.computeIfAbsent(reducer, _ => { buffered += Header; new Buffer })
+        buffered += 4L + size
         b.out.writeInt(size)
         b.out.write(value.getBytes)
         b.count += 1
         if (b.bytes.size() >= threshold) flush(reducer)
       }
       while (!buffers.isEmpty) flush(buffers.keySet().iterator().next())
+      authorize(context)
       client.mapperEnd(shuffle, map, attempt, maps, reducers)
       Receipt(map, attempt, totals)
     } finally client.cleanup(shuffle, map, attempt)
@@ -229,6 +318,7 @@ object CelebornIO {
   // Keep a single completion callback per task, even for large coalesced reads.
   final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext,
       conf: org.apache.hadoop.conf.Configuration) {
+    private val cursor = new Storage.PackCursor(conf, context)
     private lazy val client = endpoint.client
     private val stats = context.taskMetrics().createTempShuffleReadMetrics()
     private val metrics = new MetricsCallback {
@@ -263,7 +353,7 @@ object CelebornIO {
       fromArchive = seal.useArchive(endpoint.app, context.attemptNumber() > 0)
       val crypto = endpoint.key.cipher(app, shuffle)
       checked {
-        val input = if (fromArchive) seal.archive.get.open(conf, reducer)
+        val input = if (fromArchive) seal.archive.get.open(cursor, reducer)
           else stream(client, seal, reducer, context, metrics)
         val frames = new Frames(input, fields, target, Some(crypto), reducer)
         active = Some(frames)

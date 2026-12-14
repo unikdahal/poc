@@ -43,4 +43,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/s3"
           "$RUNNER_TEMP/s3/bin/pip" install 'moto[server]>=5,<6'
           "$RUNNER_TEMP/s3/bin/python" bin/test-s3
-          "$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/integration-test --ranges-only --s3
+          "$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/integration-test --ranges-only --s3 --hybrid --authenticated
+      - name: Exercise SQL gateways and concurrent native shuffles
+        run: |
+          mvn -B -ntp -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
+          bin/benchmark --postgres --rows 100000 --warmups 0 --repeats 1 --concurrent
+          bin/benchmark --planner-only

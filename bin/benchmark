@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Benchmark the packaged pinned forks on a fresh loopback Celeborn deployment."""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import shutil
+import statistics
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--rows", type=int, default=1000000)
+parser.add_argument("--warmups", type=int, default=2)
+parser.add_argument("--repeats", type=int, default=5)
+parser.add_argument("--postgres", action="store_true")
+parser.add_argument("--concurrent", action="store_true", help="also test two simultaneous hybrid queries")
+parser.add_argument("--planner-only", action="store_true", help="verify AQE skew and dynamic partition pruning")
+parser.add_argument("--keep", action="store_true")
+args = parser.parse_args()
+if args.rows < 4096 or args.warmups < 0 or args.repeats < 1:
+    parser.error("Expected rows >= 4096, warmups >= 0, repeats >= 1")
+lab = runpy.run_path(str(Path(__file__).resolve().with_name("integration-test")))
+work = lab["WORK"]
+print("Logs in", work, flush=True)
+try:
+    port = lab["services"]()
+    cp = os.pathsep.join([str(lab["TARGET"] / "test-classes"), str(lab["TARGET"] / "batch-ha-0.1.0.jar"), lab["CP"]])
+    modes = ["stock", "celeborn", "archive"] + (["concurrent"] if args.concurrent else [])
+    if args.planner_only:
+        modes = []
+        process = lab["start"]("planner.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
+            "org.apache.spark.sql.ha.PlannerRecoveryIT", str(port), str(work)])
+        if process.wait(timeout=300):
+            raise RuntimeError(f"Planner verification failed. See {work / 'planner.log'}")
+        print("AQE skew and dynamic partition pruning passed")
+    for mode in modes:
+        name = mode + ".log"
+        process = lab["start"](name, [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
+            "org.apache.spark.sql.ha.OverheadBenchmark", mode, str(port), str(work),
+            str(args.rows), str(args.warmups), str(args.repeats)])
+        if process.wait(timeout=600):
+            raise RuntimeError(f"{mode} failed. See {work / name}")
+        log = (work / name).read_text()
+        if mode != "stock":
+            assert "format=comet-ipc" in log
+        if mode == "concurrent":
+            assert "CONCURRENT PASSED" in log and "format=spark-row" in log
+            print("Concurrent hybrid range recovery and isolation passed")
+            continue
+        samples = [float(line.split()[2]) for line in log.splitlines()
+                   if line.startswith("BENCH ")][args.warmups:]
+        assert len(samples) == args.repeats
+        median = statistics.median(samples)
+        if mode == "stock":
+            baseline = median
+        print(f"{mode} median_ms={median:.3f} overhead={median / baseline - 1:+.1%} samples_ms={samples}",
+              flush=True)
+finally:
+    for process in reversed(lab["CHILDREN"]):
+        if process.poll() is None:
+            lab["stop_group"](process)
+if not args.keep:
+    shutil.rmtree(work)

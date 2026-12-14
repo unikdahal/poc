@@ -73,10 +73,10 @@ object IcebergSnapshots {
   def bind(plan: LogicalPlan, spark: SparkSession, store: RunStore, owner: Owner, step: String,
       options: Map[String, String]): LogicalPlan = {
     // These nodes hide relation names outside the normal children traversal.
-    plan.foreach {
+    plan.collectWithSubqueries {
       case _: RelationTimeTravel | _: PlanWithUnresolvedIdentifier | _: UnresolvedWith =>
         throw new IllegalArgumentException("Recovery requires direct table references")
-      case p => require(p.subqueries.isEmpty, "Nested subqueries are unsupported")
+      case _ => ()
     }
     val relations = mutable.Map.empty[Seq[String], DataSourceV2Relation]
     // Seal the set before execution so loss of a table record cannot turn a retry
@@ -84,7 +84,7 @@ object IcebergSnapshots {
     val queryKey = s"iceberg-inputs/$step"
     lazy val admitted = store.read(queryKey).isDefined
     val pins = mutable.ArrayBuffer.empty[IcebergPin]
-    val bound = plan.transformDown {
+    val bound = plan.transformDownWithSubqueries {
       case r: UnresolvedRelation if r.multipartIdentifier.size > 1 =>
         val parts = r.multipartIdentifier
         require(parts.size == 3 && parts.forall(_.matches(simpleName)) &&
@@ -97,6 +97,9 @@ object IcebergSnapshots {
           require(table.isInstanceOf[BaseTable], "Only Iceberg base tables can be pinned")
           val name = parts.mkString(".")
           val pin = verifySnapshot(name, table, store, owner, admitted)
+          options.get("icebergTagRetentionSeconds").foreach { value =>
+            protect(table, pin, store.status.application, value.toLong)
+          }
           pins += pin
           println(s"HA ICEBERG step=$step table=$name uuid=${pin.uuid} snapshot=${pin.snapshotId}")
           // Use the exact verified table instance. A second name resolution or an eager
@@ -125,15 +128,37 @@ object IcebergSnapshots {
       case None => Option(table.currentSnapshot()).getOrElse(
         throw new IllegalArgumentException(s"No committed Iceberg snapshot for $name"))
     }
-    val schema = table.schema()
-    require(snapshot.schemaId() != null && snapshot.schemaId().intValue() == schema.schemaId() &&
-      snapshot.manifestListLocation() != null,
-      s"Iceberg snapshot requires a manifest list and the current schema for $name")
+    require(snapshot.schemaId() != null && snapshot.manifestListLocation() != null,
+      s"Iceberg snapshot requires a manifest list and schema ID for $name")
+    val schema = Option(table.schemas().get(snapshot.schemaId())).getOrElse(
+      throw new IllegalStateException(s"Historical Iceberg schema missing for $name"))
     val pin = IcebergPin(name, uuid, snapshot.snapshotId(), schema.schemaId(),
       Digest(SchemaParser.toJson(schema)), Digest(snapshot.manifestListLocation()))
     require(previous.forall(_ == pin), s"Iceberg snapshot metadata changed for $name")
     store.record(owner, key, Codec.encode(pin))
     pin
+  }
+
+  // Iceberg ages tags from the referenced SNAPSHOT timestamp. A fixed max-ref-age
+  // would immediately expire a new pin of a sufficiently old table.
+  private[ha] def protect(table: Table, pin: IcebergPin, application: String, seconds: Long): Unit = {
+    require(seconds >= 60 && seconds <= 365L * 86400, "Invalid icebergTagRetentionSeconds")
+    val tag = "ha_read_" + Digest(application + "/" + pin.name)
+    val age = math.max(0L, System.currentTimeMillis() - table.snapshot(pin.snapshotId).timestampMillis())
+    val ttl = Math.addExact(age, seconds * 1000)
+    val existing = Option(table.refs().get(tag))
+    existing.foreach(ref => require(ref.isTag && ref.snapshotId() == pin.snapshotId,
+      "Conflicting Iceberg retention tag"))
+    if (existing.isEmpty || existing.exists(ref => Option(ref.maxRefAgeMs()).exists(_.longValue < ttl))) {
+      val update = table.manageSnapshots()
+      if (existing.isEmpty) update.createTag(tag, pin.snapshotId)
+      update.setMaxRefAgeMs(tag, ttl).commit()
+      table.refresh()
+      val ref = table.refs().get(tag)
+      require(table.uuid().toString == pin.uuid && ref != null && ref.isTag &&
+        ref.snapshotId() == pin.snapshotId && Option(ref.maxRefAgeMs()).forall(_.longValue >= ttl),
+        "Catalog did not preserve the Iceberg retention tag")
+    }
   }
 
   def isBound(relation: DataSourceV2Relation): Boolean = relation.table match {

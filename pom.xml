@@ -13,6 +13,10 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
   <dependencies>
+    <!-- Keep Spark’s SLF4J 2 binding when optional Arrow Flight dependencies are present. -->
+    <dependency>
+      <groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.7</version>
+    </dependency>
     <dependency>
       <groupId>org.apache.spark</groupId><artifactId>spark-sql_2.12</artifactId><version>${spark.version}</version>
     </dependency>
@@ -32,6 +36,10 @@
     <dependency>
       <groupId>org.apache.iceberg</groupId><artifactId>iceberg-aws-bundle</artifactId><version>${iceberg.version}</version>
       <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.spark</groupId><artifactId>spark-hadoop-cloud_2.12</artifactId><version>${spark.version}</version>
+      <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
     </dependency>
     <dependency>
       <groupId>org.apache.hadoop</groupId><artifactId>hadoop-aws</artifactId><version>3.3.4</version>
@@ -73,4 +81,43 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <profile>
+      <id>gateways</id>
+      <dependencies>
+        <dependency>
+          <groupId>org.apache.spark</groupId><artifactId>spark-repl_2.12</artifactId>
+          <version>${spark.version}</version><scope>test</scope>
+          <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency>
+          <groupId>org.scala-lang</groupId><artifactId>scala-compiler</artifactId>
+          <version>${scala.version}</version><scope>test</scope>
+        </dependency>
+        <dependency>
+          <groupId>org.apache.kyuubi</groupId><artifactId>kyuubi-spark-sql-engine_2.12</artifactId>
+          <version>1.12.0</version><scope>provided</scope>
+          <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+        </dependency>
+        <dependency>
+          <groupId>org.apache.arrow</groupId><artifactId>flight-sql</artifactId>
+          <version>12.0.1</version><scope>provided</scope>
+        </dependency>
+      </dependencies>
+      <build><plugins><plugin>
+        <groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution><id>gateway-sources</id><phase>generate-sources</phase>
+            <goals><goal>add-source</goal></goals>
+            <configuration><sources><source>gateways/src/main/scala</source></sources></configuration>
+          </execution>
+          <execution><id>gateway-tests</id><phase>generate-test-sources</phase>
+            <goals><goal>add-test-source</goal></goals>
+            <configuration><sources><source>gateways/src/test/scala</source></sources></configuration>
+          </execution>
+        </executions>
+      </plugin></plugins></build>
+    </profile>
+  </profiles>
 </project>

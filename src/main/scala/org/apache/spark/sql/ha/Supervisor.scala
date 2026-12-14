@@ -57,10 +57,10 @@ private[ha] final class DriverHealth(batch: Batch, owner: Owner, sc: SparkContex
 }
 
 object Supervisor {
-  private val launches = Set("run", "allow-replay", "retry-read")
+  private val launches = Set("run", "allow-replay", "retry-read", "reconcile")
 
   def main(args: Array[String]): Unit = {
-    require(args.length == 3, "Usage: bin/ha run|status|metrics|cancel|allow-replay|retry-read|gc RUN_ID JOB.properties")
+    require(args.length == 3, "Usage: bin/ha run|status|metrics|cancel|allow-replay|retry-read|reconcile|gc RUN_ID JOB.properties")
     val batch = new Batch(args(2), args(1))
     val result = try command(batch, args(0), args(2)) finally batch.db.close()
     if (result != 0) sys.exit(result)
@@ -74,6 +74,7 @@ object Supervisor {
     action match {
       case "run" => db.init(batch.hash)
       case "cancel" => db.cancel()
+      case "reconcile" => db.reconcile()
       case "allow-replay" | "retry-read" => db.allowReplay(restore = action == "retry-read")
       case "status" | "metrics" => ()
       case "gc" => Storage.clean(batch)
@@ -141,7 +142,8 @@ object Supervisor {
       batch.id, config, owner.term.toString)
     child.environment().put("HA_OWNER", owner.token)
     val db = batch.db
-    db.renew(owner, batch.leaseMs)
+    val lease = new LeaseMonitor(batch.leaseMs, System.nanoTime())
+    lease.renew(db.renew(owner, batch.leaseMs))
     val process = try child.inheritIO().start() catch {
       case NonFatal(e) =>
         db.retry(owner, "launch_error")
@@ -150,7 +152,7 @@ object Supervisor {
     println(s"HA START term=${owner.term} pid=${process.pid()}")
     try {
       while (!process.waitFor(batch.leaseMs / 4, TimeUnit.MILLISECONDS)) {
-        db.monitor(owner, batch.leaseMs, batch.limits) match {
+        lease.renew(db.monitor(owner, batch.leaseMs, batch.limits)) match {
           case None =>
           case Some(reason) =>
             System.err.println(s"HA REVOKED term=${owner.term} reason=$reason")
@@ -159,6 +161,8 @@ object Supervisor {
       }
       if (db.status.state == "RUNNING") db.retry(owner, s"exit_${process.exitValue()}")
     } catch {
+      case _: java.util.concurrent.TimeoutException =>
+        System.err.println(s"HA RENEWAL_TIMEOUT term=${owner.term}")
       case _: Fenced =>
         if (db.status.state == "SUCCEEDED") process.waitFor(15, TimeUnit.SECONDS)
     } finally {

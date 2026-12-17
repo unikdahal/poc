@@ -17,7 +17,7 @@ object PostgresJournalIT {
         stmt.execute("revoke create on schema public from public")
         stmt.execute(s"grant usage on schema public to $role")
         stmt.execute(s"grant select on ha_schema_versions to $role")
-        stmt.execute(s"grant select,insert,update,delete on ha_runs,ha_attempts,ha_quarantine,ha_artifacts to $role")
+        stmt.execute(s"grant select,insert,update,delete on ha_runs,ha_attempts,ha_quarantine,ha_artifacts,ha_operations to $role")
       }
     }
     val props = new Properties
@@ -67,6 +67,29 @@ object PostgresJournalIT {
       require(db.admit("same", 60000, 3).isEmpty)
       require(db.read("output/done").contains("ok"))
       db.close()
+
+      val op = handle("cursor")
+      val scope = Digest("server policy")
+      val register = Some(scope -> "encrypted")
+      val term = op.admission("statement", 60000, 2, register).get
+      require(op.registered(scope) == "encrypted")
+      require(Try(op.registered("other")).isFailure)
+      PostgresCommitLoss(url, props, op.id)(_.publishResult(term, scope, 2, "immutable"))
+      // Retry on a fresh connection. Neither the operation nor its result can be replaced.
+      require(op.admission("statement", 60000, 2, register).isEmpty)
+      require(op.read("output/arrow").contains("immutable") && op.history.size == 1)
+      require(Try(op.cursor(scope, Some(1))).isFailure)
+      val acks = (1 to 16).map(_ => workers.submit(new Callable[Int] {
+        override def call(): Int = op.cursor(scope, Some(0))
+      }))
+      require(acks.forall(_.get(15, TimeUnit.SECONDS) == 1))
+      require(op.resultLocation(scope, pin = true)._3 == 1)
+      require(Try(op.retireResult(scope, 0)).isFailure)
+      require(!op.due(scope, 0, 10).contains(op.id))
+      require(op.cursor(scope, Some(1)) == 2)
+      require(Try(op.cursor(scope, Some(2))).isFailure)
+      op.close()
+      println("JOURNAL lost COMMIT reply, one publication, 16 concurrent ACKs and reader pin verified")
     } finally workers.shutdownNow()
   }
 }

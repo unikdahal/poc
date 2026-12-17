@@ -50,4 +50,19 @@ class QueryTest {
         Driver.checkDeterminism(Project(Seq(Alias(field, "value")()), OneRowRelation())))
     }
   }
+
+  @Test def unsafeSqlIsRejectedBeforePlanning(): Unit = {
+    Seq("first(id)", "last(id)", "collect_list(id)", "collect_set(id)",
+      "rand()", "uuid()", "current_timestamp()", "custom_udf(id)",
+      "reflect('java.lang.System', 'nanoTime')").foreach { f =>
+      assertThrows(classOf[IllegalArgumentException], () => Driver.validateInputs(
+        CatalystSqlParser.parseQuery(s"SELECT $f FROM source"), Set("source")))
+    }
+    Seq("SELECT * FROM source LIMIT 1", "SELECT * FROM source OFFSET 1",
+      "SELECT row_number() OVER (ORDER BY id) FROM source").foreach { q =>
+      assertThrows(classOf[IllegalArgumentException], () => Driver.validateInputs(
+        CatalystSqlParser.parseQuery(q), Set("source")))
+    }
+    assertThrows(classOf[IllegalArgumentException], () => Replay.checkText("SELECT DATE 'today'"))
+  }
 }

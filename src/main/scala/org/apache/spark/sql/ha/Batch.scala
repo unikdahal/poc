@@ -8,8 +8,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkConf
 import org.apache.spark.shuffle.celeborn.SparkUtils
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedRelation, UnresolvedTableValuedFunction}
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.celeborn.client.LifecycleManager
 
@@ -290,29 +289,8 @@ object Driver {
     }
   }
 
-  private[ha] def validateInputs(plan: LogicalPlan, allowed: Set[String]): Unit = {
-    plan.collectWithSubqueries { case p =>
-      require(!p.isInstanceOf[Command],
-        "Only batch queries are supported")
-      p match {
-        case r: org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation =>
-          require(IcebergSnapshots.isBound(r), "Unpinned catalog relation")
-        case r: UnresolvedRelation =>
-          require(r.multipartIdentifier.size == 1 && allowed(r.multipartIdentifier.head),
-            "Use registered immutable inputs or previously published steps")
-        case f: UnresolvedTableValuedFunction =>
-          require(f.name == Seq("range"), "Only range is supported as a table function")
-        case _ =>
-      }
-    }
-  }
+  private[ha] def validateInputs(plan: LogicalPlan, allowed: Set[String]): Unit =
+    Replay.checkInputs(plan, allowed)
 
-  private[ha] def checkDeterminism(plan: LogicalPlan): Unit = {
-    val unstable = Set("current_timestamp", "now", "current_date", "localtimestamp",
-      "current_user", "session_user", "user", "current_database", "current_catalog")
-    plan.collectWithSubqueries { case p =>
-      require(p.expressions.forall(e => e.deterministic && !e.exists(x => unstable(x.prettyName))),
-        "Pin volatile expressions to constants before submitting a recoverable batch")
-    }
-  }
+  private[ha] def checkDeterminism(plan: LogicalPlan): Unit = Replay.checkAnalyzed(plan)
 }

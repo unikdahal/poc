@@ -30,14 +30,22 @@ try:
         process = lab["start"]("planner.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
             "org.apache.spark.sql.ha.PlannerRecoveryIT", str(port), str(work)])
         if process.wait(timeout=300):
+            print((work / "planner.log").read_text()[-5000:])
             raise RuntimeError(f"Planner verification failed. See {work / 'planner.log'}")
         print("AQE skew and dynamic partition pruning passed")
+        diff = lab["start"]("diff.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
+            "org.apache.spark.sql.ha.ReplayDifferentialIT", str(port), str(work)])
+        status = diff.wait(timeout=600)
+        print((work / "diff.log").read_text()[-5000:])
+        if status:
+            raise RuntimeError("Replay differential failed")
     for mode in modes:
         name = mode + ".log"
         process = lab["start"](name, [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
             "org.apache.spark.sql.ha.OverheadBenchmark", mode, str(port), str(work),
             str(args.rows), str(args.warmups), str(args.repeats)])
         if process.wait(timeout=600):
+            print((work / name).read_text()[-5000:])
             raise RuntimeError(f"{mode} failed. See {work / name}")
         log = (work / name).read_text()
         if mode != "stock":

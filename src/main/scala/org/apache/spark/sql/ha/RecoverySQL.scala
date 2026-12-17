@@ -54,13 +54,18 @@ object RecoverySQL {
       inputs: Set[String], shuffle: DriverShuffle, db: RunStore, owner: Owner,
       options: Map[String, String], checkpointRoot: String, required: Boolean)
       (consume: DataFrame => A): A = spark.withActive {
+    Replay.checkText(query)
+    val semantics = Replay.settings(spark)
     val parser = spark.sessionState.sqlParser
     parser.parsePlan(query)
     val parsed = CTESubstitution(parser.parseQuery(query))
+    Replay.checkParsed(parsed, spark, inputs)
     val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)
     Driver.validateInputs(bound, inputs)
     val data = Dataset.ofRows(spark, bound)
     Driver.checkDeterminism(data.queryExecution.analyzed)
+    db.record(owner, s"replay/$step",
+      Replay.identity(spark, query, data.queryExecution.analyzed, inputs, options, required, semantics))
     val policy = RecoveryPolicy(options)
     val recovery = new Recovery(step, shuffle, db, owner, policy,
       s"$checkpointRoot/${shuffle.run}", required)

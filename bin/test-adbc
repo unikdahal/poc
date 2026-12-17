@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 proc.wait(timeout=15)
     print("ADBC PASSED three JVMs, 19 provisional rows, 10000 restored, 5904 after ACK, identical packed result")
 
+    (home / "crash-on-submit").touch()
     servers = []
     received = []
     request_id = uuid.uuid4()
@@ -109,11 +110,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     try:
         assert deliver(resolve, request_id, sql, consume, loopback_test=True) == 3
-        assert len(servers) == 2 and sum(received, []) == list(range(10000))
+        assert len(servers) == 3 and servers[0][0].returncode == 46
+        assert sum(received, []) == list(range(10000))
         assert len(list((home / "results").rglob("*.arrow"))) == 2
         assert deliver(resolve, request_id, sql, consume, loopback_test=True) == 3
         assert len(received) == 3
-        print("ADBC AUTOMATIC RECONNECT PASSED replacement endpoint, ACK retry, 10000 unique rows")
+        print("ADBC AUTOMATIC RECONNECT PASSED interrupted execution, replacement endpoint, ACK retry, 10000 unique rows")
     finally:
         for proc, _ in servers:
             if proc.poll() is None:

@@ -17,10 +17,16 @@ object AdbcServerIT {
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .withExtensions(RecoverySQL.install).getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
+    spark.sparkContext.addSparkListener(new org.apache.spark.scheduler.SparkListener {
+      override def onJobStart(event: org.apache.spark.scheduler.SparkListenerJobStart): Unit = {
+        // Admission and snapshot binding have committed, result publication has not.
+        if (Files.deleteIfExists(root.resolve("crash-on-submit"))) Runtime.getRuntime.halt(46)
+      }
+    })
     val url = s"jdbc:h2:file:$root/journal;WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE"
     val operations = new SqlOperations(spark, id => new RunStore(url, id),
       KeyRef.admit(root.resolve("key").toString), root.resolve("results").toString, "adbc-test",
-      Map("interactiveBypassMiB" -> "1"))
+      Map("interactiveBypassMiB" -> "1", "leaseSeconds" -> "10"))
     val expected = "Bearer " + Files.readString(root.resolve("token"))
     val auth = new CallHeaderAuthenticator {
       override def authenticate(headers: CallHeaders): CallHeaderAuthenticator.AuthResult = {

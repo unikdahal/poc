@@ -27,7 +27,7 @@ Edit a deployment copy of the manifests. Set `image: &release` in `job.yaml` to 
 ### Infrastructure and credentials
 
 1. Apply `kubectl apply -f deploy/kubernetes/rbac.yaml` to create the dedicated namespace, service accounts and Role. The Role grants the driver Pod creation, observation and removal rights in this namespace. Pod creation allows indirect access to mounted Secrets and service accounts. Isolate trusted workloads and use admission policies appropriate to the cluster. The executor has no Role binding or API token. Spark uses the driver's projected in-cluster credentials. This configuration disables Spark's executor ConfigMap, driver Service cleanup and dynamic volume ownership. Additional allocators, decommission labels and dynamic PVCs can require extra permissions.
-2. Configure a single authoritative PostgreSQL writer and a dedicated schema with table creation rights. Update the JDBC endpoint and user in `job.yaml`. Keep TLS hostname verification enabled. Configure the Celeborn and HDFS endpoints in [job.properties](../deploy/kubernetes/job.properties). Ensure the Spark user can read inputs and write outputs and checkpoints from each Pod. The example assumes an accessible HDFS NameNode. Supply the appropriate Hadoop HA, storage, Kerberos or catalog credentials for your environment. For [S3 checkpoints](s3.md), grant suitable storage identities to both roles.
+2. Run the [migration Job](../deploy/kubernetes/migrate.yaml) and apply the [runtime grants](postgresql.md) before starting a driver. Keep deployment credentials separate. Update the JDBC endpoint and user in `job.yaml`. Keep TLS hostname verification enabled. Configure the Celeborn and HDFS endpoints in [job.properties](../deploy/kubernetes/job.properties). Ensure the Spark user can read inputs and write outputs and checkpoints from each Pod. The example assumes an accessible HDFS NameNode. Supply the appropriate Hadoop HA, storage, Kerberos or catalog credentials for your environment. For [S3 checkpoints](s3.md), grant suitable storage identities to both roles.
 3. Permit driver access to the Kubernetes API and database. Allow Pod-to-Pod Spark RPC, block transfers and Celeborn lifecycle manager connections and allow both roles access to DNS, storage, and Celeborn masters and workers. Spark advertises the current IPv4 Pod IP directly. No Service routes replacement executors to the old driver. Cluster-specific network policies must allow these connections, including dynamic ports.
 4. Provision versioned Secrets from the secret manager. `batch-ha-keys-v1` contains a raw random **32-byte** `frame.key` and a separate random single-line `spark` secret of at least 32 characters. `batch-ha-db-v1` contains `password` and the PostgreSQL CA `ca.crt`. Only the driver mounts database credentials. The [executor template](../deploy/kubernetes/executor.yaml) receives the two shared files at the same paths as the driver. Spark reads the authentication file directly. Keep secret values out of SQL, properties, image layers and CLI arguments.
 
@@ -65,7 +65,7 @@ For retained-only production runs set `celebornRetentionSeconds` to the actual m
 
 ## Inspect or intervene
 
-Use a short-lived administrative Pod with the original image and mounts. The following uses the edited Job file and removes driver probes and API credentials. Choose one action from `status`, `metrics`, `cancel`, `retry-read`, `allow-replay`, `reconcile` or `gc`.
+Use a short-lived administrative Pod with the original image and mounts. The following uses the edited Job file and removes driver probes and API credentials. Choose one action from `status`, `metrics`, `cancel`, `retry-read`, `allow-replay`, `reconcile` `gc-dry-run` or `gc`.
 
 ```bash
 action=status
@@ -84,6 +84,10 @@ kubectl -n batch-ha delete "$pod"
 ```
 
 Cancel through the database to fence publication. Deleting only a Pod triggers replacement. After repairing a quarantined seal, use `retry-read` to keep it, or authorize recomputation with `allow-replay`. These commands only update the database for Kubernetes requests. Submit a fresh Job with a different `metadata.name`, the **same** run ID in `args` and unchanged ConfigMap and image. Do this only with remaining attempt budget. Inspect the published paths and follow the [retention procedure](operations.md) before garbage collection.
+
+## Two-worker failure drill
+
+The Actions harness [bin/test-kind](../bin/test-kind) builds the unprivileged release image, starts a control plane and two workers, mounts the same test storage, starts PostgreSQL and the pinned Celeborn services, migrates the journal and kills the driver after a seal. It cordons the original worker and requires the replacement to finish on another worker. It also plants an owned Pending executor and an unrelated Pod to check reaper selection. Time is measured from observation of the failed Pod to observation of success. The test preserves the original worker for shared services. It exercises rescheduling on one physical host. Real node loss, eviction, partitions, zone outages, identity renewal and API outages require staging.
 
 ## Single-node failure drill
 

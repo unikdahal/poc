@@ -6,9 +6,13 @@ cd "$(dirname "$0")/.."
 : "${RUNNER_TEMP:?use on GitHub Actions}"
 lab=$(mktemp -d "$RUNNER_TEMP/kind.XXXXXXXX")
 export KUBECONFIG="$lab/config" KIND_EXPERIMENTAL_PROVIDER=docker
+curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.27.0/kind-linux-amd64 -o "$lab/kind"
+echo "a6875aaea358acf0ac07786b1a6755d08fd640f4c79b7a2e46681cc13f49a04b  $lab/kind" | sha256sum -c
+chmod +x "$lab/kind"
+export PATH="$lab:$PATH"
 cluster=spark-ha-lab
 if kind get clusters | grep -Fx "$cluster"; then echo "Cluster name already in use" >&2; exit 1; fi
-trap 'kind delete cluster --name "$cluster"; rm -rf "$lab"' EXIT
+trap 'kind delete cluster --name "$cluster"; sudo chown -R "$(id -u):$(id -g)" "$lab/shared"; rm -rf "$lab"' EXIT
 python3 -m venv "$lab/env"
 "$lab/env/bin/pip" install PyYAML==6.0.2
 sha256sum -c target/batch-ha-0.1.0.tar.gz.sha256

@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Exercise the Kyuubi binary frontend and a real backend across JVM loss."""
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+import uuid
+
+root = Path(__file__).resolve().parents[1]
+cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
+                      (root / "target/flight-test.cp").read_text().strip()])
+java = ["java", "-XX:ActiveProcessorCount=2", "-Xmx1g", "@" + str(root / "bin/java17.options"),
+        "-cp", cp, "org.apache.kyuubi.engine.spark.operation.KyuubiProcessIT"]
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    (home / "key").write_bytes(secrets.token_bytes(32))
+    handle = str(uuid.uuid4())
+    for count in (19, 5000):
+        port = home / "port"
+        port.unlink(missing_ok=True)
+        proc = subprocess.Popen([*java, "server", tmp], cwd=home)
+        try:
+            deadline = time.monotonic() + 90
+            while not (port.exists() and port.stat().st_size):
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Kyuubi engine frontend did not start")
+                time.sleep(.1)
+            subprocess.run([*java, "client", str(int(port.read_text())), handle, str(count)],
+                           check=True, timeout=120, cwd=home)
+            current = sorted((home / "results").rglob("*.arrow"))
+            assert len(current) == 1
+            if count == 19:
+                original = current
+            else:
+                assert original == current
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=20)
+    print("KYUUBI REPLACEMENT PASSED two engine processes and two Thrift clients")

@@ -1,6 +1,7 @@
 package org.apache.spark.sql.ha
 
 import java.nio.file.Files
+import java.nio.ByteBuffer
 import java.util.{Optional, UUID}
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.JavaConverters._
@@ -65,12 +66,33 @@ class RecoveryFlightTest {
         val result = new FlightSqlClient(client).execute("SELECT id FROM range(0,5000,1,1)")
         assertEquals(5000L, result.getRecords)
         val pages = result.getEndpoints.asScala.map(_.getTicket).toVector
-        assertEquals(2, pages.size)
-        assertEquals(4096, read(client, pages.head).size)
+        assertEquals(1, pages.size)
+        val stream = client.getStream(pages.head)
+        try {
+          assertTrue(stream.next())
+          assertEquals(4096, stream.getRoot.getRowCount)
+        } finally stream.close()
         pages
       }
       connect("alice") { client =>
         assertEquals((0L until 5000L).toVector, tickets.flatMap(read(client, _)))
+        def body(length: Int) = ByteBuffer.allocate(length)
+          .putLong(handle.getMostSignificantBits).putLong(handle.getLeastSignificantBits)
+        (1 to 2).foreach { _ =>
+          val response = client.doAction(new Action(RecoveryFlightProducer.Ack,
+            body(20).putInt(0).array())).asScala.toVector
+          assertEquals(1, ByteBuffer.wrap(response.head.getBody).getInt())
+        }
+      }
+      connect("alice") { client =>
+        val lookup = client.doAction(new Action(RecoveryFlightProducer.Lookup,
+          ByteBuffer.allocate(16).putLong(handle.getMostSignificantBits)
+            .putLong(handle.getLeastSignificantBits).array())).asScala.toVector
+        val bytes = ByteBuffer.wrap(lookup.head.getBody)
+        assertEquals(1, bytes.getInt())
+        val info = FlightInfo.deserialize(bytes.slice())
+        assertEquals(904L, info.getRecords)
+        assertEquals((4096L until 5000L).toVector, read(client, info.getEndpoints.get(0).getTicket))
       }
       connect("bob") { client =>
         assertThrows(classOf[FlightRuntimeException], () => read(client, tickets.last))

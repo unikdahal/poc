@@ -18,12 +18,13 @@ final class RecoveringExecuteStatement(session: Session, sql: String, async: Boo
     withLocalProperties {
       setState(OperationState.RUNNING)
       addOperationListener()
-      val resultSet = service.execute(id, statement)
+      val resultSet = service.executeRegistered(id, statement)
+      val start = service.acknowledged(id)
       val schema = DataType.fromJson(resultSet.schema).asInstanceOf[StructType]
       result = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
       iter = new IterableFetchIterator[Row](new Iterable[Row] {
         override def iterator: Iterator[Row] =
-          resultSet.pages.indices.iterator.flatMap(n => service.rows(id, n))
+          resultSet.pages.indices.iterator.drop(start).flatMap(n => service.rows(id, n))
       })
       setCompiledStateIfNeeded()
       setState(OperationState.FINISHED)

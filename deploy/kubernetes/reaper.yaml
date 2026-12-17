@@ -23,14 +23,17 @@ metadata: {name: batch-ha-reaper, namespace: batch-ha}
 spec:
   schedule: "* * * * *"
   concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 45
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       activeDeadlineSeconds: 90
+      backoffLimit: 1
       template:
         spec:
           restartPolicy: Never
+          enableServiceLinks: false
           serviceAccountName: batch-ha-reaper
           securityContext:
             runAsNonRoot: true

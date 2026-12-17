@@ -7,6 +7,8 @@ spec:
   completions: 1
   parallelism: 1
   backoffLimit: 10
+  # Five 24h attempts plus one hour for admission, scheduling and retry delays.
+  activeDeadlineSeconds: 435600
   ttlSecondsAfterFinished: 86400
   podFailurePolicy:
     rules:
@@ -23,7 +25,11 @@ spec:
     spec:
       serviceAccountName: batch-ha-driver
       restartPolicy: Never
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 15
+      tolerations:
+        - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 60}
+        - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 60}
       securityContext:
         runAsNonRoot: true
         runAsUser: 185
@@ -46,6 +52,9 @@ spec:
             - name: POD_NAME
               valueFrom:
                 fieldRef: {fieldPath: metadata.name}
+            - name: POD_UID
+              valueFrom:
+                fieldRef: {fieldPath: metadata.uid}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef: {fieldPath: metadata.namespace}

@@ -8,6 +8,8 @@ metadata:
 spec:
   serviceAccountName: batch-ha-executor
   automountServiceAccountToken: false
+  enableServiceLinks: false
+  terminationGracePeriodSeconds: 15
   securityContext:
     runAsNonRoot: true
     runAsUser: 185

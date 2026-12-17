@@ -83,7 +83,21 @@ exec java -Xmx512m -XX:ActiveProcessorCount=2 @/opt/batch-ha/bin/java17.options 
                 spec=dict(containers=containers, volumes=[dict(name="dist",
                     hostPath=dict(path="/opt/celeborn", type="Directory"))])))
     kube("wait", "--for=condition=Ready", "pod/services", "--timeout=35s")
-    return kube("get", "pod/services", "-o", "jsonpath={.status.podIP}")
+    ip = kube("get", "pod/services", "-o", "jsonpath={.status.podIP}")
+    migrate = yaml.safe_load((ROOT / "migrate.yaml").read_text())
+    migrate["metadata"]["namespace"] = NS
+    pod = migrate["spec"]["template"]["spec"]
+    pod["volumes"][0]["secret"]["secretName"] = "batch-ha-db-v1"
+    container = pod["containers"][0]
+    container.update(image=IMAGE, imagePullPolicy="Never")
+    for env in container["env"]:
+        if env["name"] == "HA_JDBC_URL":
+            env["value"] = f"jdbc:postgresql://{ip}:5432/batch_ha"
+        if env["name"] == "HA_DB_USER":
+            env["value"] = "batch_ha"
+    create(migrate)
+    kube("wait", "--for=condition=complete", "job/batch-ha-migrate", "--timeout=35s")
+    return ip
 
 
 def job(ip):
@@ -137,7 +151,8 @@ def exercise_reaper(failed):
     # Keep the failed Pod object. A Pending executor cannot notice RPC loss.
     owner = dict(apiVersion="v1", kind="Pod", name=failed["metadata"]["name"],
                  uid=failed["metadata"]["uid"], controller=True)
-    labels = {"app.kubernetes.io/name": "batch-ha", "app.kubernetes.io/component": "executor"}
+    labels = {"app.kubernetes.io/name": "batch-ha", "app.kubernetes.io/component": "executor",
+              "batch-ha.spark.apache.org/driver-uid": owner["uid"]}
     for name in ("orphan", "unowned"):
         create(dict(apiVersion="v1", kind="Pod", metadata=dict(name=name, labels=labels,
                     ownerReferences=[owner] if name == "orphan" else []),

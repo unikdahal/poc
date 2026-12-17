@@ -28,6 +28,19 @@ class FramesTest {
     assertThrows(classOf[IllegalArgumentException], () => rows.next())
   }
 
+  @Test def rejectLosingAttemptAndSequenceMismatch(): Unit = {
+    val secret = new javax.crypto.spec.SecretKeySpec(new Array[Byte](32), "AES")
+    val (payload, target) = frame(0, 41L)
+    def verify(attempt: Int, sequence: Int): Unit = {
+      val packet = new FrameCipher(secret).encode(payload, 0, attempt, sequence)
+      new CelebornIO.Frames(new ByteArrayInputStream(packet), 1, target,
+        Some(new FrameCipher(secret)), 0, Some(Array(7))).verifyRemaining()
+    }
+    verify(7, 0)
+    assertThrows(classOf[IllegalArgumentException], () => verify(6, 0))
+    assertThrows(classOf[IllegalArgumentException], () => verify(7, 1))
+  }
+
   @Test def wideRowsSurviveTheOldFrameBoundary(): Unit = {
     val size = 17 * 1024 * 1024
     val b = ByteBuffer.allocate(16 + 4 + size + 32)

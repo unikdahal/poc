@@ -82,8 +82,9 @@ private[ha] object NativeFrames {
       committed = true
       sizes
     }
-    override def abort(): Unit =
+    override def abort(): Unit = synchronized {
       if (closed.compareAndSet(false, true)) client.cleanup(id, map, attempt)
+    }
     def receipt: Receipt = synchronized {
       require(committed)
       Receipt(map, attempt, totals)
@@ -119,7 +120,7 @@ private[ha] object NativeFrames {
           val key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
           val source = if (archive) seal.archive.get.open(cursor, reducer)
             else CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
-          frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer)
+          frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer, Some(seal.winners))
         }
       }
       true

@@ -63,8 +63,11 @@ object Endpoint {
       }
       val current = if (old != null && old.endpoint == ep) old else {
         val env = SparkEnv.get
+        val conf = SparkUtils.fromSparkConf(env.conf)
+        require(!conf.authEnabledOnClient || ep.app.matches("ha[0-9a-f]{32}t[1-9][0-9]*"),
+          "Authenticated Celeborn requires a term-specific application")
         val client = ShuffleClient.get(ep.app, ep.host, ep.port,
-          SparkUtils.fromSparkConf(env.conf), UserIdentifier(ep.tenant, ep.user))
+          conf, UserIdentifier(ep.tenant, ep.user))
         new Entry(ep, client, env.executorId == "driver")
       }
       require(!current.closing, "Retired Celeborn endpoint")
@@ -355,7 +358,7 @@ object CelebornIO {
       checked {
         val input = if (fromArchive) seal.archive.get.open(cursor, reducer)
           else stream(client, seal, reducer, context, metrics)
-        val frames = new Frames(input, fields, target, Some(crypto), reducer)
+        val frames = new Frames(input, fields, target, Some(crypto), reducer, Some(seal.winners))
         active = Some(frames)
         new Iterator[InternalRow] {
           override def hasNext: Boolean = checked {
@@ -374,7 +377,8 @@ object CelebornIO {
   }
 
   private[ha] class Frames(input: InputStream, fields: Int, target: Proof,
-      crypto: Option[FrameCipher] = None, reducer: Int = 0) extends Iterator[InternalRow] {
+      crypto: Option[FrameCipher] = None, reducer: Int = 0,
+      winners: Option[Array[Int]] = None) extends Iterator[InternalRow] {
     private val in = new DataInputStream(input)
     private var actual = Proof()
     private var frame: ByteBuffer = _
@@ -393,7 +397,8 @@ object CelebornIO {
         false
       } else {
         frame = crypto match {
-          case Some(c) => ByteBuffer.wrap(c.decode(in, b, reducer))
+          case Some(c) => ByteBuffer.wrap(c.decodeFrame(in, b, reducer, target.bytes - actual.bytes,
+            Some(fields == NativeFrames.Block), winners))
           case None =>
             val size = (b << 24) | (in.readUnsignedByte() << 16) |
               (in.readUnsignedByte() << 8) | in.readUnsignedByte()
@@ -438,9 +443,12 @@ object CelebornIO {
     }
 
     def verifyRemaining(): Unit = while (hasNext) {
-      val size = rowSize()
-      frame.position(frame.position() + size)
-      remaining -= 1
+      if (fields == NativeFrames.Block) nextBlock()
+      else {
+        val size = rowSize()
+        frame.position(frame.position() + size)
+        remaining -= 1
+      }
     }
 
     override def next(): InternalRow = {

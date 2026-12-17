@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 : "${CELEBORN_HOME:?Set CELEBORN_HOME to the build-forks dist directory}"
 : "${PG_BIN:?Set PG_BIN to the directory containing initdb and postgres}"
 [[ $(cat "$CELEBORN_HOME/REVISION") == 3a696bb4af49fc6d3adfdc750969e839e05e6e03 ]]
-mvn -B -ntp clean package
+bin/ci-maven clean package
 bin/distribution
 release=$(mktemp -d "$PWD/target/installed.XXXXXXXX")
 trap 'rm -rf "$release"' EXIT

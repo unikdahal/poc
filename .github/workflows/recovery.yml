@@ -87,12 +87,20 @@ jobs:
           pg=$(find /usr/lib/postgresql -type f -name initdb | sort -V | tail -1)
           test -x "$pg"
           echo "PG_BIN=$(dirname "$pg")" >> "$GITHUB_ENV"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        if: matrix.suite == 'gateways' || matrix.suite == 'adbc' || matrix.suite == 'kyuubi'
+        with:
+          key: gateway-libs-${{ runner.arch }}-${{ hashFiles('pom.xml') }}
+          path: |
+            ~/.m2/repository/org/codehaus/mojo/build-helper-maven-plugin
+            ~/.m2/repository/org/apache/kyuubi
+            ~/.m2/repository/org/apache/arrow/flight*
       - name: Exercise the release and real executor failover
         if: matrix.suite == 'release'
         run: bin/verify-release
       - name: Build test harness
         if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc' && matrix.suite != 'kyuubi'
-        run: mvn -B -ntp -DskipTests package
+        run: bin/ci-maven -DskipTests package
       - if: matrix.suite == 'promotion'
         run: bin/test-promotion
       - if: matrix.suite == 'kubernetes'
@@ -118,10 +126,10 @@ jobs:
       - if: matrix.suite == 'hybrid'
         run: '"$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/integration-test --ranges-only --s3 --hybrid --authenticated'
       - if: matrix.suite == 'gateways'
-        run: mvn -B -ntp -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
+        run: bin/ci-maven -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
       - if: matrix.suite == 'adbc' || matrix.suite == 'kyuubi'
         run: |
-          mvn -B -ntp -Pgateways -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile=target/flight-test.cp
+          bin/ci-maven -Pgateways -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile=target/flight-test.cp
       - if: matrix.suite == 'kyuubi'
         run: bin/test-kyuubi
       - if: matrix.suite == 'adbc'
@@ -145,3 +153,28 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+      - name: Record independent distribution digest
+        if: success() && (matrix.suite == 'image' || matrix.suite == 'release' || matrix.suite == 'kubernetes')
+        run: |
+          sha256sum -c target/batch-ha-0.1.0.tar.gz.sha256
+          cp target/batch-ha-0.1.0.tar.gz.sha256 "${{ matrix.suite }}.digest"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: success() && (matrix.suite == 'image' || matrix.suite == 'release' || matrix.suite == 'kubernetes')
+        with:
+          name: release-proof-${{ matrix.suite }}-${{ github.sha }}
+          path: '*.digest'
+          if-no-files-found: error
+          retention-days: 7
+  qualify:
+    needs: validate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          pattern: release-proof-*-${{ github.sha }}
+          merge-multiple: true
+      - name: Require identical package bytes on release, image and kind runners
+        run: |
+          cat release.digest image.digest kubernetes.digest
+          cmp release.digest image.digest
+          cmp release.digest kubernetes.digest

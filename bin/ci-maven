@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Retry a remote artifact fetch only. Compilation, tests and integrity failures
+# are final on their first occurrence, even on a cold cache.
+set -euo pipefail
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+for attempt in 1 2 3; do
+  if mvn -B -ntp -U "$@" 2>&1 | tee "$log"; then exit 0; else status=$?; fi
+  if (( attempt == 3 )) ||
+     grep -Eqi 'Running org[.]|Tests run:|COMPILATION ERROR|[Cc]hecksum (validation )?failed|checksum mismatch' "$log" ||
+     ! grep -Eq 'Could not (transfer|find) artifact|PluginResolutionException|DependencyResolutionException' "$log"; then
+    exit "$status"
+  fi
+  echo "::warning::Maven could not resolve an artifact before testing. Retrying dependency resolution."
+  sleep "$((attempt * 15))"
+done

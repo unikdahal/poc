@@ -66,14 +66,26 @@ if __name__ == "__main__":
         key.write_text("recovery:" + secret)
         # The integration profile allows a file warehouse. Expose only loopback
         # and share only this empty directory with the disposable catalog.
+        # Hadoop UGI resolves the effective UID through NSS before opening a
+        # local filesystem. Docker's numeric --user alone has no passwd entry.
+        user = ["--userns=keep-id:uid=10000,gid=10001"]
+        if CLI == "docker":
+            passwd = root / "passwd"
+            passwd.write_text("root:x:0:0:root:/root:/bin/sh\n"
+                              f"polaris:x:{os.getuid()}:{os.getgid()}:Polaris:/tmp:/bin/sh\n")
+            user = ["--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{passwd}:/etc/passwd:ro"]
         instance = podman("run", "-d", "-p", "127.0.0.1::8181", "--memory=1g", "--cpus=2",
-                          *(["--user", f"{os.getuid()}:{os.getgid()}"] if CLI == "docker"
-                            else ["--userns=keep-id:uid=10000,gid=10001"]),
+                          *user,
                           "-e", "QUARKUS_PROFILE=it", "-e", "QUARKUS_HTTP_PORT=8181",
                           "-e", "POLARIS_REALM_CONTEXT_REALMS=POLARIS",
                           "-e", "POLARIS_BOOTSTRAP_CREDENTIALS=POLARIS,recovery," + secret,
                           "-v", f"{warehouse}:{warehouse}:Z", IMAGE)
         try:
             test(instance, warehouse, key)
+        except Exception:
+            for line in podman("logs", instance).splitlines():
+                if "Caused by:" in line:
+                    print(line.replace(secret, "<redacted>")[:300])
+            raise
         finally:
             podman("rm", "--force", instance)

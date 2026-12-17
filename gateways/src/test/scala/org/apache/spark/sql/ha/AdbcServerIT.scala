@@ -19,7 +19,8 @@ object AdbcServerIT {
     spark.sparkContext.setLogLevel("WARN")
     val url = s"jdbc:h2:file:$root/journal;WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE"
     val operations = new SqlOperations(spark, id => new RunStore(url, id),
-      KeyRef.admit(root.resolve("key").toString), root.resolve("results").toString, "adbc-test")
+      KeyRef.admit(root.resolve("key").toString), root.resolve("results").toString, "adbc-test",
+      Map("interactiveBypassMiB" -> "1"))
     val expected = "Bearer " + Files.readString(root.resolve("token"))
     val auth = new CallHeaderAuthenticator {
       override def authenticate(headers: CallHeaders): CallHeaderAuthenticator.AuthResult = {

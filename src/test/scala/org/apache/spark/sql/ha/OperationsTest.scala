@@ -80,6 +80,12 @@ class OperationsTest {
       assertEquals(1L, spark.sql("SELECT 42").count())
       val ordinary = new SqlOperations(spark, _ => throw new AssertionError("Ordinary used the DB"),
         key, dir.resolve("transient").toString, "tests")
+      val routed = new SqlOperations(spark, _ => throw new AssertionError("Routing used the DB"),
+        key, dir.resolve("transient").toString, "tests", Map("interactiveBypassMiB" -> "1"))
+      assertTrue(routed.interactive(a, "SELECT id FROM range(100)").isDefined)
+      assertTrue(routed.interactive(a, "SELECT id FROM range(2000000)").isEmpty)
+      assertTrue(routed.interactive(a, "SELECT count(*) FROM range(100)").isEmpty)
+      assertTrue(ordinary.interactive(a, "SELECT id FROM range(100)").isEmpty)
       var total = 0L
       val query = "SELECT id FROM range(0,5000,1,1)"
       val stream = ordinary.stream(a, query, StreamMode.Ordinary)(b => total += b.rows)

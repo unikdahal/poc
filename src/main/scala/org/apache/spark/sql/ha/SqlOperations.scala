@@ -53,6 +53,8 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     && !org.apache.spark.shuffle.celeborn.SparkUtils.fromSparkConf(conf).authEnabledOnClient))
   private val inputs = options.collect { case (k, v) if k.startsWith("input.") => k.drop(6) -> v }
   require(inputs.keys.forall(_.matches("[a-z][a-z0-9_]{0,63}")))
+  private val bypassMiB = options.getOrElse("interactiveBypassMiB", "0").toInt
+  require(bypassMiB >= 0 && bypassMiB <= 1024)
   private val required = options.getOrElse("requireProtection", "false").toBoolean
   private val domain = Codec.digest((release, key.fingerprint, root, options.toSeq.sorted))
 
@@ -112,22 +114,8 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       (consume: ArrowBatch => Unit): StreamResult = admitted(id) {
     mode match {
       case StreamMode.Ordinary =>
-        require(!required, "Policy requires protected execution")
-        val session = parent.newSession()
-        session.withActive {
-          sc.setJobGroup(id.run + "-ordinary", "Interactive read", interruptOnCancel = true)
-          inputs.foreach { case (name, path) =>
-            require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
-            session.read.parquet(path).createOrReplaceTempView(name)
-          }
-          Replay.checkText(sql)
-          val plan = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
-            session.sessionState.sqlParser.parseQuery(sql))
-          Replay.checkParsed(plan, session, inputs.keySet)
-          Replay.checkInputs(plan, inputs.keySet)
-          val data = org.apache.spark.sql.Dataset.ofRows(session, plan)
-          ArrowResults.stream(data, limits, () => (), consume)
-        }
+        val frame = ordinaryPlan(id, sql)
+        deliverOrdinary(id, frame, () => (), consume)
       case StreamMode.ShuffleOnly =>
         run[StreamResult](id, sql, durable = false, _ =>
           throw new IllegalStateException("Cannot resume a provisional stream")) {
@@ -138,6 +126,61 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         }
     }
   }
+
+  private def ordinaryPlan(id: OperationId, sql: String): DataFrame = {
+    require(!required && sql.trim.nonEmpty && sql.length <= 1024 * 1024,
+      "Cannot run provisional statement")
+    val session = parent.newSession()
+    session.withActive {
+      sc.setJobGroup(id.run + "-ordinary", "Interactive planning", interruptOnCancel = true)
+      Replay.checkText(sql)
+      val plan = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
+        session.sessionState.sqlParser.parseQuery(sql))
+      // Open only referenced bindings. A policy may authorize many more inputs.
+      plan.collectWithSubqueries {
+        case r: org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+            if r.multipartIdentifier.size == 1 => r.multipartIdentifier.head
+      }.distinct.foreach { name =>
+        val path = inputs.getOrElse(name, throw new IllegalArgumentException("Unknown input"))
+        require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
+        session.read.parquet(path).createOrReplaceTempView(name)
+      }
+      Replay.checkParsed(plan, session, inputs.keySet)
+      val bound = IcebergSnapshots.current(plan, session, options)
+      Replay.checkInputs(bound, inputs.keySet)
+      val frame = org.apache.spark.sql.Dataset.ofRows(session, bound)
+      Replay.checkAnalyzed(frame.queryExecution.analyzed)
+      frame
+    }
+  }
+
+  /** Only the trusted gateway may opt anonymous-request (new, provisional)
+    * reads into the low-cost path. An explicit recovery request always wins. */
+  private[ha] def interactive(id: OperationId, sql: String): Option[DataFrame] = {
+    if (required || bypassMiB == 0) return None
+    admitted(id) {
+      val data = ordinaryPlan(id, sql)
+      val budget = BigInt(bypassMiB) * 1024 * 1024
+      val simple = Set("Project", "Filter", "SubqueryAlias", "View", "LogicalRelation",
+        "DataSourceV2Relation", "Range", "OneRowRelation")
+      val analyzed = data.queryExecution.analyzed
+      val cheap = analyzed.collect { case p =>
+        simple(p.getClass.getSimpleName) && p.subqueries.isEmpty &&
+          p.stats.sizeInBytes >= 0 && p.stats.sizeInBytes <= budget
+      }.forall(identity)
+      if (cheap) Some(data) else None
+    }
+  }
+
+  private def deliverOrdinary(id: OperationId, frame: DataFrame, check: () => Unit,
+      consume: ArrowBatch => Unit): StreamResult = frame.sparkSession.withActive {
+    sc.setJobGroup(id.run + "-ordinary", "Interactive read", interruptOnCancel = true)
+    ArrowResults.stream(frame, limits, check, consume)
+  }
+
+  private[ha] def deliver(id: OperationId, frame: DataFrame, check: () => Unit)
+      (consume: ArrowBatch => Unit): StreamResult =
+    admitted(id)(deliverOrdinary(id, frame, check, consume))
 
   private def run[A](id: OperationId, sql: String, durable: Boolean, completed: RunStore => A)
       (consume: (RunStore, Owner, DataFrame, String, () => Unit) => A): A = withStore(id) { db =>

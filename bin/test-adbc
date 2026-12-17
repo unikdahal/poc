@@ -37,6 +37,17 @@ with tempfile.TemporaryDirectory() as tmp:
                     raise RuntimeError("Flight server did not start")
                 time.sleep(.1)
             uri = "grpc://127.0.0.1:" + str(int(port.read_text()))
+            if attempt == 1:
+                # Without a durable handle, a small stateless projection must not
+                # create a single journal file or encrypted result object.
+                ordinary = {"adbc.flight.sql.authorization_header": "Bearer " + token}
+                with flightsql.connect(uri, db_kwargs=ordinary, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(sql)
+                        assert cur.fetchall() == [(n,) for n in range(10000)]
+                assert not list(home.glob("journal*"))
+                assert not (home / "results").exists()
+                print("ADBC PROVISIONAL PASSED zero journal files and zero result objects")
             with flightsql.connect(uri, db_kwargs=options, autocommit=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(sql)

@@ -33,6 +33,12 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
     this(_ => RecoveryFlightProducer.Session(tenant, operations), allocator, requestId,
       RecoveryFlightProducer.streams)
 
+  // Single-use plans have no stored rows. Bind the authenticated identity and the
+  // exact server-side policy instance, so a policy replacement invalidates the plan.
+  private val pending = com.google.common.cache.CacheBuilder.newBuilder()
+    .maximumSize(32).expireAfterWrite(30L, TimeUnit.SECONDS)
+    .build[OperationId, (SqlOperations, org.apache.spark.sql.DataFrame)]()
+
   private def authenticated(ctx: CallContext): (String, Session) = {
     val principal = Option(ctx.peerIdentity()).filter(s =>
       s.trim.nonEmpty && !s.trim.equalsIgnoreCase("anonymous"))
@@ -50,8 +56,18 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       val statement = command.unpack(classOf[CommandStatementQuery])
       if (statement.hasTransactionId) throw CallStatus.UNIMPLEMENTED.toRuntimeException
       val id = OperationId(session.tenant, principal, requestId(ctx))
-      val (result, next) = session.operations.submit(id, statement.getQuery)
-      info(descriptor, id, result, Some(next))
+      val automatic = Option(ctx.getMiddleware(RequestKey)).exists(r =>
+        !r.supplied && r.handle == id.handle)
+      val plan = if (automatic) session.operations.interactive(id, statement.getQuery) else None
+      plan match {
+        case Some(data) =>
+          val response = flightInfo(descriptor, id, Provisional, 0, frameSchema(data), -1L)
+          pending.put(id, session.operations -> data)
+          response
+        case None =>
+          val (result, next) = session.operations.submit(id, statement.getQuery)
+          info(descriptor, id, result, next)
+      }
     } catch {
       case NonFatal(e) => throw failure(e)
     }
@@ -85,40 +101,52 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
 
   private def write(ops: SqlOperations, id: OperationId, read: Read,
       listener: ServerStreamListener, ready: FlightReadiness): Unit = {
-    val (result, next) = ops.delivery(id)
-    val end = read.mode match {
-      case Legacy =>
-        require(read.first >= next && read.first < result.pages.size)
-        read.first + 1
-      case Resume | Full =>
-        require(read.first == next && read.first <= result.pages.size)
-        result.pages.size
+    val plan = if (read.mode == Provisional) {
+      val (bound, data) = Option(pending.asMap().remove(id)).getOrElse(
+        throw CallStatus.UNAVAILABLE.withDescription("Resubmit provisional query").toRuntimeException)
+      require(bound eq ops)
+      Some(data)
+    } else None
+    val result = if (plan.isDefined) None else {
+      val (published, next) = ops.delivery(id)
+      if (read.mode == Legacy) require(read.first >= next && read.first < published.pages.size)
+      else require(read.first == next && read.first <= published.pages.size)
+      Some(published)
     }
-    val root = VectorSchemaRoot.create(schema(result), allocator)
+    val format = plan.map(frameSchema).getOrElse(schema(result.get))
+    val root = VectorSchemaRoot.create(format, allocator)
     try {
       val loader = new VectorLoader(root)
       if (listener.isCancelled) return
       listener.start(root)
-      var index = read.first
-      while (index < end && ready.awaitReady()) {
-        // Each Spark IPC page contains exactly one record batch. Load its buffers
-        // into the root already bound to Flight, without converting through rows.
-        val page = ops.readPage(id, index, deliveryOnly = true)
-        if (listener.isCancelled) return
+      def check(): Unit = if (!ready.awaitReady()) throw CallStatus.CANCELLED.toRuntimeException
+      def send(page: Array[Byte], rows: Long): Unit = {
+        check()
         val in = new ReadChannel(Channels.newChannel(new ByteArrayInputStream(page)))
         try {
           require(MessageSerializer.deserializeSchema(in) == root.getSchema)
           val batch = MessageSerializer.deserializeRecordBatch(in, allocator)
           try {
-            require(batch.getLength.toLong == result.pages(index).rows)
+            require(batch.getLength.toLong == rows)
             loader.load(batch)
           } finally batch.close()
           require(MessageSerializer.readMessage(in) == null)
         } finally in.close()
-        if (!ready.awaitReady()) return
+        check()
         listener.putNext()
         root.clear()
-        index += 1
+      }
+      plan match {
+        case Some(data) =>
+          ops.deliver(id, data, () => check())(batch => send(batch.ipc, batch.rows))
+        case None =>
+          val pages = result.get.pages
+          val end = if (read.mode == Legacy) read.first + 1 else pages.size
+          var index = read.first
+          while (index < end && ready.awaitReady()) {
+            send(ops.readPage(id, index, deliveryOnly = true), pages(index).rows)
+            index += 1
+          }
       }
     } finally root.close()
   }
@@ -137,7 +165,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
           val operation = id(uuid(body(16)))
           val (result, first) = ops.recoverPosition(operation)
           val descriptor = FlightDescriptor.path("ha", operation.handle.toString)
-          val encoded = info(descriptor, operation, result, Some(first)).serialize()
+          val encoded = info(descriptor, operation, result, first).serialize()
           ByteBuffer.allocate(4 + encoded.remaining()).putInt(first).put(encoded).array()
         case Ack =>
           val bytes = body(20)
@@ -192,7 +220,7 @@ object RecoveryFlightProducer {
   private val streams = new ThreadPoolExecutor(0, 16, 30L, TimeUnit.SECONDS,
     new SynchronousQueue[Runnable](), ThreadUtils.namedThreadFactory("ha-flight-read"))
 
-  final class Request private[ha] (val handle: UUID) extends FlightServerMiddleware {
+  final class Request private[ha] (val handle: UUID, val supplied: Boolean) extends FlightServerMiddleware {
     override def onBeforeSendingHeaders(headers: CallHeaders): Unit = ()
     override def onCallCompleted(status: CallStatus): Unit = ()
     override def onCallErrored(error: Throwable): Unit = ()
@@ -207,7 +235,7 @@ object RecoveryFlightProducer {
           throw CallStatus.INVALID_ARGUMENT.toRuntimeException
         parsed.get
       }
-      new Request(handle)
+      new Request(handle, values.nonEmpty)
     }
   }
   def requestId(ctx: CallContext): UUID =
@@ -217,6 +245,7 @@ object RecoveryFlightProducer {
   private val Legacy: Byte = 0
   private val Full: Byte = 1
   private val Resume: Byte = 2
+  private val Provisional: Byte = 3
   private case class Read(handle: UUID, mode: Byte, first: Int)
   private def uuid(bytes: ByteBuffer): UUID = new UUID(bytes.getLong(), bytes.getLong())
 
@@ -229,7 +258,7 @@ object RecoveryFlightProducer {
       case 21 =>
         val mode = bytes.get()
         val read = Read(uuid(bytes), mode, bytes.getInt())
-        require((mode == Full && read.first == 0) || (mode == Resume && read.first >= 0))
+        require(((mode == Full || mode == Provisional) && read.first == 0) || (mode == Resume && read.first >= 0))
         read
       case _ => throw CallStatus.INVALID_ARGUMENT.toRuntimeException
     }
@@ -238,17 +267,23 @@ object RecoveryFlightProducer {
   private def schema(result: ArrowResult) = ArrowUtils.toArrowSchema(
     DataType.fromJson(result.schema).asInstanceOf[StructType], result.timeZone, false, false)
 
+  private def frameSchema(data: org.apache.spark.sql.DataFrame) = ArrowUtils.toArrowSchema(
+    data.schema, data.sparkSession.sessionState.conf.sessionLocalTimeZone, false, false)
+
   private def info(descriptor: FlightDescriptor, id: OperationId, result: ArrowResult,
-      cursor: Option[Int]): FlightInfo = {
-    val first = cursor.getOrElse(0)
+      first: Int): FlightInfo = {
     require(first >= 0 && first <= result.pages.size)
-    val bytes = ByteBuffer.allocate(21).put(if (cursor.isDefined) Resume else Full)
+    flightInfo(descriptor, id, Resume, first, schema(result), result.pages.iterator.drop(first).map(_.rows).sum)
+  }
+
+  private def flightInfo(descriptor: FlightDescriptor, id: OperationId, mode: Byte, first: Int,
+      format: org.apache.arrow.vector.types.pojo.Schema, rows: Long): FlightInfo = {
+    val bytes = ByteBuffer.allocate(21).put(mode)
       .putLong(id.handle.getMostSignificantBits).putLong(id.handle.getLeastSignificantBits)
       .putInt(first).array()
     val ticket = TicketStatementQuery.newBuilder().setStatementHandle(ByteString.copyFrom(bytes)).build()
     val endpoint = new FlightEndpoint(new Ticket(ProtoAny.pack(ticket).toByteArray))
-    new FlightInfo(schema(result), descriptor, Collections.singletonList(endpoint), -1L,
-      result.pages.iterator.drop(first).map(_.rows).sum)
+    new FlightInfo(format, descriptor, Collections.singletonList(endpoint), -1L, rows)
   }
 
   private def failure(e: Throwable): FlightRuntimeException = e match {

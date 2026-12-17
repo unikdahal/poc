@@ -3,12 +3,14 @@
 import os
 from pathlib import Path
 import secrets
+import struct
 import subprocess
 import tempfile
 import time
 import uuid
 
 import adbc_driver_flightsql.dbapi as flightsql
+import pyarrow.flight as flight
 
 root = Path(__file__).resolve().parents[1]
 cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
@@ -22,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     options = {"adbc.flight.sql.authorization_header": "Bearer " + token,
                "adbc.flight.sql.rpc.call_header.x-ha-request-id": request}
     sql = "SELECT id FROM range(0,10000,1,1)"
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3):
         port = home / "port"
         port.unlink(missing_ok=True)
         proc = subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx1g",
@@ -47,10 +49,19 @@ with tempfile.TemporaryDirectory() as tmp:
                         proc.kill()
                         proc.wait(timeout=15)
                     else:
-                        assert cur.fetchall() == [(n,) for n in range(10000)]
+                        first = 0 if attempt == 2 else 4096
+                        assert cur.fetchall() == [(n,) for n in range(first, 10000)]
                         assert files == sorted((home / "results").rglob("*.arrow"))
+            if attempt == 2:
+                # Confirm page zero, lose the reply, and repeat the same acknowledgement.
+                call = flight.FlightCallOptions(headers=[(b"authorization", ("Bearer " + token).encode())])
+                action = flight.Action("ha.ack.v1", uuid.UUID(request).bytes + struct.pack(">i", 0))
+                with flight.FlightClient(uri) as client:
+                    for _ in range(2):
+                        reply, = client.do_action(action, options=call)
+                        assert bytes(reply.body) == struct.pack(">i", 1)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=15)
-    print("ADBC PASSED two JVMs, 19 provisional rows, 10000 restored, identical packed result")
+    print("ADBC PASSED three JVMs, 19 provisional rows, 10000 restored, 5904 after ACK, identical packed result")

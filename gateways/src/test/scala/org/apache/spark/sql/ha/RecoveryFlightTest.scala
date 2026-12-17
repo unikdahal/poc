@@ -85,6 +85,10 @@ class RecoveryFlightTest {
         }
       }
       connect("alice") { client =>
+        assertThrows(classOf[FlightRuntimeException], () => read(client, tickets.head))
+        val repeated = new FlightSqlClient(client).execute("SELECT id FROM range(0,5000,1,1)")
+        assertEquals(904L, repeated.getRecords)
+        assertEquals((4096L until 5000L).toVector, read(client, repeated.getEndpoints.get(0).getTicket))
         val lookup = client.doAction(new Action(RecoveryFlightProducer.Lookup,
           ByteBuffer.allocate(16).putLong(handle.getMostSignificantBits)
             .putLong(handle.getLeastSignificantBits).array())).asScala.toVector

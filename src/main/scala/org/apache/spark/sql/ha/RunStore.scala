@@ -437,18 +437,18 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   // A fetch checks its local elapsed time against 60 seconds. Reserve at
   // least that much on the database clock without holding a connection over S3.
-  private[ha] def resultLocation(domain: String, pin: Boolean): (String, Long) = transaction { db =>
-    val clock = if (postgres) clockMs else "datediff('MILLISECOND',timestamp '1970-01-01 00:00:00',current_timestamp)"
-    val (app, term, remaining) = one(db, s"""select r.application,r.term,o.reader_until - $clock
+  private[ha] def resultLocation(domain: String, pin: Boolean): (String, Long, Int) = transaction { db =>
+    val clock = if (postgres) clockMs else "cast(extract(epoch from current_timestamp)*1000 as bigint)"
+    val (app, term, remaining, next) = one(db, s"""select r.application,r.term,o.reader_until - $clock,o.next_page
       from ha_runs r join ha_operations o on o.run_id=r.run_id
       where r.run_id=? and r.state='SUCCEEDED' and o.domain_hash=? and not o.expired
-      and o.page_count>=0""", id, domain)(r => (r.getString(1), r.getLong(2), r.getLong(3)))
+      and o.page_count>=0""", id, domain)(r => (r.getString(1), r.getLong(2), r.getLong(3), r.getInt(4)))
       .getOrElse(throw new IllegalArgumentException("No published result"))
     if (pin && remaining < 65000L) {
       require(update(db, s"""update ha_operations set reader_until=greatest(reader_until,$clock+125000)
         where run_id=? and not expired""", id) == 1, "Result expired")
     }
-    (app, term)
+    (app, term, next)
   }
 
   private[ha] def retireResult(domain: String, retentionMs: Long): String = transaction { db =>

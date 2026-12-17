@@ -50,8 +50,8 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       val statement = command.unpack(classOf[CommandStatementQuery])
       if (statement.hasTransactionId) throw CallStatus.UNIMPLEMENTED.toRuntimeException
       val id = OperationId(session.tenant, principal, requestId(ctx))
-      val result = session.operations.executeRegistered(id, statement.getQuery)
-      info(descriptor, id, result, None)
+      val (result, next) = session.operations.submit(id, statement.getQuery)
+      info(descriptor, id, result, Some(next))
     } catch {
       case NonFatal(e) => throw failure(e)
     }
@@ -85,15 +85,14 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
 
   private def write(ops: SqlOperations, id: OperationId, read: Read,
       listener: ServerStreamListener, ready: FlightReadiness): Unit = {
-    val result = ops.resume(id)
+    val (result, next) = ops.delivery(id)
     val end = read.mode match {
       case Legacy =>
-        require(read.first >= 0 && read.first < result.pages.size)
+        require(read.first >= next && read.first < result.pages.size)
         read.first + 1
-      case Resume =>
-        require(read.first == ops.acknowledged(id) && read.first <= result.pages.size)
+      case Resume | Full =>
+        require(read.first == next && read.first <= result.pages.size)
         result.pages.size
-      case Full => result.pages.size
     }
     val root = VectorSchemaRoot.create(schema(result), allocator)
     try {
@@ -104,7 +103,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       while (index < end && ready.awaitReady()) {
         // Each Spark IPC page contains exactly one record batch. Load its buffers
         // into the root already bound to Flight, without converting through rows.
-        val page = ops.fetch(id, index)
+        val page = ops.readPage(id, index, deliveryOnly = true)
         if (listener.isCancelled) return
         val in = new ReadChannel(Channels.newChannel(new ByteArrayInputStream(page)))
         try {
@@ -136,8 +135,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       val response = action.getType match {
         case Lookup =>
           val operation = id(uuid(body(16)))
-          val result = ops.recover(operation)
-          val first = ops.acknowledged(operation)
+          val (result, first) = ops.recoverPosition(operation)
           val descriptor = FlightDescriptor.path("ha", operation.handle.toString)
           val encoded = info(descriptor, operation, result, Some(first)).serialize()
           ByteBuffer.allocate(4 + encoded.remaining()).putInt(first).put(encoded).array()

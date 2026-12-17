@@ -79,8 +79,10 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
 
   def execute(id: OperationId, sql: String): ArrowResult = executeRegistered(id, sql)
 
-  def executeRegistered(id: OperationId, sql: String): ArrowResult = admitted(id) {
-    run(id, sql, durable = true, db => index(db, pin = false).result) {
+  def executeRegistered(id: OperationId, sql: String): ArrowResult = submit(id, sql)._1
+
+  private[ha] def submit(id: OperationId, sql: String): (ArrowResult, Int) = admitted(id) {
+    run[(ArrowResult, Int)](id, sql, durable = true, db => position(db)) {
       (db, owner, data, application, check) =>
         val dir = directory(application, owner.term)
         val packed = ArrowResults.spool(data, dir.toString, key, limits, check)
@@ -88,15 +90,17 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         check()
         db.publishResult(owner, domain, resolved.result.pages.size, ArrowResults.encode(packed))
         cache.put(application, resolved)
-        resolved.result
+        resolved.result -> 0
     }
   }
 
   /** Lookup requires only the authenticated identity. A second engine waits
     * for an old lease to lapse, or returns its winning result. Never steal it. */
-  def recover(id: OperationId): ArrowResult = {
+  def recover(id: OperationId): ArrowResult = recoverPosition(id)._1
+
+  private[ha] def recoverPosition(id: OperationId): (ArrowResult, Int) = {
     val sql = withStore(id)(db => registry.decrypt(id, db.registered(domain)))
-    executeRegistered(id, sql)
+    submit(id, sql)
   }
 
   def acknowledged(id: OperationId): Int = withStore(id)(_.cursor(domain, None))
@@ -218,18 +222,25 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
 
   private def directory(app: String, term: Long) = new Path(root, s"$app/result/$term")
 
-  private def index(db: RunStore, pin: Boolean): ResultIndex = {
-    val (application, term) = db.resultLocation(domain, pin)
-    Option(cache.getIfPresent(application)).getOrElse {
+  private def index(db: RunStore, pin: Boolean): (ResultIndex, Int) = {
+    val (application, term, next) = db.resultLocation(domain, pin)
+    val resolved = Option(cache.getIfPresent(application)).getOrElse {
       val manifest = ArrowResults.decode(db.read("output/arrow").getOrElse(
         throw new IllegalArgumentException("Result unavailable")))
       val found = manifest.index(directory(application, term), limits)
       cache.put(application, found)
       found
     }
+    require(next >= 0 && next <= resolved.result.pages.size, "Invalid result cursor")
+    resolved -> next
   }
 
-  def resume(id: OperationId): ArrowResult = withStore(id)(db => index(db, pin = false).result)
+  private def position(db: RunStore): (ArrowResult, Int) = {
+    val (found, next) = index(db, pin = false)
+    found.result -> next
+  }
+  private[ha] def delivery(id: OperationId): (ArrowResult, Int) = withStore(id)(position)
+  def resume(id: OperationId): ArrowResult = delivery(id)._1
 
   private def collectResult(db: RunStore): Unit = {
     val application = db.retireResult(domain, retention * 1000)
@@ -271,12 +282,16 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
 
   /** Fetch by absolute page index. The gateway advances its cursor only upon
     * acknowledgement. Repeating a request returns the same Arrow IPC bytes. */
-  def fetch(id: OperationId, index: Int): Array[Byte] = withStore(id) { db =>
-    val start = System.nanoTime()
-    val result = this.index(db, pin = true)
-    val bytes = result.fetch(sc.hadoopConfiguration, key, index)
-    if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
-      throw new TimeoutException("Read lease expired")
-    bytes
-  }
+  def fetch(id: OperationId, index: Int): Array[Byte] = readPage(id, index, deliveryOnly = false)
+
+  private[ha] def readPage(id: OperationId, index: Int, deliveryOnly: Boolean): Array[Byte] =
+    withStore(id) { db =>
+      val start = System.nanoTime()
+      val (result, next) = this.index(db, pin = true)
+      require(!deliveryOnly || index >= next, "Stale delivery cursor")
+      val bytes = result.fetch(sc.hadoopConfiguration, key, index)
+      if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
+        throw new TimeoutException("Read lease expired")
+      bytes
+    }
 }

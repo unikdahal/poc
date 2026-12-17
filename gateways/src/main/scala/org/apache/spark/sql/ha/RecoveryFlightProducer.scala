@@ -167,6 +167,12 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
           val descriptor = FlightDescriptor.path("ha", operation.handle.toString)
           val encoded = info(descriptor, operation, result, first).serialize()
           ByteBuffer.allocate(4 + encoded.remaining()).putInt(first).put(encoded).array()
+        case Cursor =>
+          val (result, next) = ops.delivery(id(uuid(body(16))))
+          val out = ByteBuffer.allocate(8 + 4 * (result.pages.size - next))
+            .putInt(next).putInt(result.pages.size)
+          result.pages.iterator.drop(next).foreach(p => out.putInt(Math.toIntExact(p.rows)))
+          out.array()
         case Ack =>
           val bytes = body(20)
           val next = ops.acknowledge(id(uuid(bytes)), bytes.getInt())
@@ -198,6 +204,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
     try {
       authenticated(ctx)
       listener.onNext(new ActionType(Lookup, "Recover a UUID and return cursor plus FlightInfo"))
+      listener.onNext(new ActionType(Cursor, "Read the next page, total pages and remaining page sizes"))
       listener.onNext(new ActionType(Ack, "Acknowledge a UUID and absolute page number"))
       listener.onNext(new ActionType(Cancel, "Request cancellation by UUID"))
       listener.onNext(new ActionType("CancelQuery", "Check cancellation of a published FlightInfo"))
@@ -211,6 +218,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
 object RecoveryFlightProducer {
   final case class Session(tenant: String, operations: SqlOperations)
   val Lookup = "ha.lookup.v1"
+  val Cursor = "ha.cursor.v1"
   val Ack = "ha.ack.v1"
   val Cancel = "ha.cancel.v1"
   val RequestHeader = "x-ha-request-id"

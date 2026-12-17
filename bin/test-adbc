@@ -5,6 +5,7 @@ from pathlib import Path
 import secrets
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -13,6 +14,9 @@ import adbc_driver_flightsql.dbapi as flightsql
 import pyarrow.flight as flight
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "clients"))
+from flight_recovery import deliver
+
 cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
                       (root / "target/flight-test.cp").read_text().strip()])
 with tempfile.TemporaryDirectory() as tmp:
@@ -24,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
     options = {"adbc.flight.sql.authorization_header": "Bearer " + token,
                "adbc.flight.sql.rpc.call_header.x-ha-request-id": request}
     sql = "SELECT id FROM range(0,10000,1,1)"
-    for attempt in (1, 2, 3):
+    def launch():
         port = home / "port"
         port.unlink(missing_ok=True)
         proc = subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx1g",
@@ -37,6 +41,15 @@ with tempfile.TemporaryDirectory() as tmp:
                     raise RuntimeError("Flight server did not start")
                 time.sleep(.1)
             uri = "grpc://127.0.0.1:" + str(int(port.read_text()))
+            return proc, uri
+        except BaseException:
+            proc.kill()
+            proc.wait(timeout=15)
+            raise
+
+    for attempt in (1, 2, 3):
+        proc, uri = launch()
+        try:
             if attempt == 1:
                 # Without a durable handle, a small stateless projection must not
                 # create a single journal file or encrypted result object.
@@ -76,3 +89,33 @@ with tempfile.TemporaryDirectory() as tmp:
                 proc.kill()
                 proc.wait(timeout=15)
     print("ADBC PASSED three JVMs, 19 provisional rows, 10000 restored, 5904 after ACK, identical packed result")
+
+    servers = []
+    received = []
+    request_id = uuid.uuid4()
+
+    def resolve():
+        if not servers or servers[-1][0].poll() is not None:
+            servers.append(launch())
+        return servers[-1][1], token
+
+    def consume(handle, index, batch):
+        assert handle == request_id and len(received) == index
+        received.append(batch.column(0).to_pylist())
+        if index == 0:
+            # Die between consumption and the first acknowledgement.
+            servers[-1][0].kill()
+            servers[-1][0].wait(timeout=15)
+
+    try:
+        assert deliver(resolve, request_id, sql, consume, loopback_test=True) == 3
+        assert len(servers) == 2 and sum(received, []) == list(range(10000))
+        assert len(list((home / "results").rglob("*.arrow"))) == 2
+        assert deliver(resolve, request_id, sql, consume, loopback_test=True) == 3
+        assert len(received) == 3
+        print("ADBC AUTOMATIC RECONNECT PASSED replacement endpoint, ACK retry, 10000 unique rows")
+    finally:
+        for proc, _ in servers:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=15)

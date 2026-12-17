@@ -62,7 +62,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private val gate = EngineAdmission(sc)
   private val cache = com.google.common.cache.CacheBuilder.newBuilder()
     .maximumSize(16).expireAfterAccess(60, TimeUnit.SECONDS).build[String, ResultIndex]()
-  def prometheus: String = gate.metrics
+  def prometheus: String = gate.metrics + RangePipeline.metrics + LeaseMonitor.metrics
 
   private def withStore[A](id: OperationId)(body: RunStore => A): A = {
     val db = store(id.run)

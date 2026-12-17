@@ -38,6 +38,31 @@ class OperationsTest {
       .withExtensions(RecoverySQL.install).getOrCreate()
     val workers = Executors.newFixedThreadPool(2)
     try {
+      val started = new CountDownLatch(2)
+      val drain = new CountDownLatch(1)
+      val stopped = new CountDownLatch(2)
+      val pipeline = new RangePipeline(RecoveryPolicy(Map("asyncCheckpoint" -> "false")))
+      val interruptedPipeline = new java.util.concurrent.atomic.AtomicBoolean()
+      val caller = new Thread(new Runnable {
+        override def run(): Unit = try {
+          pipeline.run(0 until 6, spark) { i =>
+            started.countDown()
+            try require(drain.await(15, TimeUnit.SECONDS)) finally stopped.countDown()
+            i
+          }
+        } catch {
+          case _: InterruptedException => interruptedPipeline.set(stopped.getCount == 0)
+        }
+      })
+      caller.start()
+      try {
+        assertTrue(started.await(10, TimeUnit.SECONDS))
+        caller.interrupt()
+      } finally drain.countDown()
+      caller.join(15000)
+      assertTrue(interruptedPipeline.get())
+      assertThrows(classOf[IllegalArgumentException], () => pipeline.archive(require(false)))
+      assertTrue(RangePipeline.metrics.contains("spark_ha_archive_active 0"))
       def service = new SqlOperations(spark, id => new RunStore(url, id), key,
         dir.resolve("objects").toString, "tests")
       val ops = service

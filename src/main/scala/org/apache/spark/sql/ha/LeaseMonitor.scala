@@ -30,6 +30,7 @@ private[ha] final class LeaseMonitor(leaseMs: Long, initial: Long) {
       } catch {
         case ex: ExecutionException => ex.getCause match {
           case sql: SQLException if LeaseMonitor.transient(sql) =>
+            LeaseMonitor.retries.increment()
             failure = sql
             System.err.println(s"HA MONITOR_RETRY sqlState=${sql.getSQLState} delayMs=$delay")
             TimeUnit.NANOSECONDS.sleep(math.min(remaining, TimeUnit.MILLISECONDS.toNanos(delay)))
@@ -44,6 +45,8 @@ private[ha] final class LeaseMonitor(leaseMs: Long, initial: Long) {
 }
 
 private[ha] object LeaseMonitor {
+  private val retries = new java.util.concurrent.atomic.LongAdder()
+  def metrics: String = s"spark_ha_lease_retry_total ${retries.sum()}\n"
   private val pool = ThreadUtils.newDaemonCachedThreadPool("ha-renew", 32)
   def transient(e: SQLException): Boolean = {
     val state = Option(e.getSQLState).getOrElse("")

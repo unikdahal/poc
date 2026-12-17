@@ -43,8 +43,14 @@ object OverheadBenchmark {
     }
     val path = directory + "/input"
     val sql = "SELECT k, sum(id), count(*) FROM bench GROUP BY k"
-    def measured(): Unit = {
-      val start = System.nanoTime()
+    val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
+      .asInstanceOf[com.sun.management.OperatingSystemMXBean]
+    def measured(restore: Boolean = false): Unit = {
+      var start = System.nanoTime()
+      var cpuStart = cpu.getProcessCpuTime
+      var setup = 0.0
+      var maps = 0L
+      var reused = 0L
       val result = if (stock) {
         val df = spark.sql(sql)
         val out = df.collect()
@@ -54,28 +60,46 @@ object OverheadBenchmark {
       } else {
         val db = new RunStore(url, UUID.randomUUID().toString, creds)
         try {
-          db.init(Digest(sql))
-          val owner = db.claim(120000, 1).get
-          val remote = new DriverShuffle(db.status.application, owner.term, conf, key, mode == "celeborn")
-          try {
-            db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
-            RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
-              Map("shuffleStorage" -> mode), directory, required = true) { frame =>
-              val out = frame.collect()
-              db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
-              out
-            }
-          } finally remote.close()
+          def execute(publish: Boolean): Array[org.apache.spark.sql.Row] = {
+            val owner = db.admit(Digest(sql), 120000, 2).get
+            val remote = new DriverShuffle(db.status.application, owner.term, conf, key, mode == "celeborn")
+            try {
+              db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
+              RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
+                Map("shuffleStorage" -> mode), directory, required = true) { frame =>
+                val out = frame.collect()
+                if (publish) db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
+                else db.retry(owner, "benchmark_before_publication")
+                out
+              }
+            } finally remote.close()
+          }
+          if (!restore) execute(publish = true)
+          else {
+            val original = execute(publish = false)
+            setup = (System.nanoTime() - start) / 1e6
+            start = System.nanoTime()
+            cpuStart = cpu.getProcessCpuTime
+            val restored = execute(publish = true)
+            val history = db.history
+            maps = history.head.produced
+            reused = history.last.reused
+            require(maps > 0 && maps == reused && history.last.produced == 0)
+            require(original.map(_.toString).sorted.sameElements(restored.map(_.toString).sorted))
+            restored
+          }
         } finally db.close()
       }
       val elapsed = (System.nanoTime() - start) / 1000000.0
-      require(result.length == 4096)
+      val cpuMillis = (cpu.getProcessCpuTime - cpuStart) / 1e6
+      require(result.length == 4096 && result.map(_.getLong(0)).distinct.length == 4096)
       result.foreach { row =>
         val k = row.getLong(0)
         val n = (rows - 1 - k) / 4096 + 1
         require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
       }
-      println(f"BENCH $mode $elapsed%.3f")
+      if (restore) println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
+      else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
     }
     try {
       if (!Files.exists(Paths.get(path))) spark.range(0, rows, 1, 8)
@@ -107,7 +131,15 @@ object OverheadBenchmark {
         require(result.rows == 1 && ops.rows(broadcast, 0).head.getLong(0) ==
           3L * (rows / 4096) + math.min(3L, rows % 4096))
         println("CONCURRENT PASSED")
-      } else (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())
+      } else {
+        (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())
+        if (!stock && repeats.toInt >= 5) {
+          (1 to 5).foreach(_ => measured(restore = true))
+        }
+        val status = Paths.get("/proc/self/status")
+        if (Files.isRegularFile(status)) Files.readAllLines(status).asScala
+          .find(_.startsWith("VmHWM:")).foreach(value => println("PEAK " + value))
+      }
     } finally spark.stop()
   }
 }

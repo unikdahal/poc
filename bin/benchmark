@@ -60,16 +60,28 @@ try:
         samples = [float(line.split()[2]) for line in log.splitlines()
                    if line.startswith("BENCH ")][args.warmups:]
         assert len(samples) == args.repeats
+        cpu = [float(line.split()[3]) for line in log.splitlines()
+               if line.startswith("BENCH ")][args.warmups:]
+        peak = re.search(r"PEAK VmHWM:\s+(\d+)", log)
+        retry = [line.split() for line in log.splitlines() if line.startswith("RETRY ")]
+        if mode != "stock" and args.repeats >= 5:
+            assert len(retry) == 5 and all(int(v[4]) == int(v[5]) > 0 for v in retry)
+            recovery = statistics.median(float(v[2]) for v in retry)
+            setup = statistics.median(float(v[3]) for v in retry)
+            print("RECOVERY", json.dumps(dict(mode=mode, trials=len(retry), setup_ms=setup,
+                  warm_retry_ms=recovery, avoided_maps=sum(int(v[5]) for v in retry),
+                  total_maps=sum(int(v[4]) for v in retry), saved_vs_stock_ms=baseline - recovery)))
         median = statistics.median(samples)
         values = sorted(samples)
         latency = {str(q): values[math.ceil(len(values) * q / 100) - 1]
                    for q in (50, 95, 99, 99.9)}
         counters = re.findall(r"HA CHECKPOINT .*?bytes=(\d+) files=(\d+) ms=(\d+)", log)
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
+                "cpu_median_ms": statistics.median(cpu), "peak_rss_kib": int(peak[1]) if peak else None,
                 "quantile_ms": latency, "sample_ms": samples,
-                "checks_including_warmups": len(counters),
-                "packs_including_warmups": sum(int(v[1]) for v in counters),
-                "stored_bytes_including_warmups": sum(int(v[0]) for v in counters),
+                "checks_all_trials": len(counters),
+                "packs_all_trials": sum(int(v[1]) for v in counters),
+                "stored_bytes_all_trials": sum(int(v[0]) for v in counters),
                 "qps_serial": 1000.0 / statistics.mean(samples)}
         print("PERFORMANCE", json.dumps(cost), flush=True)
         if mode == "stock":

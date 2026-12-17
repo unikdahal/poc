@@ -184,22 +184,35 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
   val app = if (retained) run else s"${run}t$term"
   private var manager: Option[LifecycleManager] = None
 
+  private var closed = false
+  private def endpoint(lm: LifecycleManager): Endpoint = {
+    val user = lm.getUserIdentifier
+    Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key)
+  }
+
   def writer(): Endpoint = synchronized {
-    if (manager.isEmpty) manager = Some(new LifecycleManager(app, SparkUtils.fromSparkConf(conf)))
-    reader()
+    require(!closed, "Closed shuffle manager")
+    if (manager.isEmpty) {
+      val settings = SparkUtils.fromSparkConf(conf)
+      require(!retained || (!settings.applicationUnregisterEnabled && !settings.authEnabledOnClient),
+        "Retained reads require an isolated persistent application")
+      manager = Some(new LifecycleManager(app, settings))
+    }
+    endpoint(manager.get)
   }
 
   def reader(): Endpoint = synchronized {
-    manager match {
-      case None => Endpoint(app, "", 0, "", "", key)
-      case Some(lm) =>
-        val user = lm.getUserIdentifier
-        Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key)
-    }
+    require(!closed, "Closed shuffle manager")
+    // All ranges may have been sealed by the prior term. A retained-only read
+    // still needs a live client, even if no producer ever calls writer().
+    if (retained) writer()
+    else manager.map(endpoint).getOrElse(Endpoint(app, "", 0, "", "", key))
   }
+
   def close(): Unit = synchronized {
+    closed = true
     manager.foreach { lm =>
-      try Endpoint.release(reader())
+      try Endpoint.release(endpoint(lm))
       finally { manager = None; lm.stop() }
     }
   }

@@ -8,7 +8,7 @@ import java.util.Properties
 /** Deployment entry point. Never requires Spark, a job file, a frame key or a run ID. */
 object JournalMigrations {
   // Append only. Shipped scripts double as checksums for the runtime compatibility check.
-  private val scripts = Vector("V001__journal.sql", "V002__artifact_prefix.sql")
+  private val scripts = Vector("V001__journal.sql", "V002__artifact_prefix.sql", "V003__operations.sql")
   private lazy val migrations = scripts.zipWithIndex.map { case (name, index) =>
     val stream = Option(getClass.getResourceAsStream("migrations/" + name)).getOrElse(
       throw new IllegalStateException(s"Missing journal migration $name"))
@@ -18,7 +18,10 @@ object JournalMigrations {
 
   private[ha] def fixture(db: Connection): Unit = {
     require(db.getMetaData.getDatabaseProductName == "H2", "Automatic setup is only for H2")
-    RunStore.use(db.createStatement())(_.execute(migrations.head._2))
+    RunStore.use(db.createStatement()) { stmt =>
+      stmt.execute(migrations.head._2)
+      stmt.execute(migrations(2)._2)
+    }
   }
 
   private def history(db: Connection): Vector[(Int, String)] = RunStore.use(db.createStatement()) { s =>

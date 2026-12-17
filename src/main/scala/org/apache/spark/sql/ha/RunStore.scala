@@ -103,24 +103,33 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   def verify(request: String): Unit = transaction(verify(_, request))
 
   /** The common new-operation path inserts the run and first attempt in one statement. */
-  def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] = {
+  def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] =
+    admission(request, leaseMs, maxAttempts, None)
+
+  private[ha] def admission(request: String, leaseMs: Long, maxAttempts: Int,
+      registration: Option[(String, String)]): Option[Owner] = {
     require(leaseMs > 0 && maxAttempts > 0)
-    if (!postgres) {
-      init(request)
-      claim(leaseMs, maxAttempts)
-    } else transaction { db =>
-      val owner = Owner(1L, UUID.randomUUID.toString)
-      val inserted = update(db, s"""with fresh as (
-        insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
-        values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
-        on conflict (run_id) do nothing returning run_id,term,deadline)
-        insert into ha_attempts (run_id,term,started) select run_id,term,deadline - ? from fresh""",
-        id, request, owner.token, leaseMs, application(), leaseMs)
-      if (inserted == 1) Some(owner)
-      else {
-        verify(db, request)
-        claim(db, leaseMs, maxAttempts)
+    if (!postgres) init(request)
+    transaction { db =>
+      val winner = if (!postgres) claim(db, leaseMs, maxAttempts) else {
+        val owner = Owner(1L, UUID.randomUUID.toString)
+        val inserted = update(db, s"""with fresh as (
+          insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
+          values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
+          on conflict (run_id) do nothing returning run_id,term,deadline)
+          insert into ha_attempts (run_id,term,started) select run_id,term,deadline - ? from fresh""",
+          id, request, owner.token, leaseMs, application(), leaseMs)
+        if (inserted == 1) Some(owner)
+        else {
+          verify(db, request)
+          claim(db, leaseMs, maxAttempts)
+        }
       }
+      if (winner.exists(_.term == 1)) registration.foreach { case (domain, payload) =>
+        update(db, "insert into ha_operations (run_id,domain_hash,ciphertext) values (?,?,?)",
+          id, domain, payload)
+      }
+      winner
     }
   }
 
@@ -272,7 +281,15 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     update(db, "update ha_runs set state='READY',deadline=0,owner='' where run_id=?", id)
   }
 
-  def cancel(): Unit = transaction { db =>
+  def cancel(): Unit = transaction(cancelLocked)
+  private[ha] def cancelOperation(domain: String): Unit = transaction { db =>
+    require(one(db, """select 1 from ha_operations where run_id=? and domain_hash=?
+      and not expired""", id, domain)(_ => true).isDefined ||
+      get(db, "operation/domain").contains(domain), "Unknown operation")
+    cancelLocked(db)
+  }
+
+  private def cancelLocked(db: Connection): Unit = {
     val r = run(db, lock = true)
     require(r.state == "SUCCEEDED" || get(db, IcebergAppend.Intent).isEmpty,
       "An elected Iceberg append is irrevocable. Reconcile the original run")
@@ -377,11 +394,89 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   def record(owner: Owner, key: String, value: String): Unit = owned(owner)(insert(_, key, value))
 
   def publish(owner: Owner, step: String, output: String, last: Boolean): Unit = owned(owner) { db =>
+    publish(db, owner, step, output, last)
+  }
+
+  private def publish(db: Connection, owner: Owner, step: String, output: String, last: Boolean): Unit = {
     insert(db, s"output/$step", output)
     if (last) {
       finish(db, owner.term, "succeeded")
       update(db, "update ha_runs set state='SUCCEEDED',owner='',deadline=0 where run_id=?", id)
     }
+  }
+
+  private[ha] def publishResult(owner: Owner, domain: String, pages: Int, value: String): Unit =
+    owned(owner) { db =>
+      require(pages >= 0 && update(db, """update ha_operations set page_count=?
+        where run_id=? and domain_hash=? and page_count=-1 and not expired""",
+        pages, id, domain) == 1, "Operation is unavailable")
+      publish(db, owner, "arrow", value, last = true)
+    }
+
+  private[ha] def registered(domain: String): String = transaction { db =>
+    one(db, """select ciphertext from ha_operations where run_id=? and domain_hash=?
+      and not expired""", id, domain)(_.getString(1)).getOrElse(
+      throw new IllegalArgumentException("Unknown operation"))
+  }
+
+  // Entire-page acknowledgement only. A lost reply can repeat any already
+  // acknowledged index. A gap or a page beyond EOF can never advance the cursor.
+  private[ha] def cursor(domain: String, ack: Option[Int]): Int = transaction { db =>
+    val lock = if (ack.isDefined) " for update" else ""
+    val (next, pages) = one(db, """select next_page,page_count from ha_operations
+      where run_id=? and domain_hash=? and page_count>=0 and not expired""" + lock,
+      id, domain)(r => (r.getInt(1), r.getInt(2))).getOrElse(
+      throw new IllegalArgumentException("No published result"))
+    ack.foreach(i => require(i >= 0 && i <= next && i < pages, "Invalid acknowledgement"))
+    if (ack.contains(next)) {
+      require(update(db, "update ha_operations set next_page=? where run_id=? and next_page=?",
+        next + 1, id, next) == 1)
+      next + 1
+    } else next
+  }
+
+  // A fetch checks its local elapsed time against 60 seconds. Reserve at
+  // least that much on the database clock without holding a connection over S3.
+  private[ha] def resultLocation(domain: String, pin: Boolean): (String, Long) = transaction { db =>
+    val clock = if (postgres) clockMs else "datediff('MILLISECOND',timestamp '1970-01-01 00:00:00',current_timestamp)"
+    val (app, term, remaining) = one(db, s"""select r.application,r.term,o.reader_until - $clock
+      from ha_runs r join ha_operations o on o.run_id=r.run_id
+      where r.run_id=? and r.state='SUCCEEDED' and o.domain_hash=? and not o.expired
+      and o.page_count>=0""", id, domain)(r => (r.getString(1), r.getLong(2), r.getLong(3)))
+      .getOrElse(throw new IllegalArgumentException("No published result"))
+    if (pin && remaining < 65000L) {
+      require(update(db, s"""update ha_operations set reader_until=greatest(reader_until,$clock+125000)
+        where run_id=? and not expired""", id) == 1, "Result expired")
+    }
+    (app, term)
+  }
+
+  private[ha] def retireResult(domain: String, retentionMs: Long): String = transaction { db =>
+    val app = retired(db, retentionMs)
+    require(update(db, """update ha_operations set expired=true,ciphertext=''
+      where run_id=? and domain_hash=? and reader_until<=?""", id, domain, now(db)) == 1,
+      "Result is in use or unavailable")
+    update(db, "delete from ha_artifacts where run_id=? and item='output/arrow'", id)
+    app
+  }
+
+  private[ha] def due(domain: String, retentionMs: Long, limit: Int): Vector[String] = transaction { db =>
+    require(limit >= 1 && limit <= 1000)
+    val time = now(db)
+    statement(db, """select o.run_id from ha_operations o join ha_runs r on o.run_id=r.run_id
+      join ha_attempts a on a.run_id=r.run_id and a.term=r.term
+      where o.domain_hash=? and a.ended>0 and a.ended<=? and o.reader_until<=?
+      and r.state in ('SUCCEEDED','CANCELLED','FAILED')
+      order by a.ended,o.run_id limit ?""", Seq(domain, time - retentionMs, time, limit)) { p =>
+      val out = Vector.newBuilder[String]
+      val rows = p.executeQuery()
+      while (rows.next()) out += rows.getString(1)
+      out.result()
+    }
+  }
+
+  private[ha] def forgetResult(domain: String): Unit = transaction { db =>
+    update(db, "delete from ha_operations where run_id=? and domain_hash=? and expired", id, domain)
   }
 
   def invalidate(owner: Owner, key: String, digest: String, strict: Boolean): Boolean = owned(owner) { db =>

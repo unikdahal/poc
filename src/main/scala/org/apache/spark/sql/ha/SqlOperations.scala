@@ -1,22 +1,20 @@
 package org.apache.spark.sql.ha
 
-import java.io.DataInputStream
-import java.nio.ByteBuffer
 import java.util.UUID
-import java.util.concurrent.{Executors, TimeUnit}
+import java.util.concurrent.{TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicReference
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.util.{SerializableConfiguration, ThreadUtils}
 import scala.util.control.NonFatal
 
 /** The gateway must derive this identity from its authenticated principal.
   * An operation UUID alone is never sufficient to read or cancel a result. */
 final case class OperationId(tenant: String, principal: String, handle: UUID) {
-  require(tenant.nonEmpty && principal.nonEmpty && handle != null)
+  require(handle != null && Seq(tenant, principal).forall(s => s != null && s.trim.nonEmpty &&
+    s.length <= 512 && java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(s)))
   private[ha] val run: String = "op" + Codec.digest(Seq(tenant, principal, handle.toString))
 }
 case class ArrowPage(obj: CheckpointObject, rows: Long)
@@ -36,7 +34,11 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   require(new Path(root).isAbsolute && release.nonEmpty)
   require(parent.version == "3.5.8")
   S3.validate(root, options, production = !options.get("mode").contains("local"))
-  private val policy = RecoveryPolicy(options)
+  private val limits = ResultLimits(options)
+  private val retention = options.getOrElse("retentionSeconds", "86400").toLong
+  require(retention >= 60L && retention <= 365L * 86400)
+  private val recoveryWait = options.getOrElse("recoveryWaitSeconds", "45").toLong
+  require(recoveryWait >= 0 && recoveryWait <= 600)
   private val leaseMs = options.getOrElse("leaseSeconds", "30").toLong * 1000L
   private val attempts = options.getOrElse("maxAttempts", "5").toInt
   require(leaseMs >= 3000 && leaseMs <= 600000 && attempts > 0 && attempts <= 100)
@@ -54,6 +56,12 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private val required = options.getOrElse("requireProtection", "false").toBoolean
   private val domain = Codec.digest((release, key.fingerprint, root, options.toSeq.sorted))
 
+  private val registry = new OperationRegistry(key, domain)
+  private val gate = EngineAdmission(sc)
+  private val cache = com.google.common.cache.CacheBuilder.newBuilder()
+    .maximumSize(16).expireAfterAccess(60, TimeUnit.SECONDS).build[String, ResultIndex]()
+  def prometheus: String = gate.metrics
+
   private def withStore[A](id: OperationId)(body: RunStore => A): A = {
     val db = store(id.run)
     try {
@@ -62,27 +70,101 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     } finally db.close()
   }
 
-  /** Resume an interrupted query by resubmitting the same authenticated handle
-    * and SQL. A complete result is served without any Spark actions. */
-  def execute(id: OperationId, sql: String): ArrowResult = withStore(id) { db =>
+  private def admitted[A](id: OperationId)(work: => A): A = gate.run(id.tenant) {
+    val previous = sc.getLocalProperties.clone().asInstanceOf[java.util.Properties]
+    if (conf.get("spark.scheduler.mode", "FIFO").equalsIgnoreCase("FAIR"))
+      sc.setLocalProperty("spark.scheduler.pool", "ha-" + Digest(id.tenant))
+    try work finally sc.setLocalProperties(previous)
+  }
+
+  def execute(id: OperationId, sql: String): ArrowResult = executeRegistered(id, sql)
+
+  def executeRegistered(id: OperationId, sql: String): ArrowResult = admitted(id) {
+    run(id, sql, durable = true, db => index(db, pin = false).result) {
+      (db, owner, data, application, check) =>
+        val dir = directory(application, owner.term)
+        val packed = ArrowResults.spool(data, dir.toString, key, limits, check)
+        val resolved = packed.index(dir, limits)
+        check()
+        db.publishResult(owner, domain, resolved.result.pages.size, ArrowResults.encode(packed))
+        cache.put(application, resolved)
+        resolved.result
+    }
+  }
+
+  /** Lookup requires only the authenticated identity. A second engine waits
+    * for an old lease to lapse, or returns its winning result. Never steal it. */
+  def recover(id: OperationId): ArrowResult = {
+    val sql = withStore(id)(db => registry.decrypt(id, db.registered(domain)))
+    executeRegistered(id, sql)
+  }
+
+  def acknowledged(id: OperationId): Int = withStore(id)(_.cursor(domain, None))
+  def acknowledge(id: OperationId, index: Int): Int = withStore(id)(_.cursor(domain, Some(index)))
+
+  /** The consumer must discard provisional rows after any failure. Only
+    * durable execution offers acknowledged, resumable delivery. */
+  def stream(id: OperationId, sql: String, mode: StreamMode)
+      (consume: ArrowBatch => Unit): StreamResult = admitted(id) {
+    mode match {
+      case StreamMode.Ordinary =>
+        require(!required, "Policy requires protected execution")
+        val session = parent.newSession()
+        session.withActive {
+          sc.setJobGroup(id.run + "-ordinary", "Interactive read", interruptOnCancel = true)
+          inputs.foreach { case (name, path) =>
+            require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
+            session.read.parquet(path).createOrReplaceTempView(name)
+          }
+          Replay.checkText(sql)
+          val plan = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
+            session.sessionState.sqlParser.parseQuery(sql))
+          Replay.checkParsed(plan, session, inputs.keySet)
+          Replay.checkInputs(plan, inputs.keySet)
+          val data = org.apache.spark.sql.Dataset.ofRows(session, plan)
+          ArrowResults.stream(data, limits, () => (), consume)
+        }
+      case StreamMode.ShuffleOnly =>
+        run[StreamResult](id, sql, durable = false, _ =>
+          throw new IllegalStateException("Cannot resume a provisional stream")) {
+          (db, owner, data, _, check) =>
+            val output = ArrowResults.stream(data, limits, check, consume)
+            db.publish(owner, "stream", Codec.digest(output), last = true)
+            output
+        }
+    }
+  }
+
+  private def run[A](id: OperationId, sql: String, durable: Boolean, completed: RunStore => A)
+      (consume: (RunStore, Owner, DataFrame, String, () => Unit) => A): A = withStore(id) { db =>
     require(sql.trim.nonEmpty)
-    db.init(Codec.digest((domain, id.run, sql)))
-    val started = System.nanoTime()
-    db.claim(leaseMs, attempts) match {
-      case None => result(db)
+    val registration = if (durable) Some(domain -> registry.encrypt(id, sql)) else None
+    val digest = Codec.digest((domain, id.run, sql, durable))
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(recoveryWait)
+    var started = System.nanoTime()
+    var claim = db.admission(digest, leaseMs, attempts, registration)
+    var delay = 100L
+    while (claim.isEmpty && db.status.state == "RUNNING") {
+      if (deadline - System.nanoTime() <= 0) throw new TimeoutException("Operation still running")
+      Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextLong(delay / 2, delay + 1))
+      delay = math.min(2000L, delay * 2)
+      started = System.nanoTime()
+      claim = db.claim(leaseMs, attempts)
+    }
+    claim match {
+      case None => completed(db)
       case Some(owner) =>
         val session = parent.newSession()
         val group = id.run + "-" + owner.term
         val saved = sc.getLocalProperties.clone().asInstanceOf[java.util.Properties]
         val lease = new LeaseMonitor(leaseMs, started)
         val loss = new AtomicReference[Throwable]()
-        val timer = Executors.newSingleThreadScheduledExecutor(
-          ThreadUtils.namedThreadFactory("ha-operation-lease"))
+        var timer: java.util.concurrent.ScheduledFuture[_] = null
         val shuffle = new DriverShuffle(db.status.application, owner.term, conf, key, retained)
         try {
-          db.record(owner, "operation/domain", domain)
+          if (!durable) db.record(owner, "operation/domain", domain)
           sc.setJobGroup(group, "Recoverable SQL", interruptOnCancel = true)
-          timer.scheduleWithFixedDelay(new Runnable {
+          timer = EngineAdmission.renewals.scheduleWithFixedDelay(new Runnable {
             override def run(): Unit = if (loss.get() == null) {
               try lease.renew(db.renew(owner, leaseMs))
               catch {
@@ -112,46 +194,71 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
           }
           RecoverySQL.execute(session, sql, "result", inputs.keySet, shuffle, db, owner,
             options, root, required) { data =>
-            val pages = SqlOperations.spool(data, s"$root/${shuffle.run}/result/${owner.term}", key)
-            Option(loss.get()).foreach(e => throw e)
-            db.publish(owner, "arrow", Codec.encode(pages), last = true)
-            pages
+            def check(): Unit = {
+              Option(loss.get()).foreach(e => throw e)
+              if (Thread.currentThread().isInterrupted) throw new InterruptedException()
+            }
+            consume(db, owner, data, shuffle.run, () => check())
           }
         } catch {
+          case e: InterruptedException =>
+            sc.cancelJobGroup(group)
+            RunStore.preserve(e)(db.retry(owner, "interrupted"))
+            throw e
           case NonFatal(e) =>
             RunStore.preserve(e)(db.retry(owner, "operation_failed"))
             throw e
         } finally {
-          timer.shutdownNow()
+          if (timer != null) timer.cancel(true)
           sc.setLocalProperties(saved)
           shuffle.close()
         }
     }
   }
 
-  private def result(db: RunStore): ArrowResult = {
-    require(db.read("operation/domain").contains(domain), "Unknown operation")
-    require(db.status.state == "SUCCEEDED", "Operation is not complete")
-    Codec.decode(db.read("output/arrow").get, classOf[ArrowResult])
+  private def directory(app: String, term: Long) = new Path(root, s"$app/result/$term")
+
+  private def index(db: RunStore, pin: Boolean): ResultIndex = {
+    val (application, term) = db.resultLocation(domain, pin)
+    Option(cache.getIfPresent(application)).getOrElse {
+      val manifest = ArrowResults.decode(db.read("output/arrow").getOrElse(
+        throw new IllegalArgumentException("Result unavailable")))
+      val found = manifest.index(directory(application, term), limits)
+      cache.put(application, found)
+      found
+    }
   }
 
-  def resume(id: OperationId): ArrowResult = withStore(id)(result)
-  /** Removing the result prefix also retires the read capability. A replay
-    * cannot resurrect the operation because compact preserves the run row. */
-  def expire(id: OperationId): Unit = withStore(id) { db =>
-    require(db.read("operation/domain").contains(domain), "Unknown operation")
-    val retention = options.getOrElse("retentionSeconds", "86400").toLong
-    require(retention >= 60L && retention <= 365L * 86400)
-    val application = db.retired(retention * 1000)
+  def resume(id: OperationId): ArrowResult = withStore(id)(db => index(db, pin = false).result)
+
+  private def collectResult(db: RunStore): Unit = {
+    val application = db.retireResult(domain, retention * 1000)
+    cache.invalidate(application)
     Storage.cleanRun(sc.hadoopConfiguration, root, application)
     db.compact(retention * 1000)
+    db.forgetResult(domain)
+  }
+  def expire(id: OperationId): Unit = withStore(id)(collectResult)
+
+  /** Run from a trusted maintenance worker sharing the same server policy.
+    * Crashes after retirement leave an inaccessible row eligible for retry. */
+  def sweep(limit: Int, dryRun: Boolean): Vector[String] = {
+    val probe = store("maintenance")
+    val ids = try probe.due(domain, retention * 1000, limit) finally probe.close()
+    if (!dryRun) ids.foreach { run =>
+      require(run.matches("op[0-9a-f]{64}"))
+      val db = store(run)
+      try {
+        require(db.id == run)
+        collectResult(db)
+      } finally db.close()
+    }
+    ids
   }
 
   def cancel(id: OperationId): Unit = withStore(id) { db =>
-    require(db.read("operation/domain").contains(domain), "Unknown operation")
-    val group = id.run + "-" + db.status.term
-    db.cancel()
-    sc.cancelJobGroup(group)
+    db.cancelOperation(domain)
+    sc.cancelJobGroup(id.run + "-" + db.status.term)
   }
 
   /** Convert only a single bounded IPC page for a row-oriented gateway. */
@@ -165,34 +272,11 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   /** Fetch by absolute page index. The gateway advances its cursor only upon
     * acknowledgement. Repeating a request returns the same Arrow IPC bytes. */
   def fetch(id: OperationId, index: Int): Array[Byte] = withStore(id) { db =>
-    val page = result(db).pages(index)
-    require(page.obj.file.startsWith(s"$root/${db.status.application}/result/"))
-    val in = new DataInputStream(Storage.openObject(sc.hadoopConfiguration, page.obj))
-    try {
-      val bytes = key.cipher("arrow/" + page.obj.file, 1).decode(in, in.readUnsignedByte(), 0)
-      require(in.read() == -1)
-      bytes.drop(4)
-    } finally in.close()
-  }
-}
-
-private[ha] object SqlOperations {
-  def spool(data: DataFrame, directory: String, key: KeyRef): ArrowResult = {
-    val spark = data.sparkSession
-    val schema = data.schema
-    val zone = spark.sessionState.conf.sessionLocalTimeZone
-    val conf = new SerializableConfiguration(spark.sparkContext.hadoopConfiguration)
-    val pages = data.queryExecution.toRdd.mapPartitions { rows =>
-      val batches = ArrowConverters.toBatchWithSchemaIterator(rows, schema, 4096,
-        4L * 1024 * 1024, zone, false)
-      batches.map { ipc =>
-        val file = Storage.uniquePath(new Path(directory), ".arrow")
-        val data = ByteBuffer.allocate(ipc.length + 4).putInt(ipc.length + 4).put(ipc).array()
-        val packet = key.cipher("arrow/" + file.toString, 1).encode(data, 0, 0, 0, encodedBlock = true)
-        val obj = Storage.writeObject(conf.value, file)(_.write(packet))
-        ArrowPage(obj, batches.rowCountInLastBatch)
-      }
-    }.collect().toVector
-    ArrowResult(schema.json, pages, zone)
+    val start = System.nanoTime()
+    val result = this.index(db, pin = true)
+    val bytes = result.fetch(sc.hadoopConfiguration, key, index)
+    if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
+      throw new TimeoutException("Read lease expired")
+    bytes
   }
 }

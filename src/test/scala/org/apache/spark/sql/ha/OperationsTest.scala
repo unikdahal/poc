@@ -57,6 +57,17 @@ class OperationsTest {
       val result = left.get(90, TimeUnit.SECONDS)
       assertEquals(5000L, result.rows)
       assertEquals(2, result.pages.length)
+      assertEquals(1, result.pages.map(_.obj.file).distinct.size)
+      assertEquals(0, ops.acknowledged(a))
+      assertThrows(classOf[IllegalArgumentException], () => ops.acknowledge(a, 1))
+      assertEquals(1, ops.acknowledge(a, 0))
+      assertEquals(1, service.acknowledge(a, 0))
+      assertEquals(result, service.recover(a))
+      assertEquals(1, service.acknowledged(a))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        ops.acknowledge(a.copy(principal = "mallory"), 0))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        ops.recover(a.copy(tenant = "unknown")))
       assertEquals(10L, right.get(90, TimeUnit.SECONDS).rows)
       assertEquals(4096L, service.rows(a, 1).head.getLong(0))
       val first = ops.fetch(a, 0)
@@ -67,6 +78,26 @@ class OperationsTest {
       assertThrows(classOf[IllegalArgumentException], () =>
         ops.fetch(a.copy(principal = "mallory"), 0))
       assertEquals(1L, spark.sql("SELECT 42").count())
+      val ordinary = new SqlOperations(spark, _ => throw new AssertionError("Ordinary used the DB"),
+        key, dir.resolve("transient").toString, "tests")
+      var total = 0L
+      val query = "SELECT id FROM range(0,5000,1,1)"
+      val stream = ordinary.stream(a, query, StreamMode.Ordinary)(b => total += b.rows)
+      assertEquals(5000L, total)
+      assertEquals(2, stream.pages)
+      assertFalse(Files.exists(dir.resolve("transient")))
+      val interrupted = a.copy(handle = UUID.randomUUID())
+      assertThrows(classOf[IllegalStateException], () =>
+        ops.stream(interrupted, query, StreamMode.ShuffleOnly)(_ =>
+          throw new IllegalStateException("consumer gone")))
+      assertEquals(5000L, service.stream(interrupted, query, StreamMode.ShuffleOnly)(_ => ()).rows)
+      val empty = a.copy(handle = UUID.randomUUID())
+      assertEquals(0L, ops.execute(empty, "SELECT id FROM range(0)").rows)
+      assertEquals(0, service.acknowledged(empty))
+      assertThrows(classOf[IllegalArgumentException], () => service.acknowledge(empty, 0))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        ops.execute(a.copy(handle = UUID.randomUUID()), "SELECT sum(cast(id AS DOUBLE)) FROM range(10)"))
+      assertTrue(ops.prometheus.contains("spark_ha_active_queries 0"))
       assertTrue(QueryScopes.current(spark).isEmpty)
       val files = Files.walk(dir)
       try assertFalse(files.anyMatch(p => p.toString.endsWith(".parquet"))) finally files.close()
@@ -75,6 +106,21 @@ class OperationsTest {
       spark.stop()
       Utils.deleteRecursively(dir.toFile)
     }
+  }
+
+  @Test def tenantLimitsReleaseOnFailure(): Unit = {
+    val gate = new EngineAdmission(2, 1, 0, 0L)
+    gate.run("a") {
+      assertThrows(classOf[java.util.concurrent.RejectedExecutionException], () =>
+        gate.run("a")(fail("tenant cap")))
+      gate.run("b") {
+        assertThrows(classOf[java.util.concurrent.RejectedExecutionException], () =>
+          gate.run("c")(fail("engine cap")))
+      }
+    }
+    assertThrows(classOf[IllegalArgumentException], () => gate.run("b")(require(false)))
+    gate.run("b") { assertTrue(gate.metrics.contains("spark_ha_active_queries 1")) }
+    assertTrue(gate.metrics.contains("spark_ha_active_queries 0"))
   }
 
   @Test def skewAndMetadata(): Unit = {

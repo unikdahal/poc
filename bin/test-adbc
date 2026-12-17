@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Run a real ADBC Flight SQL client across a hard restart of the server JVM."""
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+import uuid
+
+import adbc_driver_flightsql.dbapi as flightsql
+
+root = Path(__file__).resolve().parents[1]
+cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
+                      (root / "target/flight-test.cp").read_text().strip()])
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    (home / "key").write_bytes(secrets.token_bytes(32))
+    token = secrets.token_hex(32)
+    (home / "token").write_text(token)
+    request = str(uuid.uuid4())
+    options = {"adbc.flight.sql.authorization_header": "Bearer " + token,
+               "adbc.flight.sql.rpc.call_header.x-ha-request-id": request}
+    sql = "SELECT id FROM range(0,10000,1,1)"
+    for attempt in (1, 2):
+        port = home / "port"
+        port.unlink(missing_ok=True)
+        proc = subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx1g",
+                                 "@" + str(root / "bin/java17.options"), "-cp", cp,
+                                 "org.apache.spark.sql.ha.AdbcServerIT", tmp], cwd=home)
+        try:
+            deadline = time.monotonic() + 90
+            while not (port.exists() and port.stat().st_size):
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Flight server did not start")
+                time.sleep(.1)
+            uri = "grpc://127.0.0.1:" + str(int(port.read_text()))
+            with flightsql.connect(uri, db_kwargs=options, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                    if attempt == 1:
+                        assert cur.fetchmany(19) == [(n,) for n in range(19)]
+                        files = sorted((home / "results").rglob("*.arrow"))
+                        assert len(files) == 1
+                        # Stock DB-API cannot acknowledge partial pages. On reconnection
+                        # replay the request and discard provisional rows.
+                        proc.kill()
+                        proc.wait(timeout=15)
+                    else:
+                        assert cur.fetchall() == [(n,) for n in range(10000)]
+                        assert files == sorted((home / "results").rglob("*.arrow"))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=15)
+    print("ADBC PASSED two JVMs, 19 provisional rows, 10000 restored, identical packed result")

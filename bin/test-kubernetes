@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Crash an actual driver JVM under a disposable, single-node kind Job.
+"""Crash an actual driver JVM under a disposable kind Job.
 
 Requires a dedicated kind-spark-ha-lab context, the two preloaded images and
 the pinned Celeborn distribution on that node. Only touches its own namespace.
@@ -108,6 +108,7 @@ def job(ip):
                    "spark.kubernetes.container.image.pullPolicy": "Never", "sharedFileSystem": "true",
                    "output": "/shared/" + NS, "spark.executor.instances": "1",
                    "spark.executor.memory": "1g", "spark.executor.cores": "2",
+                   "spark.kubernetes.executor.request.cores": "0.5",
                    "spark.kubernetes.executor.volumes.hostPath.shared.options.path": "/tmp/ha-test",
                    "spark.kubernetes.executor.volumes.hostPath.shared.mount.path": "/shared",
                    "rangeConcurrency": "1", "asyncCheckpoint": "false"})
@@ -120,7 +121,15 @@ def job(ip):
     driver = pod["containers"][0]
     driver["volumeMounts"].append(dict(name="shared", mountPath="/shared"))
     driver.update(image=IMAGE, imagePullPolicy="Never")
+    if os.environ.get("HA_KIND_MULTINODE"):
+        driver["resources"] = {"requests": {"cpu": "500m", "memory": "1Gi"},
+                               "limits": {"cpu": "2", "memory": "3Gi"}}
+        # Place the replacement on the other worker. A failed Pod retains its
+        # labels, so the old worker is cordoned when the kill is observed.
+        pod["nodeSelector"] = {"kubernetes.io/os": "linux"}
     for env in driver["env"]:
+        if env["name"] == "HA_DRIVER_MEMORY":
+            env["value"] = "1500m"
         if env["name"] == "HA_EXECUTOR_IMAGE":
             env["value"] = IMAGE
         if env["name"] == "HA_JDBC_URL":
@@ -177,6 +186,8 @@ def exercise_reaper(failed):
 def check():
     deadline = time.monotonic() + 480
     observed = {}
+    failed_node = None
+    failed_at = None
     while time.monotonic() < deadline:
         items = json.loads(kube("get", "pod", "-l", "job-name=rollup-001", "-o", "json"))["items"]
         for p in items:
@@ -185,10 +196,21 @@ def check():
             if observed.get(name) != phase:
                 observed[name] = phase
                 print(name, phase, flush=True)
+            if phase == "Failed" and failed_node is None and os.environ.get("HA_KIND_MULTINODE"):
+                failed_node = p["spec"]["nodeName"]
+                assert failed_node in ("spark-ha-lab-worker", "spark-ha-lab-worker2")
+                failed_at = time.monotonic()
+                kube("cordon", failed_node)
             if phase == "Succeeded":
+                if os.environ.get("HA_KIND_MULTINODE"):
+                    assert failed_node and p["spec"]["nodeName"] != failed_node
+                    print("Replacement on a different worker, observed seconds",
+                          round(time.monotonic() - failed_at, 2))
                 logs = kube("logs", name)
                 assert "HA START term=2 " in logs and "HA HIT " in logs, logs[-3000:]
                 assert "HA COMMIT step=rollup term=2" in logs
+                print("REPLACEMENT", *sorted(set(line for line in logs.splitlines()
+                    if line.startswith(("HA HIT", "HA PRODUCE")))), sep="\n")
                 assert any("HA_KILL_AFTER_SEAL" in kube("logs", other)
                            for other in observed if other != name)
                 exercise_reaper(next(p for p in items if p["status"]["phase"] == "Failed"))

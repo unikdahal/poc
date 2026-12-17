@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Only use the isolated disposable cluster and temporary state created here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${CELEBORN_HOME:?missing fork distribution}"
+: "${RUNNER_TEMP:?use on GitHub Actions}"
+lab=$(mktemp -d "$RUNNER_TEMP/kind.XXXXXXXX")
+export KUBECONFIG="$lab/config" KIND_EXPERIMENTAL_PROVIDER=docker
+cluster=spark-ha-lab
+if kind get clusters | grep -Fx "$cluster"; then echo "Cluster name already in use" >&2; exit 1; fi
+trap 'kind delete cluster --name "$cluster"; rm -rf "$lab"' EXIT
+python3 -m venv "$lab/env"
+"$lab/env/bin/pip" install PyYAML==6.0.2
+sha256sum -c target/batch-ha-0.1.0.tar.gz.sha256
+tar -xzf target/batch-ha-0.1.0.tar.gz -C "$lab"
+release="$lab/batch-ha-0.1.0"
+docker build -t localhost/batch-ha:lab -f "$release/deploy/kubernetes/Dockerfile" "$release"
+docker pull postgres:16-alpine
+mkdir "$lab/shared"
+sudo chown 185:185 "$lab/shared"
+cat > "$lab/cluster.yml" <<YAML
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+  extraMounts: &storage
+  - hostPath: "$lab/shared"
+    containerPath: /tmp/ha-test
+  - hostPath: "$CELEBORN_HOME"
+    containerPath: /opt/celeborn
+    readOnly: true
+- role: worker
+  extraMounts: *storage
+YAML
+kind create cluster --name "$cluster" --wait 150s --config "$lab/cluster.yml"
+kind load docker-image --name "$cluster" localhost/batch-ha:lab postgres:16-alpine
+HA_KIND_MULTINODE=1 "$lab/env/bin/python" bin/test-kubernetes

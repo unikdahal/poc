@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [release, image, s3, hybrid, gateways, concurrent, planner, polaris]
+        suite: [release, gateways, adbc, kubernetes, polaris, image, s3, hybrid, concurrent, planner, benchmark]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -91,8 +91,12 @@ jobs:
         if: matrix.suite == 'release'
         run: bin/verify-release
       - name: Build test harness
-        if: matrix.suite != 'release' && matrix.suite != 'gateways'
+        if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc'
         run: mvn -B -ntp -DskipTests package
+      - if: matrix.suite == 'kubernetes'
+        run: |
+          bin/distribution
+          bin/test-kind
       - name: Smoke-test the unprivileged image
         if: matrix.suite == 'image'
         run: |
@@ -113,6 +117,14 @@ jobs:
         run: '"$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/integration-test --ranges-only --s3 --hybrid --authenticated'
       - if: matrix.suite == 'gateways'
         run: mvn -B -ntp -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
+      - if: matrix.suite == 'adbc'
+        run: |
+          mvn -B -ntp -Pgateways -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile=target/flight-test.cp
+          python3 -m venv "$RUNNER_TEMP/adbc"
+          "$RUNNER_TEMP/adbc/bin/pip" install adbc-driver-flightsql==1.9.0 adbc-driver-manager==1.9.0 pyarrow==19.0.1
+          "$RUNNER_TEMP/adbc/bin/python" bin/test-adbc
+      - if: matrix.suite == 'benchmark'
+        run: bin/benchmark --postgres --rows 1000000 --warmups 3 --repeats 20
       - if: matrix.suite == 'concurrent'
         run: bin/benchmark --postgres --rows 100000 --warmups 0 --repeats 1 --concurrent
       - if: matrix.suite == 'polaris'

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Benchmark the packaged pinned forks on a fresh loopback Celeborn deployment."""
 import argparse
+import json
+import math
+import re
 import os
 from pathlib import Path
 import runpy
@@ -24,7 +27,7 @@ print("Logs in", work, flush=True)
 try:
     port = lab["services"]()
     cp = os.pathsep.join([str(lab["TARGET"] / "test-classes"), str(lab["TARGET"] / "batch-ha-0.1.0.jar"), lab["CP"]])
-    modes = ["stock", "celeborn", "archive"] + (["concurrent"] if args.concurrent else [])
+    modes = ["stock", "celeborn", "archive", "hybrid"] + (["concurrent"] if args.concurrent else [])
     if args.planner_only:
         modes = []
         process = lab["start"]("planner.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
@@ -58,6 +61,17 @@ try:
                    if line.startswith("BENCH ")][args.warmups:]
         assert len(samples) == args.repeats
         median = statistics.median(samples)
+        values = sorted(samples)
+        latency = {str(q): values[math.ceil(len(values) * q / 100) - 1]
+                   for q in (50, 95, 99, 99.9)}
+        counters = re.findall(r"HA CHECKPOINT .*?bytes=(\d+) files=(\d+) ms=(\d+)", log)
+        cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
+                "quantile_ms": latency, "sample_ms": samples,
+                "checks_including_warmups": len(counters),
+                "packs_including_warmups": sum(int(v[1]) for v in counters),
+                "stored_bytes_including_warmups": sum(int(v[0]) for v in counters),
+                "qps_serial": 1000.0 / statistics.mean(samples)}
+        print("PERFORMANCE", json.dumps(cost), flush=True)
         if mode == "stock":
             baseline = median
         print(f"{mode} median_ms={median:.3f} overhead={median / baseline - 1:+.1%} samples_ms={samples}",

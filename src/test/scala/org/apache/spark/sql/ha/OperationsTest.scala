@@ -128,7 +128,17 @@ class OperationsTest {
       assertThrows(classOf[IllegalArgumentException], () => service.acknowledge(empty, 0))
       assertThrows(classOf[IllegalArgumentException], () =>
         ops.execute(a.copy(handle = UUID.randomUUID()), "SELECT sum(cast(id AS DOUBLE)) FROM range(10)"))
-      assertTrue(ops.prometheus.contains("spark_ha_active_queries 0"))
+      val samples = ops.prometheus.split("\n").iterator.filter(_.nonEmpty).map { line =>
+        val Array(name, value) = line.split(" ")
+        name -> value.toDouble
+      }.toVector
+      assertEquals(samples.size, samples.toMap.size)
+      val totals = samples.toMap
+      assertEquals(0.0, totals("spark_ha_active_queries"), 0.0)
+      assertTrue(totals("spark_ha_published_result_bytes_total") > 0)
+      assertTrue(totals("spark_ha_journal_calls_total") > 0)
+      assertTrue(totals("spark_ha_result_reads_total") >= 3)
+      assertFalse(ops.prometheus.contains("alice"))
       assertTrue(QueryScopes.current(spark).isEmpty)
       val files = Files.walk(dir)
       try assertFalse(files.anyMatch(p => p.toString.endsWith(".parquet"))) finally files.close()

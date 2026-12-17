@@ -281,6 +281,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     val reused = hits.valuesIterator.map(_.seal.winners.length.toLong).sum
     val stored = finished.iterator.filterNot(s => hits.contains(s.first))
       .flatMap(_.archive.iterator).flatMap(_.packs.iterator).map(_.offsets.last).sum
+    RecoveryMetrics.producedMaps.add(spec.maps.toLong - reused)
+    RecoveryMetrics.restoredMaps.add(reused)
+    RecoveryMetrics.archivedBytes.add(stored)
     counters("mapsProduced").set(spec.maps.toLong - reused)
     counters("mapsReused").set(reused)
     counters("archiveBytes").set(stored)

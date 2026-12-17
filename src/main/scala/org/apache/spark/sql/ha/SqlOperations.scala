@@ -62,7 +62,8 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private val gate = EngineAdmission(sc)
   private val cache = com.google.common.cache.CacheBuilder.newBuilder()
     .maximumSize(16).expireAfterAccess(60, TimeUnit.SECONDS).build[String, ResultIndex]()
-  def prometheus: String = gate.metrics + RangePipeline.metrics + LeaseMonitor.metrics
+  def prometheus: String = gate.metrics + RangePipeline.metrics + LeaseMonitor.metrics +
+    RecoveryMetrics.prometheus + JournalPools.prometheus
 
   private def withStore[A](id: OperationId)(body: RunStore => A): A = {
     val db = store(id.run)
@@ -91,6 +92,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         val resolved = packed.index(dir, limits)
         check()
         db.publishResult(owner, domain, resolved.result.pages.size, ArrowResults.encode(packed))
+        RecoveryMetrics.resultBytes.add(packed.packs.iterator.map(_.obj.length).sum)
         cache.put(application, resolved)
         resolved.result -> 0
     }
@@ -284,12 +286,17 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private[ha] def delivery(id: OperationId): (ArrowResult, Int) = withStore(id)(position)
   def resume(id: OperationId): ArrowResult = delivery(id)._1
 
-  private def collectResult(db: RunStore): Unit = {
+  private def collectResult(db: RunStore): Unit = try {
     val application = db.retireResult(domain, retention * 1000)
     cache.invalidate(application)
     Storage.cleanRun(sc.hadoopConfiguration, root, application)
     db.compact(retention * 1000)
     db.forgetResult(domain)
+    RecoveryMetrics.cleanups.increment()
+  } catch {
+    case NonFatal(error) =>
+      RecoveryMetrics.cleanupFailures.increment()
+      throw error
   }
   def expire(id: OperationId): Unit = withStore(id)(collectResult)
 
@@ -334,6 +341,9 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       val bytes = result.fetch(sc.hadoopConfiguration, key, index)
       if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
         throw new TimeoutException("Read lease expired")
+      RecoveryMetrics.deliveredBytes.add(bytes.length.toLong)
+      RecoveryMetrics.fetchNanos.add(System.nanoTime() - start)
+      RecoveryMetrics.fetches.increment()
       bytes
     }
 }

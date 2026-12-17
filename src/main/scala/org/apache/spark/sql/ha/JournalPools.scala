@@ -58,6 +58,15 @@ private[ha] object JournalPools {
     var lastUsed = System.nanoTime()
   }
 
+  def prometheus: String = synchronized {
+    val beans = pools.valuesIterator.flatMap(e => Option(e.source.getHikariPoolMXBean)).toVector
+    s"""spark_ha_jdbc_pools ${beans.size}
+       |spark_ha_jdbc_connections ${beans.map(_.getTotalConnections).sum}
+       |spark_ha_jdbc_active ${beans.map(_.getActiveConnections).sum}
+       |spark_ha_jdbc_waiters ${beans.map(_.getThreadsAwaitingConnection).sum}
+       |""".stripMargin
+  }
+
   private def reap(): Unit = {
     val expired = synchronized {
       val cutoff = System.nanoTime() - idleNanos

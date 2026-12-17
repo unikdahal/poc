@@ -1,0 +1,52 @@
+package org.apache.spark.sql.ha
+
+import java.util.concurrent.atomic.LongAdder
+
+/** Process counters for a single engine classloader. Never label by SQL text,
+  * operation, user, exception message, object path or database configuration. */
+private[ha] object RecoveryMetrics {
+  val journalCalls = new LongAdder
+  val journalNanos = new LongAdder
+  val jdbcFailures = new LongAdder
+  val fenced = new LongAdder
+  val restoredMaps = new LongAdder
+  val producedMaps = new LongAdder
+  val archivedBytes = new LongAdder
+  val resultBytes = new LongAdder
+  val deliveredBytes = new LongAdder
+  val fetchNanos = new LongAdder
+  val fetches = new LongAdder
+  val cleanups = new LongAdder
+  val cleanupFailures = new LongAdder
+
+  def observeTransaction[A](body: => A): A = {
+    val start = System.nanoTime()
+    try body catch {
+      case e: Fenced =>
+        fenced.increment()
+        throw e
+      case e: java.sql.SQLException =>
+        jdbcFailures.increment()
+        throw e
+    } finally {
+      journalNanos.add(System.nanoTime() - start)
+      journalCalls.increment()
+    }
+  }
+
+  def prometheus: String =
+    s"""spark_ha_journal_calls_total ${journalCalls.sum()}
+       |spark_ha_journal_seconds_total ${journalNanos.sum() / 1e9}
+       |spark_ha_jdbc_failures_total ${jdbcFailures.sum()}
+       |spark_ha_fenced_total ${fenced.sum()}
+       |spark_ha_engine_reused_maps_total ${restoredMaps.sum()}
+       |spark_ha_engine_produced_maps_total ${producedMaps.sum()}
+       |spark_ha_engine_archive_bytes_total ${archivedBytes.sum()}
+       |spark_ha_published_result_bytes_total ${resultBytes.sum()}
+       |spark_ha_result_read_bytes_total ${deliveredBytes.sum()}
+       |spark_ha_result_read_seconds_total ${fetchNanos.sum() / 1e9}
+       |spark_ha_result_reads_total ${fetches.sum()}
+       |spark_ha_result_cleanups_total ${cleanups.sum()}
+       |spark_ha_result_cleanup_failures_total ${cleanupFailures.sum()}
+       |""".stripMargin
+}

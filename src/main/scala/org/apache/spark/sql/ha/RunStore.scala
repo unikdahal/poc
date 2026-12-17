@@ -34,7 +34,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   def close(): Unit = closed = true
 
   /** Do not retry a failed commit here. A broken connection can hide a durable commit. */
-  private[ha] def transaction[A](action: Connection => A): A = {
+  private[ha] def transaction[A](action: Connection => A): A = RecoveryMetrics.observeTransaction {
     require(!closed, "Closed journal handle")
     def execute(db: Connection): A = {
       db.setAutoCommit(false)

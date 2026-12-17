@@ -5,7 +5,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import scala.collection.JavaConverters._
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.ui.{SparkListenerDriverAccumUpdates, SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 
 /** Exercise Spark 3.5's physical skew and DPP rules on the row fallback. The
   * benchmark separately verifies that Comet fused plans stay native. */
@@ -32,10 +33,21 @@ object PlannerRecoveryIT {
     val sc = spark.sparkContext
     sc.setLogLevel("WARN")
     val plans = new ConcurrentLinkedQueue[String]()
+    val counters = scala.collection.concurrent.TrieMap.empty[Long, String]
+    val values = scala.collection.concurrent.TrieMap.empty[Long, Long]
+    def remember(info: SparkPlanInfo): Unit = {
+      info.metrics.foreach(m => counters.put(m.accumulatorId, m.name))
+      info.children.foreach(remember)
+    }
     sc.addSparkListener(new SparkListener {
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-        case e: SparkListenerSQLExecutionStart => plans.add(e.physicalPlanDescription)
-        case e: SparkListenerSQLAdaptiveExecutionUpdate => plans.add(e.physicalPlanDescription)
+        case e: SparkListenerSQLExecutionStart =>
+          remember(e.sparkPlanInfo)
+          plans.add(e.physicalPlanDescription)
+        case e: SparkListenerSQLAdaptiveExecutionUpdate =>
+          remember(e.sparkPlanInfo)
+          plans.add(e.physicalPlanDescription)
+        case e: SparkListenerDriverAccumUpdates => values ++= e.accumUpdates
         case _ => ()
       }
     })
@@ -47,6 +59,8 @@ object PlannerRecoveryIT {
       plans.clear()
       try {
         (1 to 2).foreach { term =>
+          counters.clear()
+          values.clear()
           val owner = db.claim(120000, 2).get
           val shuffle = new DriverShuffle(db.status.application, owner.term, sc.getConf, key)
           try {
@@ -56,6 +70,10 @@ object PlannerRecoveryIT {
             }
             require(value == expected, s"Expected $expected, received $value")
             sc.listenerBus.waitUntilEmpty(20000)
+            val metric = if (term == 1) "HA maps produced" else "HA maps reused"
+            require(counters.exists { case (id, name) =>
+              name == metric && values.getOrElse(id, 0L) > 0L
+            }, s"SQL event log missing $metric: ${counters.filter(_._2.startsWith("HA "))} / $values")
             if (term == 1) {
               val plan = plans.asScala.mkString("\n")
               require(plan.toLowerCase(java.util.Locale.ROOT).contains(evidence), plan.takeRight(9000))

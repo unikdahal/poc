@@ -20,6 +20,7 @@ import org.apache.spark.sql.comet.CometExecPartition
 import org.apache.spark.sql.comet.execution.shuffle.RecoveryBridge
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin}
@@ -187,7 +188,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }
   }
 
-  private def materialize(key: String, layout: Partitioning, child: SparkPlan): Vector[Seal] = {
+  private def materialize(key: String, layout: Partitioning, child: SparkPlan,
+      counters: Map[String, SQLMetric]): Vector[Seal] = {
+    val start = System.nanoTime()
     val meta = s"layout/$key"
     val native = child match {
       case input: RetainedInput => input.native
@@ -230,7 +233,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }
     val format = if (native) "comet-ipc" else "spark-row"
     val source = if (policy.hybrid) "hybrid" else if (shuffle.retained) "celeborn" else "archive"
-    pipeline.run(spec.starts, SparkSession.active) { first =>
+    val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
           println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
@@ -275,9 +278,21 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       used.put(saved.seal.shuffle, saved)
       saved.seal
     }.toVector
+    val reused = hits.valuesIterator.map(_.seal.winners.length.toLong).sum
+    val stored = finished.iterator.filterNot(s => hits.contains(s.first))
+      .flatMap(_.archive.iterator).flatMap(_.packs.iterator).map(_.offsets.last).sum
+    counters("mapsProduced").set(spec.maps.toLong - reused)
+    counters("mapsReused").set(reused)
+    counters("archiveBytes").set(stored)
+    counters("materializationTime").set((System.nanoTime() - start) / 1000000L)
+    val sc = SparkSession.active.sparkContext
+    SQLMetrics.postDriverMetricUpdates(sc, sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
+      counters.values.toSeq)
+    finished
   }
 
-  def submit(key: String, layout: Partitioning, child: SparkPlan): Future[Vector[Seal]] =
+  def submit(key: String, layout: Partitioning, child: SparkPlan,
+      counters: Map[String, SQLMetric]): Future[Vector[Seal]] =
     jobs.computeIfAbsent(key, _ => {
       val session = SparkSession.active
       val sc = session.sparkContext
@@ -285,7 +300,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       Future {
         val old = sc.getLocalProperties
         sc.setLocalProperties(props)
-        try session.withActive(materialize(key, layout, child))
+        try session.withActive(materialize(key, layout, child, counters))
         finally sc.setLocalProperties(old)
       }(Recovery.pool)
     })
@@ -339,7 +354,12 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
     case _ => RecoveryBridge.eligible(child, outputPartitioning)
   }
   @transient private lazy val recovery = QueryScopes.resolve(scope)
-  @transient private lazy val job = recovery.submit(key, outputPartitioning, child)
+  override lazy val metrics: Map[String, SQLMetric] = Map(
+    "mapsProduced" -> SQLMetrics.createMetric(sparkContext, "HA maps produced"),
+    "mapsReused" -> SQLMetrics.createMetric(sparkContext, "HA maps reused"),
+    "archiveBytes" -> SQLMetrics.createSizeMetric(sparkContext, "HA archive bytes written"),
+    "materializationTime" -> SQLMetrics.createTimingMetric(sparkContext, "HA materialization time"))
+  @transient private lazy val job = recovery.submit(key, outputPartitioning, child, metrics)
   @transient private lazy val seals = Await.result(job, Duration.Inf)
   override def numPartitions: Int = outputPartitioning.numPartitions
   override def numMappers: Int = seals.length

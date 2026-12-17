@@ -59,6 +59,8 @@ private[ha] object PostgresCommitLoss {
       config.setDataSourceProperties(props)
       config.setMaximumPoolSize(1)
       config.setMinimumIdle(0)
+      // A startup checkout with minimumIdle=0 would discard the relay's only socket.
+      config.setInitializationFailTimeout(-1)
       config.setConnectionTimeout(5000)
       RunStore.use(new HikariDataSource(config)) { pool =>
         val db = new RunStore(url, id, props, Some(pool))

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Exercise synchronous replication and leader replacement on two disposable PG clusters."""
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+
+root = Path(__file__).resolve().parents[1]
+pg = Path(os.environ["PG_BIN"]).resolve()
+cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/batch-ha-0.1.0.jar"),
+                      (root / "target/runtime.cp").read_text().strip()])
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(probe, seconds=35):
+    deadline = time.monotonic() + seconds
+    while not probe():
+        if time.monotonic() > deadline:
+            raise TimeoutError("PostgreSQL promotion drill timed out")
+        time.sleep(.1)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    lab = Path(tmp)
+    writer = lab / "writer"
+    standby = lab / "standby"
+    password = lab / "password"
+    password.write_text(secrets.token_hex(32))
+    password.chmod(0o600)
+    pgpass = lab / "pgpass"
+    pgpass.write_text("127.0.0.1:*:*:ha:" + password.read_text() + "\n")
+    pgpass.chmod(0o600)
+    p1 = free_port()
+    p2 = free_port()
+    while p1 == p2:
+        p2 = free_port()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    env.update(PGPASSFILE=str(pgpass), PGUSER="ha", PGDATABASE="postgres", PGHOST="127.0.0.1",
+               PGPORT=str(p1), PGCONNECT_TIMEOUT="3", HA_DB_USER="ha",
+               HA_DB_PASSWORD_FILE=str(password),
+               HA_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{p1},127.0.0.1:{p2}/postgres?hostRecheckSeconds=1")
+
+    def run(*args):
+        subprocess.run(args, env=env, check=True, cwd=lab, timeout=60)
+
+    def sql(query):
+        return subprocess.check_output([pg / "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query],
+                                       env=env, cwd=lab, timeout=8, text=True).strip()
+
+    def control(path, action, *args):
+        run(pg / "pg_ctl", "-D", path, "-w", "-t", "30", action, *args)
+
+    def start(path, port):
+        control(path, "start", "-l", lab / (path.name + ".log"),
+                "-o", f"-p {port} -h 127.0.0.1 -k ''")
+
+    run(pg / "initdb", "-D", writer, "-U", "ha", "--no-locale", "-E", "UTF8",
+        "-A", "scram-sha-256", "--pwfile", password)
+    client = None
+    try:
+        start(writer, p1)
+        run(pg / "pg_basebackup", "-D", standby, "-X", "stream", "-w", "--checkpoint=fast")
+        (standby / "standby.signal").touch()
+        with (standby / "postgresql.auto.conf").open("a") as conf:
+            conf.write(f"primary_conninfo = 'host=127.0.0.1 port={p1} user=ha application_name=ha_replica passfile={pgpass}'\n")
+        start(standby, p2)
+        # Apply the synchronous quorum only on the old writer. The promoted instance
+        # has no standby of its own and is destroyed immediately after the drill.
+        sql("alter system set synchronous_standby_names = 'FIRST 1 (ha_replica)'")
+        sql("alter system set synchronous_commit = 'remote_apply'")
+        sql("select pg_reload_conf()")
+        wait_for(lambda: sql("select count(*) from pg_stat_replication where state='streaming' and sync_state='sync'") == "1")
+        assert sql("show synchronous_commit") == "remote_apply"
+        run(root / "bin/ha", "migrate")
+        client = subprocess.Popen(["java", "-Xmx512m", "@" + str(root / "bin/java17.options"),
+                                  "-cp", cp, "org.apache.spark.sql.ha.PostgresPromotionIT", tmp],
+                                  cwd=lab, env=env)
+        wait_for(lambda: (lab / "sealed").exists() or client.poll() is not None)
+        assert client.poll() is None
+        # Never promote while the old primary might still write.
+        control(writer, "stop", "-m", "immediate")
+        assert not (writer / "postmaster.pid").exists()
+        control(standby, "promote")
+        (lab / "promoted").touch()
+        assert client.wait(timeout=60) == 0
+    finally:
+        if client is not None and client.poll() is None:
+            client.kill()
+            client.wait(timeout=10)
+        for path in (standby, writer):
+            if (path / "postmaster.pid").exists():
+                control(path, "stop", "-m", "immediate")

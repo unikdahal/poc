@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [kyuubi, release, adbc, kubernetes, gateways, polaris, image, s3, hybrid, concurrent, planner, benchmark]
+        suite: [promotion, release, adbc, kubernetes, kyuubi, gateways, polaris, image, s3, hybrid, concurrent, planner, benchmark]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -93,6 +93,8 @@ jobs:
       - name: Build test harness
         if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc' && matrix.suite != 'kyuubi'
         run: mvn -B -ntp -DskipTests package
+      - if: matrix.suite == 'promotion'
+        run: bin/test-promotion
       - if: matrix.suite == 'kubernetes'
         run: |
           bin/distribution

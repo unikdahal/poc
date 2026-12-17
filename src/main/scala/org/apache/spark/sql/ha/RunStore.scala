@@ -219,10 +219,26 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   // submission cannot resurrect a collected run or replace its winning results.
   def compact(retentionMs: Long): Unit = transaction { db =>
     retired(db, retentionMs)
-    update(db, "delete from ha_artifacts where run_id=? and item not like 'output/%'", id)
+    // Preserve only writer keys for repeated cleanup after a late executor write.
+    val writers = writerKeys(db)
+    if (writers.nonEmpty) insert(db, "gc/writers", writers.mkString("\n"))
+    update(db, "delete from ha_artifacts where run_id=? and item not like 'output/%' and item<>'gc/writers'", id)
     update(db, "delete from ha_quarantine where run_id=?", id)
     update(db, "delete from ha_attempts where run_id=? and term < ?", id, run(db, lock = false).term)
   }
+
+  private def writerKeys(db: Connection): Vector[String] =
+    get(db, "gc/writers").map(_.split("\n").toVector).getOrElse {
+      statement(db, "select item from ha_artifacts where run_id=? and item like 'write/%' order by item",
+        Seq(id)) { p =>
+        val rs = p.executeQuery()
+        val names = Vector.newBuilder[String]
+        while (rs.next()) names += rs.getString(1)
+        names.result()
+      }
+    }
+
+  private[ha] def writerKeys: Vector[String] = transaction(db => writerKeys(db))
 
   private def retired(db: Connection, retentionMs: Long): String = {
     val r = run(db, lock = true)
@@ -415,7 +431,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   private[ha] def registered(domain: String): String = transaction { db =>
     one(db, """select ciphertext from ha_operations where run_id=? and domain_hash=?
-      and not expired""", id, domain)(_.getString(1)).getOrElse(
+      and ciphertext<>'' and not expired""", id, domain)(_.getString(1)).getOrElse(
       throw new IllegalArgumentException("Unknown operation"))
   }
 
@@ -476,7 +492,11 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   }
 
   private[ha] def forgetResult(domain: String): Unit = transaction { db =>
-    update(db, "delete from ha_operations where run_id=? and domain_hash=? and expired", id, domain)
+    if (update(db, "delete from ha_operations where run_id=? and domain_hash=? and expired", id, domain) == 1) {
+      // A completed operation needs only the run tombstone for request deduplication.
+      update(db, "delete from ha_attempts where run_id=?", id)
+      update(db, "delete from ha_artifacts where run_id=?", id)
+    }
   }
 
   def invalidate(owner: Owner, key: String, digest: String, strict: Boolean): Boolean = owned(owner) { db =>

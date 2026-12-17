@@ -180,33 +180,65 @@ private[ha] object Storage {
     hash.digest().map("%02x".format(_)).mkString
   }
 
-  def clean(batch: Batch): Unit = {
+  def clean(batch: Batch, dryRun: Boolean = false): Unit = {
     val run = batch.db.retired(batch.retention)
-    // Administrative Pods only need the configured storage clients.
     val storage = new org.apache.spark.SparkConf(false)
       .setAll(batch.options.filter(_._1.startsWith("spark.hadoop.")))
     val conf = SparkHadoopUtil.get.newConfiguration(storage)
-    cleanRun(conf, batch.checkpoints, run)
-    val terms = batch.db.history.map(_.term)
-    if (batch.icebergOutput.isEmpty) batch.steps.foreach { step =>
-      val winner = batch.db.read(s"output/$step").map(Codec.decode(_, classOf[Output]).path)
-      terms.foreach { term =>
-        batch.db.read(s"write/$step/$term").foreach { data =>
-          val out = Codec.decode(data, classOf[Output])
-          require(out.path == s"${batch.root}/$run/$step/$term" && out.term == term)
-          if (!winner.contains(out.path)) {
-            val path = new Path(out.path)
-            val fs = checkpointFs(conf, path)
-            if (fs.exists(path)) {
-              require(!fs.getFileLinkStatus(path).isSymlink, "Unsafe output directory")
-              require(fs.delete(path, true) || !fs.exists(path), "Failed to remove abandoned output")
-            }
+    if (batch.icebergOutput.isEmpty) cleanOutputs(batch.db, batch.root, batch.steps,
+      batch.retention, conf, dryRun)
+    if (!dryRun) {
+      cleanRun(conf, batch.checkpoints, run)
+      batch.db.compact(batch.retention)
+      println(s"HA CLEANED run=$run")
+    } else println(s"HA GC_PREVIEW run=$run checkpoints=true")
+  }
+
+  private[ha] def cleanOutputs(db: RunStore, root: String, steps: Seq[String], retention: Long,
+      conf: Configuration, dryRun: Boolean): Unit = {
+    val run = db.retired(retention)
+    require(run.matches("ha[0-9a-f]{32}"))
+    val status = db.status
+    def check(step: String, term: Long): String = {
+      require(step.matches("[a-z][a-z0-9_]{0,63}") && steps.contains(step) &&
+        term >= 1 && term <= status.term)
+      s"$root/$run/$step/$term"
+    }
+    // Validate all winners before considering any deletion. In particular an
+    // adopted write from a previous term is never an orphan.
+    val winners = steps.flatMap { step =>
+      val value = db.read(s"output/$step")
+      require(value.isDefined || status.state != "SUCCEEDED", "Missing output pointer")
+      value.map { item =>
+        val out = Codec.decode(item, classOf[Output])
+        require(out.path == check(step, out.term))
+        out.path
+      }
+    }.toSet
+    val candidates = db.writerKeys.map { key =>
+      val parts = key.split("/", -1)
+      require(parts.length == 3 && parts.head == "write" && parts.last.matches("[1-9][0-9]*"))
+      val term = parts.last.toLong
+      val expected = check(parts(1), term)
+      db.read(key).foreach { data =>
+        val out = Codec.decode(data, classOf[Output])
+        require(out.path == expected && out.term == term)
+      }
+      (new Path(expected), parts(1), term)
+    }
+    candidates.foreach { case (path, step, term) =>
+      if (!winners(check(step, term))) {
+        val fs = checkpointFs(conf, path)
+        if (fs.exists(path)) {
+          Seq(path.getParent.getParent, path.getParent, path).foreach { p =>
+            val status = fs.getFileLinkStatus(p)
+            require(status.isDirectory && !status.isSymlink, "Unsafe output directory")
           }
+          println(s"HA GC_WRITER run=$run step=$step term=$term dryRun=$dryRun")
+          if (!dryRun) require(fs.delete(path, true) || !fs.exists(path), "Failed to remove abandoned output")
         }
       }
     }
-    batch.db.compact(batch.retention)
-    println(s"HA CLEANED run=$run")
   }
 
   def cleanRun(conf: Configuration, root: String, run: String): Unit = {

@@ -185,7 +185,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private def run[A](id: OperationId, sql: String, durable: Boolean, completed: RunStore => A)
       (consume: (RunStore, Owner, DataFrame, String, () => Unit) => A): A = withStore(id) { db =>
     require(sql.trim.nonEmpty)
-    val registration = if (durable) Some(domain -> registry.encrypt(id, sql)) else None
+    val registration = Some(domain -> (if (durable) registry.encrypt(id, sql) else ""))
     val digest = Codec.digest((domain, id.run, sql, durable))
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(recoveryWait)
     var started = System.nanoTime()
@@ -209,7 +209,6 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         var timer: java.util.concurrent.ScheduledFuture[_] = null
         val shuffle = new DriverShuffle(db.status.application, owner.term, conf, key, retained)
         try {
-          if (!durable) db.record(owner, "operation/domain", domain)
           sc.setJobGroup(group, "Recoverable SQL", interruptOnCancel = true)
           timer = EngineAdmission.renewals.scheduleWithFixedDelay(new Runnable {
             override def run(): Unit = if (loss.get() == null) {

@@ -1,0 +1,55 @@
+# Use the exact immutable request and release. Unsuspend after writer drain and retention.
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: rollup-001-gc, namespace: batch-ha}
+spec:
+  schedule: "17 3 * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900
+      template:
+        spec:
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 185
+            runAsGroup: 185
+            fsGroup: 185
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: collect
+              image: registry.example.com/batch-ha:replace-with-immutable-release
+              args: [gc, rollup-001, /etc/batch-ha/job.properties]
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: {drop: ["ALL"]}
+              resources:
+                requests: {cpu: 100m, memory: 384Mi}
+                limits: {cpu: "1", memory: 1Gi}
+              env:
+                - {name: HA_KEY_FILE, value: /run/batch-ha/keys/frame.key}
+                - {name: HA_DB_USER, value: batch_ha}
+                - {name: HA_DB_PASSWORD_FILE, value: /run/batch-ha/db/password}
+                - name: HA_JDBC_URL
+                  value: jdbc:postgresql://postgres.internal:5432/batch_ha?sslmode=verify-full&sslrootcert=/run/batch-ha/db/ca.crt
+              volumeMounts:
+                - {name: request, mountPath: /etc/batch-ha, readOnly: true}
+                - {name: postgres, mountPath: /run/batch-ha/db, readOnly: true}
+                - {name: frame, mountPath: /run/batch-ha/keys, readOnly: true}
+          volumes:
+            - name: request
+              configMap: {name: rollup-001}
+            - name: postgres
+              secret: {secretName: batch-ha-db-v1, defaultMode: 288}
+            - name: frame
+              secret:
+                secretName: batch-ha-keys-v1
+                defaultMode: 288
+                items: [{key: frame.key, path: frame.key}]

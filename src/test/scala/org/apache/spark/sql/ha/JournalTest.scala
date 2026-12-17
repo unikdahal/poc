@@ -15,8 +15,9 @@ class JournalTest {
   @Test def completeMarkerBeforeLostPublication(): Unit = {
     val dir = Files.createTempDirectory("ha-journal")
     val conf = new Configuration()
+    val base = dir.resolve(store.status.application)
     def journal(owner: Owner) =
-      new OutputJournal(store, owner, "out", dir.toString, conf, last = true)
+      new OutputJournal(store, owner, "out", base.toString, conf, last = true)
     try {
       val first = claim()
       val abandoned = journal(first).intent("schema")
@@ -41,6 +42,21 @@ class JournalTest {
       assertNotEquals(result.manifest, Storage.manifest(saved.path, conf))
       assertThrows(classOf[IllegalArgumentException], () => store.retired(60000L))
       assertEquals(store.status.application, store.retired(0))
+      def clean(dryRun: Boolean) =
+        Storage.cleanOutputs(store, dir.toString, Seq("out"), 0, conf, dryRun)
+      val loser = java.nio.file.Paths.get(abandoned.path)
+      clean(true)
+      assertTrue(Files.exists(loser))
+      clean(false)
+      assertFalse(Files.exists(loser))
+      store.compact(0)
+      // A stale writer recreates its losing path after the first sweep.
+      Files.createDirectories(loser)
+      val unknown = Files.createDirectories(base.resolve("out/3"))
+      clean(false)
+      assertFalse(Files.exists(loser))
+      assertTrue(Files.isDirectory(unknown))
+      assertTrue(Files.exists(output.resolve("_SUCCESS")))
     } finally new Path(dir.toUri).getFileSystem(conf).delete(new Path(dir.toUri), true)
   }
 

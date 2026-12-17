@@ -61,6 +61,27 @@ class RunStoreTest {
     assertEquals(application, store.status.application)
   }
 
+  @Test def resultRemovalPreservesIdempotency(): Unit = {
+    val op = new RunStore(s"jdbc:h2:mem:${UUID.randomUUID()};DB_CLOSE_DELAY=-1", "result")
+    val registration = Some("domain" -> "encrypted")
+    val owner = op.admission("request", 60000L, 3, registration).get
+    op.publishResult(owner, "domain", 2, "packed")
+    assertTrue(op.due("domain", 0, 10).contains("result"))
+    assertTrue(op.due("other", 0, 10).isEmpty)
+    val app = op.retireResult("domain", 0)
+    assertThrows(classOf[IllegalArgumentException], () => op.resultLocation("domain", pin = true))
+    assertThrows(classOf[IllegalArgumentException], () => op.registered("domain"))
+    assertEquals(app, op.retireResult("domain", 0))
+    op.compact(0)
+    op.forgetResult("domain")
+    assertTrue(op.due("domain", 0, 10).isEmpty)
+    assertTrue(op.history.isEmpty)
+    assertTrue(op.admission("request", 60000L, 3, registration).isEmpty)
+    assertThrows(classOf[IllegalArgumentException], () =>
+      op.admission("replacement", 60000L, 3, registration))
+    op.close()
+  }
+
   @Test def expiredLeasesAndBoundedRetries(): Unit = {
     val old = store.claim(1, 2).get
     Thread.sleep(20)

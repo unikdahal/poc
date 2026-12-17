@@ -60,7 +60,7 @@ object Supervisor {
   private val launches = Set("run", "allow-replay", "retry-read", "reconcile")
 
   def main(args: Array[String]): Unit = {
-    require(args.length == 3, "Usage: bin/ha run|status|metrics|cancel|allow-replay|retry-read|reconcile|gc RUN_ID JOB.properties")
+    require(args.length == 3, "Usage: bin/ha run|status|metrics|cancel|allow-replay|retry-read|reconcile|gc|gc-dry-run RUN_ID JOB.properties")
     val batch = new Batch(args(2), args(1))
     val result = try command(batch, args(0), args(2)) finally batch.db.close()
     if (result != 0) sys.exit(result)
@@ -77,7 +77,7 @@ object Supervisor {
       case "reconcile" => db.reconcile()
       case "allow-replay" | "retry-read" => db.allowReplay(restore = action == "retry-read")
       case "status" | "metrics" => ()
-      case "gc" => Storage.clean(batch)
+      case "gc" | "gc-dry-run" => Storage.clean(batch, dryRun = action == "gc-dry-run")
       case _ => throw new IllegalArgumentException("Unknown command")
     }
     if (launches(action) && batch.kubernetes) return 0

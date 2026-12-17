@@ -85,17 +85,19 @@ object JournalMigrations {
           s.executeQuery("""select r.run_id,r.request_hash,r.state,r.term,r.owner,r.deadline,
             r.application,r.next_shuffle,a.run_id,a.item,a.payload,a.digest,t.run_id,t.term,
             t.started,t.heartbeat,t.progress,t.ended,t.app,t.reason,t.produced,t.reused,
-            t.stored_bytes,q.run_id,q.item,q.digest
-            from ha_runs r, ha_artifacts a, ha_attempts t, ha_quarantine q where false""")
+            t.stored_bytes,q.run_id,q.item,q.digest,o.run_id,o.domain_hash,o.ciphertext,
+            o.page_count,o.next_page,o.reader_until,o.expired
+            from ha_runs r, ha_artifacts a, ha_attempts t, ha_quarantine q, ha_operations o where false""")
           val rs = s.executeQuery("""select c.relname, pg_get_constraintdef(k.oid)
             from pg_class c join pg_constraint k on c.oid=k.conrelid
             where c.relnamespace=current_schema()::regnamespace and k.contype='p'
-            and c.relname in ('ha_runs','ha_attempts','ha_artifacts','ha_quarantine')""")
+            and c.relname in ('ha_runs','ha_attempts','ha_artifacts','ha_quarantine','ha_operations')""")
           val keys = Map.newBuilder[String, String]
           while (rs.next()) keys += rs.getString(1) -> rs.getString(2)
           require(keys.result() == Map("ha_runs" -> "PRIMARY KEY (run_id)",
             "ha_attempts" -> "PRIMARY KEY (run_id, term)",
             "ha_artifacts" -> "PRIMARY KEY (run_id, item)",
+            "ha_operations" -> "PRIMARY KEY (run_id)",
             "ha_quarantine" -> "PRIMARY KEY (run_id)"), "Incompatible journal primary keys")
         }
         db.commit()

@@ -16,7 +16,10 @@ else
 fi
 main=org.apache.spark.sql.ha.Supervisor
 memory=${HA_SUPERVISOR_MEMORY:-512m}
-if [[ ${1:-} == pod ]]; then
+if [[ ${1:-} == migrate ]]; then
+  shift
+  main=org.apache.spark.sql.ha.JournalMigrations
+elif [[ ${1:-} == pod ]]; then
   shift
   main=org.apache.spark.sql.ha.KubernetesDriver
   memory=${HA_DRIVER_MEMORY:-4g}

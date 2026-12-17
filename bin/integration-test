@@ -141,6 +141,14 @@ celeborn.master.internal.port {internal}
         SHUFFLE_SERVICES.append(process)
     if not any("Register worker successfully" in line for line in lines(process, "worker.log", 60)):
         raise RuntimeError("Celeborn worker failed to register")
+    if POSTGRES:
+        launcher = os.environ.get("HA_TEST_LAUNCHER", str(ROOT / "bin/ha"))
+        for _ in range(2):
+            subprocess.run([launcher, "migrate"], timeout=45, check=True)
+        if __name__ == "__main__":
+            subprocess.run([JAVA, OPENS, "-Xmx512m", "-cp",
+                            f"{TARGET}/test-classes:{TARGET}/batch-ha-0.1.0.jar:{CP}",
+                            "org.apache.spark.sql.ha.PostgresJournalIT"], timeout=120, check=True)
     return master
 
 

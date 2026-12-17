@@ -109,10 +109,12 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
   }
 
-  private def ranges(key: String, layout: Layout): Vector[SavedRange] =
+  private def ranges(key: String, layout: Layout): Vector[SavedRange] = {
+    val values = store.readSeals(key)
+    require(values.keysIterator.forall(layout.starts.contains), "Unexpected range seal")
     layout.starts.flatMap { first =>
       val item = s"seal/$key/$first"
-      store.read(item).map { data =>
+      values.get(first).map { data =>
         val seal = Codec.decode(data, classOf[Seal])
         seal.validate(layout.reducers)
         if (shuffle.retained) require(seal.archive.isEmpty && seal.locations.length == layout.reducers)
@@ -128,6 +130,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
         SavedRange(item, source, Digest(data))
       }
     }.toVector
+  }
 
   def complete(key: String): Option[Layout] =
     store.read(s"layout/$key").map(Codec.decode(_, classOf[Layout])).filter { layout =>
@@ -205,6 +208,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       "Physical shuffle format changed during recovery")
     if (previous.isEmpty) store.record(owner, meta, Codec.encode(spec))
     val hits = ranges(key, spec).map(r => r.seal.first -> r).toMap
+    if (hits.nonEmpty) store.retained(owner, hits.valuesIterator.map(_.seal.winners.length).sum)
     if (hits.size < spec.starts.size) {
       require(physical == spec,
         "Physical split assignment changed during recovery")
@@ -229,7 +233,6 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
-          store.retained(owner, hit.seal.winners.length)
           println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
           hit
         case None =>

@@ -4,11 +4,10 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.sql.{Connection, DriverManager, PreparedStatement, ResultSet, SQLException}
 import java.util.{Properties, UUID}
-import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 
 object Digest {
   def apply(value: String): String =
-    MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)).map("%02x".format(_)).mkString
+    java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)))
 }
 
 case class Owner(term: Long, token: String)
@@ -26,53 +25,47 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   require(url.startsWith("jdbc:postgresql:") || url.startsWith("jdbc:h2:"))
   private val postgres = url.startsWith("jdbc:postgresql:")
 
-  private val pool = if (postgres && sharedPool.isEmpty) {
-    val c = new HikariConfig()
-    c.setJdbcUrl(url)
-    c.setDataSourceProperties(properties)
-    c.setMaximumPoolSize(5)
-    c.setMinimumIdle(0)
-    c.setConnectionTimeout(5000)
-    c.setValidationTimeout(2000)
-    c.addDataSourceProperty("connectTimeout", "5")
-    c.addDataSourceProperty("socketTimeout", "15")
-    c.addDataSourceProperty("tcpKeepAlive", "true")
-    c.addDataSourceProperty("ApplicationName", "batch-ha")
-    Some(new HikariDataSource(c))
-  } else None
-  def close(): Unit = pool.foreach(_.close())
+  private val client = if (postgres && sharedPool.isEmpty)
+    Some(new JournalPools.Client(url, properties)) else None
+  @volatile private var closed = false
+  @volatile private var checked = false
 
-  private def transaction[A](action: Connection => A): A = {
-    val db = sharedPool.orElse(pool).map(_.getConnection)
-      .getOrElse(DriverManager.getConnection(url, properties))
-    var error: Throwable = null
-    try {
+  // Closing a handle must neither close a caller's DataSource nor interrupt another run.
+  def close(): Unit = closed = true
+
+  /** Do not retry a failed commit here. A broken connection can hide a durable commit. */
+  private[ha] def transaction[A](action: Connection => A): A = {
+    require(!closed, "Closed journal handle")
+    def execute(db: Connection): A = {
       db.setAutoCommit(false)
-      if (postgres) {
-        update(db, "set local lock_timeout = '4s'")
-        update(db, "set local statement_timeout = '12s'")
+      try {
+        if (postgres && sharedPool.isDefined) {
+          JournalPools.configureExternal(db)
+          if (!checked) {
+            JournalMigrations.verify(db)
+            checked = true
+          }
+        }
+        val result = action(db)
+        db.commit()
+        result
+      } catch {
+        case t: Throwable => RunStore.preserve(t)(db.rollback()); throw t
       }
-      val result = action(db)
-      db.commit()
-      result
-    } catch {
-      case t: Throwable =>
-        error = t
-        RunStore.preserve(t)(db.rollback())
-        throw t
-    } finally if (error == null) db.close() else RunStore.preserve(error)(db.close())
+    }
+    client match {
+      case Some(pool) => pool.withConnection(execute)
+      case None => RunStore.use(sharedPool.map(_.getConnection)
+        .getOrElse(DriverManager.getConnection(url, properties)))(execute)
+    }
   }
 
-  private def statement[A](db: Connection, sql: String, args: Seq[Any])(f: PreparedStatement => A): A = {
-    val p = db.prepareStatement(sql)
-    var error: Throwable = null
-    try {
+  private def statement[A](db: Connection, sql: String, args: Seq[Any])(f: PreparedStatement => A): A =
+    RunStore.use(db.prepareStatement(sql)) { p =>
       args.zipWithIndex.foreach { case (v, n) => p.setObject(n + 1, v) }
       f(p)
-    } catch {
-      case t: Throwable => error = t; throw t
-    } finally if (error == null) p.close() else RunStore.preserve(error)(p.close())
-  }
+    }
+
   private def update(db: Connection, sql: String, args: Any*): Int =
     statement(db, sql, args)(_.executeUpdate())
 
@@ -82,47 +75,53 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       if (rs.next()) Some(read(rs)) else None
     }
 
-  private def now(db: Connection): Long = {
-    val clock = if (postgres) "clock_timestamp()" else "current_timestamp"
-    one(db, s"select $clock")(_.getTimestamp(1).getTime).get
+  private val clockMs = "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
+
+  private def now(db: Connection): Long =
+    if (postgres) one(db, s"select $clockMs")(_.getLong(1)).get
+    else one(db, "select current_timestamp")(_.getTimestamp(1).getTime).get
+
+  private def application(): String = "ha" + UUID.randomUUID.toString.replace("-", "")
+
+  def init(request: String): Unit = transaction { db =>
+    if (!postgres) JournalMigrations.fixture(db)
+    val inserted = try {
+      update(db, """insert into ha_runs
+        (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
+        values (?,?,'READY',0,'',0,?,1)""" +
+        (if (postgres) " on conflict (run_id) do nothing" else ""), id, request, application())
+    } catch { case ex: SQLException if !postgres && ex.getSQLState == "23505" => 0 }
+    // A conflicting PostgreSQL insert can wait on an uncommitted run. Use a fresh
+    // READ COMMITTED statement snapshot before checking the winning request.
+    if (inserted == 0) verify(db, request)
   }
 
-  def init(request: String): Unit = {
-    transaction { db =>
-      // Two supervisors can be the first clients of an empty PostgreSQL database.
-      // Serialize catalog creation as IF NOT EXISTS alone can race in pg_type.
-      if (postgres) one(db, "select pg_advisory_xact_lock(427738, 1)")(_ => ())
-      update(db, """create table if not exists ha_runs (
-        run_id varchar(100) primary key, request_hash varchar(64) not null,
-        state varchar(24) not null, term bigint not null, owner varchar(64) not null,
-        deadline bigint not null, application varchar(64) not null, next_shuffle int not null)""")
-      update(db, """create table if not exists ha_artifacts (
-        run_id varchar(100) not null, item varchar(200) not null, payload text not null,
-        digest varchar(64) not null, primary key(run_id,item))""")
-      if (postgres) update(db, """create index if not exists ha_artifact_prefix
-        on ha_artifacts (run_id, item varchar_pattern_ops)""")
-      update(db, """create table if not exists ha_attempts (
-        run_id varchar(100) not null, term bigint not null, started bigint not null,
-        heartbeat bigint not null default 0, progress bigint not null default 0,
-        ended bigint not null default 0, app varchar(256) not null default '',
-        reason varchar(80) not null default '', produced bigint not null default 0,
-        reused bigint not null default 0, stored_bytes bigint not null default 0,
-        primary key(run_id,term))""")
-      update(db, """create table if not exists ha_quarantine (
-        run_id varchar(100) primary key, item varchar(200) not null, digest varchar(64) not null)""")
-
-    }
-    try transaction { db =>
-      update(db, "insert into ha_runs values (?,?,'READY',0,'',0,?,1)" +
-        (if (postgres) " on conflict (run_id) do nothing" else ""),
-        id, request, "ha" + UUID.randomUUID.toString.replace("-", ""))
-    } catch { case ex: SQLException if ex.getSQLState == "23505" => () }
-    verify(request)
-  }
-
-  def verify(request: String): Unit = transaction { db =>
+  private def verify(db: Connection, request: String): Unit =
     require(one(db, "select request_hash from ha_runs where run_id=?", id)(_.getString(1))
       .contains(request), s"Unknown run $id or different request")
+
+  def verify(request: String): Unit = transaction(verify(_, request))
+
+  /** The common new-operation path inserts the run and first attempt in one statement. */
+  def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] = {
+    require(leaseMs > 0 && maxAttempts > 0)
+    if (!postgres) {
+      init(request)
+      claim(leaseMs, maxAttempts)
+    } else transaction { db =>
+      val owner = Owner(1L, UUID.randomUUID.toString)
+      val inserted = update(db, s"""with fresh as (
+        insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
+        values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
+        on conflict (run_id) do nothing returning run_id,term,deadline)
+        insert into ha_attempts (run_id,term,started) select run_id,term,deadline - ? from fresh""",
+        id, request, owner.token, leaseMs, application(), leaseMs)
+      if (inserted == 1) Some(owner)
+      else {
+        verify(db, request)
+        claim(db, leaseMs, maxAttempts)
+      }
+    }
   }
 
   private def run(db: Connection, lock: Boolean): Run = {
@@ -134,13 +133,16 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   def status: Run = transaction(run(_, lock = false))
 
-  def claim(leaseMs: Long, maxAttempts: Int): Option[Owner] = transaction { db =>
+  def claim(leaseMs: Long, maxAttempts: Int): Option[Owner] =
+    transaction(claim(_, leaseMs, maxAttempts))
+
+  private def claim(db: Connection, leaseMs: Long, maxAttempts: Int): Option[Owner] = {
     val r = run(db, lock = true)
     val time = now(db)
     if (r.state == "READY" || (r.state == "RUNNING" && r.deadline <= time)) {
       if (r.state == "RUNNING") finish(db, r.term, "lease_expired")
       if (r.term >= maxAttempts && !get(db, s"reconcile/${r.term}").contains(IcebergAppend.Intent)) {
-        update(db, "update ha_runs set state='FAILED' where run_id=?", id)
+        update(db, "update ha_runs set state='FAILED',owner='',deadline=0 where run_id=?", id)
         None
       } else {
         val next = Owner(r.term + 1, UUID.randomUUID.toString)
@@ -153,20 +155,40 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     } else None
   }
 
-  private def owned[A](owner: Owner)(f: Connection => A): A = transaction { db =>
-    val r = run(db, lock = true)
-    if (r.state != "RUNNING" || r.term != owner.term || r.owner != owner.token ||
-        r.deadline <= now(db)) throw new Fenced
+  // PostgreSQL must sample the clock AFTER any wait for a conflicting owner or
+  // cancellation. A predicate on the locking SELECT itself can run before the wait.
+  private def fence(lock: String): String =
+    s"""with locked as materialized (
+       select run_id,term,deadline from ha_runs
+       where run_id=? and state='RUNNING' and term=? and owner=? for $lock),
+       live as (select run_id,term from locked where deadline > $clockMs)"""
+
+  private[ha] def owned[A](owner: Owner)(f: Connection => A): A = transaction { db =>
+    val valid = if (postgres) {
+      one(db, fence("update") + " select 1 from live", id, owner.term, owner.token)(_ => true).isDefined
+    } else {
+      val r = run(db, lock = true)
+      r.state == "RUNNING" && r.term == owner.term && r.owner == owner.token && r.deadline > now(db)
+    }
+    if (!valid) throw new Fenced
     f(db)
   }
 
-  def renew(owner: Owner, leaseMs: Long): Unit = owned(owner) { db =>
-    update(db, "update ha_runs set deadline=? where run_id=?", now(db) + leaseMs, id)
+  def renew(owner: Owner, leaseMs: Long): Unit = {
+    if (postgres) transaction { db =>
+      val n = update(db, fence("update") + s"""
+        update ha_runs r set deadline=$clockMs + ? from live where r.run_id=live.run_id""",
+        id, owner.term, owner.token, leaseMs)
+      if (n != 1) throw new Fenced
+    } else owned(owner) { db =>
+      update(db, "update ha_runs set deadline=? where run_id=?", now(db) + leaseMs, id)
+    }
   }
 
   private def finish(db: Connection, term: Long, reason: String): Unit = {
-    update(db, """update ha_attempts set ended=?, reason=?
-      where run_id=? and term=? and ended=0""", now(db), reason, id, term)
+    require(update(db, """update ha_attempts set ended=?, reason=?
+      where run_id=? and term=? and ended=0""", now(db), reason, id, term) == 1,
+      "Missing or closed journal attempt")
   }
 
   private def attempts(db: Connection, term: Option[Long]): Vector[Attempt] = {
@@ -198,8 +220,9 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     require(Set("FAILED", "CANCELLED", "SUCCEEDED")(r.state), "Cannot clean a resumable run")
     require(r.state == "SUCCEEDED" || get(db, IcebergAppend.Intent).isEmpty,
       "Reconcile a pending Iceberg publication before GC")
+    val time = now(db)
     val all = attempts(db, None)
-    require(all.forall(a => a.ended > 0 && now(db) - a.ended >= retentionMs),
+    require(all.forall(a => a.ended > 0 && time - a.ended >= retentionMs),
       "Retention period has not elapsed")
     r.application
   }
@@ -273,13 +296,50 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       maps, id, owner.term)
   }
 
-  def seal(owner: Owner, key: String, value: String, maps: Int, bytes: Long): Unit =
-    owned(owner) { db =>
-      require(key.startsWith("seal/") && maps > 0 && bytes >= 0)
+  def seal(owner: Owner, key: String, value: String, maps: Int, bytes: Long): Unit = {
+    require(key.startsWith("seal/") && maps > 0 && bytes >= 0)
+    // Hash and compress outside the critical section. Concurrent seals can hold
+    // SHARE together, while revocation and publication always require UPDATE.
+    val packed = RunStore.pack(value)
+    val digest = Digest(value)
+    if (postgres) transaction { db =>
+      val counts = one(db, fence("share") + """,
+        saved as (insert into ha_artifacts (run_id,item,payload,digest)
+          select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
+        counted as (update ha_attempts a set produced=produced+?,stored_bytes=stored_bytes+?
+          from saved where a.run_id=saved.run_id and a.term=? and a.ended=0 returning a.run_id)
+        select exists(select 1 from live), exists(select 1 from saved), exists(select 1 from counted)""",
+        id, owner.term, owner.token, key, packed, digest, maps, bytes, owner.term) { r =>
+        (r.getBoolean(1), r.getBoolean(2), r.getBoolean(3))
+      }.get
+      if (!counts._1) throw new Fenced
+      require(counts._2 == counts._3, "Missing open attempt")
+      if (!counts._2) require(get(db, key).contains(value), "Conflicting range seal")
+    } else owned(owner) { db =>
       if (get(db, key).isEmpty) update(db, """update ha_attempts set produced=produced+?,
         stored_bytes=stored_bytes+? where run_id=? and term=?""", maps, bytes, id, owner.term)
       insert(db, key, value)
     }
+  }
+
+  def readSeals(exchange: String): Map[Int, String] = transaction { db =>
+    require(exchange.matches("[a-f0-9]{64}"))
+    val prefix = s"seal/$exchange/"
+    statement(db, "select item,payload,digest from ha_artifacts where run_id=? and item like ?",
+      Seq(id, prefix + "%")) { p =>
+      p.setFetchSize(32)
+      val rows = p.executeQuery()
+      val result = Map.newBuilder[Int, String]
+      while (rows.next()) {
+        val first = rows.getString(1).stripPrefix(prefix).toInt
+        val value = RunStore.unpack(rows.getString(2))
+        require(Digest(value) == rows.getString(3) && rows.getString(1) == prefix + first,
+          "Invalid range seal")
+        result += first -> value
+      }
+      result.result()
+    }
+  }
 
   def allocate(owner: Owner): Int = owned(owner) { db =>
     val n = one(db, "select next_shuffle from ha_runs where run_id=?", id)(_.getInt(1)).get
@@ -356,6 +416,13 @@ object RunStore {
     require(length > 0 && length <= 256 * 1024 * 1024)
     val bytes = java.util.Base64.getDecoder.decode(value.substring(end + 1))
     new String(com.github.luben.zstd.Zstd.decompress(bytes, length), UTF_8)
+  }
+
+  private[ha] def use[R <: AutoCloseable, A](resource: R)(body: R => A): A = {
+    var error: Throwable = null
+    try body(resource)
+    catch { case t: Throwable => error = t; throw t }
+    finally if (error == null) resource.close() else preserve(error)(resource.close())
   }
 
   private[ha] def preserve(primary: Throwable)(cleanup: => Unit): Unit =

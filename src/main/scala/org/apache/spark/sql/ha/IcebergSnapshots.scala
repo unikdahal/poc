@@ -72,6 +72,34 @@ object IcebergSnapshots {
     */
   def bind(plan: LogicalPlan, spark: SparkSession, store: RunStore, owner: Owner, step: String,
       options: Map[String, String]): LogicalPlan = {
+    // Seal the set before execution so loss of a table record cannot turn a retry
+    // into a fresh admission. Keep table pins run-wide across named steps.
+    val queryKey = s"iceberg-inputs/$step"
+    lazy val admitted = store.read(queryKey).isDefined
+    val pins = mutable.ArrayBuffer.empty[IcebergPin]
+    val bound = resolve(plan, spark, options) { (name, table) =>
+      val pin = verifySnapshot(name, table, store, owner, admitted)
+      options.get("icebergTagRetentionSeconds").foreach { value =>
+        protect(table, pin, store.status.application, value.toLong)
+      }
+      pins += pin
+      println(s"HA ICEBERG step=$step table=$name uuid=${pin.uuid} snapshot=${pin.snapshotId}")
+      pin.snapshotId
+    }
+    if (pins.nonEmpty) store.record(owner, queryKey, Codec.digest(pins.sortBy(_.name).toVector))
+    bound
+  }
+
+  /** Direct snapshot binding for a single provisional read. No durable pin or
+    * catalog mutation. Losing this plan requires a new query at the then-current snapshot. */
+  private[ha] def current(plan: LogicalPlan, spark: SparkSession,
+      options: Map[String, String]): LogicalPlan = resolve(plan, spark, options) { (_, table) =>
+    Option(table.currentSnapshot()).getOrElse(
+      throw new IllegalArgumentException("No committed Iceberg snapshot")).snapshotId()
+  }
+
+  private def resolve(plan: LogicalPlan, spark: SparkSession, options: Map[String, String])
+      (snapshot: (String, Table) => Long): LogicalPlan = {
     // These nodes hide relation names outside the normal children traversal.
     plan.collectWithSubqueries {
       case _: RelationTimeTravel | _: PlanWithUnresolvedIdentifier | _: UnresolvedWith =>
@@ -79,12 +107,7 @@ object IcebergSnapshots {
       case _ => ()
     }
     val relations = mutable.Map.empty[Seq[String], DataSourceV2Relation]
-    // Seal the set before execution so loss of a table record cannot turn a retry
-    // into a fresh admission. Keep table pins run-wide across named steps.
-    val queryKey = s"iceberg-inputs/$step"
-    lazy val admitted = store.read(queryKey).isDefined
-    val pins = mutable.ArrayBuffer.empty[IcebergPin]
-    val bound = plan.transformDownWithSubqueries {
+    plan.transformDownWithSubqueries {
       case r: UnresolvedRelation if r.multipartIdentifier.size > 1 =>
         val parts = r.multipartIdentifier
         require(parts.size == 3 && parts.forall(_.matches(simpleName)) &&
@@ -96,21 +119,13 @@ object IcebergSnapshots {
           val table = catalog.icebergCatalog().loadTable(TableIdentifier.of(parts(1), parts.last))
           require(table.isInstanceOf[BaseTable], "Only Iceberg base tables can be pinned")
           val name = parts.mkString(".")
-          val pin = verifySnapshot(name, table, store, owner, admitted)
-          options.get("icebergTagRetentionSeconds").foreach { value =>
-            protect(table, pin, store.status.application, value.toLong)
-          }
-          pins += pin
-          println(s"HA ICEBERG step=$step table=$name uuid=${pin.uuid} snapshot=${pin.snapshotId}")
           // Use the exact verified table instance. A second name resolution or an eager
           // refresh at scan planning could race a catalog drop and recreation.
-          val pinned = new SparkTable(table, Long.box(pin.snapshotId), false)
+          val pinned = new SparkTable(table, Long.box(snapshot(name, table)), false)
           DataSourceV2Relation.create(pinned, Some(catalog), Some(id))
         })
         SubqueryAlias(parts, relation.newInstance())
     }
-    if (pins.nonEmpty) store.record(owner, queryKey, Codec.digest(pins.sortBy(_.name).toVector))
-    bound
   }
 
   private def verifySnapshot(name: String, table: Table, store: RunStore, owner: Owner,
@@ -152,7 +167,9 @@ object IcebergSnapshots {
     if (existing.isEmpty || existing.exists(ref => Option(ref.maxRefAgeMs()).exists(_.longValue < ttl))) {
       val update = table.manageSnapshots()
       if (existing.isEmpty) update.createTag(tag, pin.snapshotId)
-      update.setMaxRefAgeMs(tag, ttl).commit()
+      // Add a bounded renewal window to avoid a new catalog commit on each retry.
+      val renewed = Math.addExact(ttl, math.min(3600000L, seconds * 100L))
+      update.setMaxRefAgeMs(tag, renewed).commit()
       table.refresh()
       val ref = table.refs().get(tag)
       require(table.uuid().toString == pin.uuid && ref != null && ref.isTag &&

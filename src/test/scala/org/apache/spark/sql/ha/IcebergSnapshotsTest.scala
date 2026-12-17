@@ -119,6 +119,10 @@ class IcebergSnapshotsTest {
         spark.sql("INSERT INTO lake.sales.orders VALUES (11)")
         val original = table.currentSnapshot().snapshotId()
         publishMetadata()
+        val transient = IcebergSnapshots.current(spark.sessionState.sqlParser.parseQuery(local),
+          spark, options.updated("icebergTagRetentionSeconds", "3600"))
+        assertEquals(List(Row(11)), Dataset.ofRows(spark, transient).collect().toList)
+        assertFalse(table.refs().keySet().toArray.exists(_.toString.startsWith("ha_read_")))
         val bound = query(spark, first, local)
         assertEquals(List(Row(11)), query(spark, first, rest, "rest").collect().toList)
         assertFalse(spark.sparkContext.getConf.toDebugString.contains("fake-secret"))

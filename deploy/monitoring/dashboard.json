@@ -1,0 +1,328 @@
+{
+  "uid": "spark-driver-ha",
+  "title": "Spark driver recovery",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "tags": [
+    "spark",
+    "recovery"
+  ],
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Admitted and rejected work",
+      "id": 1,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(spark_ha_admissions_total[5m])",
+          "legendFormat": "admitted {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(spark_ha_rejections_total[5m])",
+          "legendFormat": "rejected {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Engine capacity",
+      "id": 2,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "spark_ha_active_queries",
+          "legendFormat": "queries {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "spark_ha_active_tenants",
+          "legendFormat": "tenants {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "spark_ha_queued_queries",
+          "legendFormat": "queued {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Journal connection pressure",
+      "id": 3,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "spark_ha_jdbc_connections",
+          "legendFormat": "total {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "spark_ha_jdbc_active",
+          "legendFormat": "active {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "spark_ha_jdbc_waiters",
+          "legendFormat": "waiting {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Mean transaction time including checkout",
+      "id": 4,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(spark_ha_journal_seconds_total[5m]) / rate(spark_ha_journal_calls_total[5m])",
+          "legendFormat": "mean {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Completed exchange work",
+      "id": 5,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(spark_ha_engine_reused_maps_total[5m])",
+          "legendFormat": "maps reused {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(spark_ha_engine_produced_maps_total[5m])",
+          "legendFormat": "maps produced {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Storage and delivery",
+      "id": 6,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(spark_ha_engine_archive_bytes_total[5m])",
+          "legendFormat": "archive {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(spark_ha_published_result_bytes_total[5m])",
+          "legendFormat": "published {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(spark_ha_result_read_bytes_total[5m])",
+          "legendFormat": "read {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Failures over five minutes",
+      "id": 7,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 0,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(spark_ha_lease_retry_total[5m])",
+          "legendFormat": "lease_retry {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "increase(spark_ha_fenced_total[5m])",
+          "legendFormat": "fenced {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "increase(spark_ha_jdbc_failures_total[5m])",
+          "legendFormat": "jdbc_failures {{instance}}"
+        },
+        {
+          "refId": "D",
+          "expr": "increase(spark_ha_archive_failures_total[5m])",
+          "legendFormat": "archive_failures {{instance}}"
+        },
+        {
+          "refId": "E",
+          "expr": "increase(spark_ha_result_cleanup_failures_total[5m])",
+          "legendFormat": "result_cleanup_failures {{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Range capacity",
+      "id": 8,
+      "gridPos": {
+        "w": 12,
+        "h": 8,
+        "x": 12,
+        "y": 24
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "spark_ha_queued_ranges",
+          "legendFormat": "queued_ranges {{instance}}"
+        },
+        {
+          "refId": "B",
+          "expr": "spark_ha_produce_active",
+          "legendFormat": "produce_active {{instance}}"
+        },
+        {
+          "refId": "C",
+          "expr": "spark_ha_archive_active",
+          "legendFormat": "archive_active {{instance}}"
+        }
+      ]
+    }
+  ],
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Metrics source"
+      }
+    ]
+  }
+}

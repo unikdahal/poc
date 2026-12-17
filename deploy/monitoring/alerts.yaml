@@ -1,0 +1,42 @@
+groups:
+  - name: spark-driver-ha
+    rules:
+      - alert: SparkHAJournalSaturation
+        expr: spark_ha_jdbc_waiters > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Journal connection queue has persisted for two minutes
+          description: Check PostgreSQL waits, synchronous standby health and engine concurrency before increasing pool limits.
+      - alert: SparkHARepeatedRenewals
+        expr: increase(spark_ha_lease_retry_total[5m]) >= 3
+        labels: {severity: warning}
+        annotations:
+          summary: Repeated HA lease retries on {{ $labels.instance }}
+          description: Inspect the writer route and promotion state. Verify acknowledged WAL before proceeding with failover.
+      - alert: SparkHACheckpointFailure
+        expr: increase(spark_ha_archive_failures_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: An archive job failed
+          description: Inspect the producer, S3 throttling and failed frame verification. Keep the original generation until reconciliation.
+      - alert: SparkHAResultCleanupFailure
+        expr: increase(spark_ha_result_cleanup_failures_total[30m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: An interactive cleanup could not complete
+          description: Check active reader pins and object deletion permissions. Repeat the same policy sweep after the reader deadline.
+      - alert: SparkHAReplayBlocked
+        expr: spark_ha_run_state{state="REPLAY_BLOCKED"} == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: Sealed input is unreadable for {{ $labels.run }}
+          description: Repair the exact generation before retry-read. Authorize replay only after checking input retention and corruption.
+      - alert: SparkHADriverStalled
+        expr: (time() - spark_ha_last_progress_seconds > 1800) and on (instance, run) (spark_ha_run_state{state="RUNNING"} == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: No recent driver progress for {{ $labels.run }}
+          description: Compare task skew and admission time with the configured progress timeout. Inspect events before forcing a takeover.

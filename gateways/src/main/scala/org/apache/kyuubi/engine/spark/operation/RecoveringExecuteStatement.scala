@@ -9,10 +9,8 @@ import org.apache.spark.sql.types.{DataType, StructType}
 /** For trusted read-only SQL routed by the engine's operation factory. The
   * frontend preserves the Kyuubi operation handle across engine replacement. */
 final class RecoveringExecuteStatement(session: Session, sql: String, async: Boolean,
-    timeout: Long, op: OperationHandle, tenant: String, service: SqlOperations)
+    timeout: Long, op: OperationHandle, id: OperationId, service: SqlOperations)
   extends ExecuteStatement(session, sql, async, timeout, true, op) {
-
-  private val id = OperationId(tenant, session.user, op.identifier)
 
   override protected def executeStatement(): Unit = try {
     withLocalProperties {
@@ -46,8 +44,11 @@ final class RecoveringOperationManager(resolve: Session => (String, SqlOperation
     val handle = confOverlay.get(KYUUBI_OPERATION_HANDLE_KEY).map(OperationHandle.apply)
       .getOrElse(throw new IllegalArgumentException("A stable Kyuubi operation handle is required"))
     val (tenant, service) = resolve(session)
+    // Never put a caller-chosen UUID into Kyuubi's engine-wide operation map.
+    // Only the authenticated request namespace is stable across connections.
+    val id = OperationId(tenant, session.user, handle.identifier)
     addOperation(new RecoveringExecuteStatement(session, statement, runAsync, queryTimeout,
-      handle, tenant, service))
+      OperationHandle(), id, service))
   }
 }
 

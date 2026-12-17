@@ -36,6 +36,7 @@ class RecoveringKyuubiTest {
         val op = manager.operationManager.newExecuteStatementOperation(session,
           "SELECT id FROM range(0,5000,1,1)", overlay, false, 0L)
         try {
+          assertNotEquals(handle, op.getHandle.identifier)
           op.run()
           assertEquals(OperationState.FINISHED, op.getStatus.state)
           val first = op.getNextRowSet(FetchOrientation.FETCH_NEXT, size)

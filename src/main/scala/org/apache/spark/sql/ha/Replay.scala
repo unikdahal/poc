@@ -119,6 +119,11 @@ private[ha] object Replay {
         case f: UnresolvedFunction =>
           require(f.nameParts.size == 1 && functions(f.nameParts.head.toLowerCase(Locale.ROOT)),
             "Unsupported function in recoverable SQL")
+        // FIRST, LAST and some ANSI functions already have concrete
+        // expression nodes when the parser returns.
+        case e if forbidden(e.prettyName.toLowerCase(Locale.ROOT)) ||
+            e.isInstanceOf[org.apache.spark.sql.catalyst.expressions.WindowExpression] =>
+          throw new IllegalArgumentException("Unsafe replay expression")
         case _ =>
       })
     }

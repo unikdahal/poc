@@ -55,7 +55,7 @@ class QueryTest {
     Seq("first(id)", "last(id)", "collect_list(id)", "collect_set(id)",
       "rand()", "uuid()", "current_timestamp()", "custom_udf(id)",
       "reflect('java.lang.System', 'nanoTime')").foreach { f =>
-      assertThrows(classOf[IllegalArgumentException], () => Driver.validateInputs(
+      assertThrows(f, classOf[IllegalArgumentException], () => Driver.validateInputs(
         CatalystSqlParser.parseQuery(s"SELECT $f FROM source"), Set("source")))
     }
     Seq("SELECT * FROM source LIMIT 1", "SELECT * FROM source OFFSET 1",

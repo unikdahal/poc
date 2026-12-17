@@ -13,8 +13,11 @@ IMAGE = "docker.io/apache/polaris@sha256:f4e4cbf46538c37d20a49e2277868075ec2792b
 ROOT = Path(__file__).resolve().parents[1]
 
 
+CLI = os.environ.get("HA_CONTAINER_CLI", "podman")
+
+
 def podman(*args):
-    return subprocess.check_output(["podman", *args], text=True).strip()
+    return subprocess.check_output([CLI, *args], text=True).strip()
 
 
 def test(container, directory, credential):
@@ -64,7 +67,8 @@ if __name__ == "__main__":
         # The integration profile allows a file warehouse. Expose only loopback
         # and share only this empty directory with the disposable catalog.
         instance = podman("run", "-d", "-p", "127.0.0.1::8181", "--memory=1g", "--cpus=2",
-                          "--userns=keep-id:uid=10000,gid=10001",
+                          *(["--user", f"{os.getuid()}:{os.getgid()}"] if CLI == "docker"
+                            else ["--userns=keep-id:uid=10000,gid=10001"]),
                           "-e", "QUARKUS_PROFILE=it", "-e", "QUARKUS_HTTP_PORT=8181",
                           "-e", "POLARIS_REALM_CONTEXT_REALMS=POLARIS",
                           "-e", "POLARIS_BOOTSTRAP_CREDENTIALS=POLARIS,recovery," + secret,

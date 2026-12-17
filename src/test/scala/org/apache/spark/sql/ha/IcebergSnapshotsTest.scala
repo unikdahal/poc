@@ -80,6 +80,10 @@ class IcebergSnapshotsTest {
             if (concurrent) spark.sql(s"INSERT INTO $output VALUES (999)")
             // Lose the driver after catalog commit but before the DB outcome.
             val published = sink.promote(decision)
+            // Even if a matching WAP label is visible, a different elected
+            // snapshot must not be accepted as the winner.
+            assertThrows(classOf[IllegalArgumentException], () =>
+              sink.promote(decision.copy(staged = decision.staged + 1)))
             writes.retry(first)
             assertTrue(writes.claim(600000, 1).isEmpty)
             assertEquals("FAILED", writes.status.state)

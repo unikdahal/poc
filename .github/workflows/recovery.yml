@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [release, image, s3, hybrid, gateways, concurrent, planner]
+        suite: [release, image, s3, hybrid, gateways, concurrent, planner, polaris]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -114,6 +114,8 @@ jobs:
         run: mvn -B -ntp -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
       - if: matrix.suite == 'concurrent'
         run: bin/benchmark --postgres --rows 100000 --warmups 0 --repeats 1 --concurrent
+      - if: matrix.suite == 'polaris'
+        run: HA_CONTAINER_CLI=docker bin/test-polaris
       - if: matrix.suite == 'planner'
         run: bin/benchmark --planner-only
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f

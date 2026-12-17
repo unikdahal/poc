@@ -1,7 +1,7 @@
 package org.apache.spark.sql.ha
 
 import scala.collection.JavaConverters._
-import org.apache.iceberg.{BaseTable, DataOperations, Snapshot, TableProperties}
+import org.apache.iceberg.{BaseTable, DataOperations, Snapshot, SnapshotSummary, TableMetadata, TableOperations, TableProperties, Transactions}
 import org.apache.iceberg.catalog.TableIdentifier
 import org.apache.iceberg.spark.SparkCatalog
 import org.apache.iceberg.spark.source.SparkTable
@@ -67,6 +67,38 @@ private[ha] final class IcebergAppend(spark: SparkSession, db: RunStore, owner: 
     db.read(IcebergAppend.Intent).map(Codec.decode(_, classOf[PendingAppend])).orElse(staged.map(elect))
   }
 
+  private def matches(snapshot: Snapshot, decision: PendingAppend): Boolean =
+    snapshot != null && snapshot.operation() == DataOperations.APPEND &&
+      ((snapshot.snapshotId() == decision.staged && tag == WapUtil.stagedWapId(snapshot)) ||
+        (tag == WapUtil.publishedWapId(snapshot) &&
+          decision.staged.toString == snapshot.summary().get(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP)))
+
+  // Iceberg may replay transaction updates on a refreshed base. A cherry-pick
+  // on that base can generate a different snapshot ID. Check the ACTUAL pair
+  // passed to the catalog CAS on every retry, including internal Iceberg retries.
+  private def guarded(decision: PendingAppend): TableOperations = new TableOperations {
+    private val delegate = table.operations()
+    override def current(): TableMetadata = delegate.current()
+    override def refresh(): TableMetadata = delegate.refresh()
+    override def io() = delegate.io()
+    override def encryption() = delegate.encryption()
+    override def metadataFileLocation(file: String) = delegate.metadataFileLocation(file)
+    override def locationProvider() = delegate.locationProvider()
+    override def temp(meta: TableMetadata) = delegate.temp(meta)
+    override def newSnapshotId(): Long = delegate.newSnapshotId()
+    override def requireStrictCleanup(): Boolean = delegate.requireStrictCleanup()
+    override def commit(base: TableMetadata, updated: TableMetadata): Unit = {
+      val marker = updated.ref(tag)
+      val head = updated.currentSnapshot()
+      require(base.uuid() == uuid && updated.uuid() == uuid && base.ref(tag) == null &&
+        marker != null && marker.isTag && matches(head, decision) &&
+        marker.snapshotId() == head.snapshotId(),
+        "Iceberg promotion changed during catalog retry. Reconcile the original decision")
+      db.owned(owner)(_ => ())
+      delegate.commit(base, updated)
+    }
+  }
+
   private[ha] def promote(decision: PendingAppend): PublishedAppend = {
     require(decision.table == name && decision.uuid == uuid && decision.wap == tag)
     db.record(owner, IcebergAppend.Intent, Codec.encode(decision))
@@ -75,7 +107,10 @@ private[ha] final class IcebergAppend(spark: SparkSession, db: RunStore, owner: 
       val snapshot = table.snapshot(decision.staged)
       require(snapshot != null && tag == WapUtil.stagedWapId(snapshot) &&
         snapshot.operation() == DataOperations.APPEND, "Missing or invalid Iceberg WAP snapshot")
-      val txn = table.newTransaction()
+      require(!table.snapshots().asScala.exists(s => tag == WapUtil.publishedWapId(s)) &&
+        !table.history().asScala.exists(_.snapshotId() == decision.staged),
+        "Promoted snapshot has lost its marker. Reconcile before retrying")
+      val txn = Transactions.newTransaction(name, guarded(decision))
       txn.manageSnapshots().cherrypick(decision.staged).commit()
       val published = txn.table().currentSnapshot().snapshotId()
       txn.manageSnapshots().createTag(tag, published).commit()
@@ -85,9 +120,7 @@ private[ha] final class IcebergAppend(spark: SparkSession, db: RunStore, owner: 
     val marker = table.refs().get(tag)
     require(marker != null && marker.isTag, "Missing Iceberg commit marker")
     val result = table.snapshot(marker.snapshotId())
-    require(result != null && result.operation() == DataOperations.APPEND &&
-      ((result.snapshotId() == decision.staged && tag == WapUtil.stagedWapId(result)) ||
-        tag == WapUtil.publishedWapId(result)), "Conflicting Iceberg commit marker")
+    require(matches(result, decision), "Conflicting Iceberg commit marker")
     PublishedAppend(name, uuid, result.snapshotId(), tag)
   }
 

@@ -16,7 +16,7 @@ object JournalMigrations {
     (index + 1, sql, Digest(sql))
   }
 
-  private[ha] def fixture(db: Connection): Unit = {
+  private[ha] def fixture(db: Connection): Unit = synchronized {
     require(db.getMetaData.getDatabaseProductName == "H2", "Automatic setup is only for H2")
     RunStore.use(db.createStatement()) { stmt =>
       stmt.execute(migrations.head._2)

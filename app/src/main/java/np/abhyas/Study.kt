@@ -1,6 +1,5 @@
 package np.abhyas
 
-import java.time.LocalDate
 import kotlin.random.Random
 import kotlin.math.min
 
@@ -8,7 +7,6 @@ val chapters = listOf("Electrical & electronics", "Digital logic & processors", 
     "Architecture & embedded systems", "Networks & security", "Computation & graphics",
     "Algorithms, databases & OS", "Software engineering & OOAD", "AI & neural networks",
     "Projects & engineering practice")
-val firstDay: LocalDate = LocalDate.of(2026, 12, 12)
 val topicKeys = (1..10).flatMap { c -> (1..6).map { s -> "$c.$s" } }
 val modelSplit = listOf(10,10,11,10,11,11,10,10,11,6)
 val evenSplit = List(10) { 10 }
@@ -81,10 +79,11 @@ data class Progress(
     val history:MutableList<Session> = mutableListOf(),
     val dailyHits:MutableMap<String,Int> = mutableMapOf(),
     val mistakes:MutableMap<String,String> = mutableMapOf(),
-    var target:Int=85, var dailyGoal:Int=30,
+    var target:Int=TARGET, var dailyGoal:Int=30,
     var startDate:Long=np.abhyas.firstDay.toEpochDay(), var minutes:Int=120,
     var conceal:Boolean=false, var dark:Boolean=false, var large:Boolean=false
 ) {
+    val planVersion=2
     fun grade(id:String,pick:Int,unsure:Boolean,now:Long) {
         records.getOrPut(id){Record()}.grade(now,pick==0,unsure)
         val date=java.time.Instant.ofEpochMilli(now).atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
@@ -134,8 +133,8 @@ class Study(val bank:Bank,val p:Progress) {
     fun untried():List<Card> {
         val pending=families.values.filter { group-> group.none{it.id in p.records} }
             .map {it.first()}.groupBy{it.topic}
-        return topicKeys.chunked(4).flatMap{ chunk->
-            val lists=chunk.map{pending[it].orEmpty()}
+        return lessonDays.flatMap{ day->
+            val lists=day.topics.map{pending[it].orEmpty()}
             (0 until lists.maxOf{it.size}).flatMap {index->lists.mapNotNull{it.getOrNull(index)}}
         }
     }

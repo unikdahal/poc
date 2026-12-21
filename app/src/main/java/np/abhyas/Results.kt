@@ -22,7 +22,7 @@ internal fun MainActivity.summary(s:Session) {
     }
     val incorrect=s.picks.values.count{it>0}
     statRow("$incorrect" to "Incorrect","$uncertainty" to "Uncertain","${s.duration/1000/maxOf(1,s.elapsed.size)}s" to "Avg. active")
-    if(s.full)caption(if(s.score>=p.target)"Target of ${p.target} reached." else "${p.target-s.score} marks to your ${p.target}-point target.")
+    if(s.full)caption(p.scoreFeedback(s.score))
     section("Answer review")
     val filters=linkedMapOf("Revisit" to retry,"All" to s.ids,"Flagged" to s.ids.filter{it in s.flags || it in s.unsure},
         (if(s.mock)"Blanks" else "Revealed") to s.ids.filter{(s.picks[it]?:-1)<0})

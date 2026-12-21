@@ -12,6 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.*
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import java.time.*
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -26,7 +27,7 @@ class MainActivity : CanvasActivity() {
     internal val now get()=System.currentTimeMillis()
     internal val today get()=LocalDate.now()
     internal val firstDay get()=LocalDate.ofEpochDay(p.startDate)
-    internal val day get()=(today.toEpochDay()-firstDay.toEpochDay()+1).toInt().coerceIn(1,23)
+    internal val day get()=p.dayOn(today)
     private var pendingFile:Pair<Int,android.net.Uri>?=null
     internal var tab=0
     internal val pages=mutableListOf<()->Unit>()
@@ -63,7 +64,7 @@ class MainActivity : CanvasActivity() {
         body.label("NEC Computer Engineering",14,colors.soft,gap=5,center=true)
         Thread {
             val bank=assets.open("bank.json").bufferedReader().use { gson.fromJson(it,Bank::class.java) }
-            val local=gson.fromJson(prefs.getString("progress",null),Progress::class.java)?:Progress()
+            val local=prefs.getString("progress",null)?.let { readProgress(JsonParser.parseString(it).asJsonObject) } ?: Progress()
             val loaded=Study(bank,local)
             val searchIndex=QuestionIndex(bank)
             runOnUiThread {
@@ -187,38 +188,6 @@ class MainActivity : CanvasActivity() {
     internal fun status(list:List<Card>):String {
         val (seen,retained,total)=study.progress(list)
         return "$seen/$total methods tried   ·   $retained retained"
-    }
-    internal fun topicsFor(d:Int)=topicKeys.drop((d-1)*4).take(4)
-    internal fun planName(d:Int)=when(d) {
-        in 1..15 -> "Learn ${topicsFor(d).first()} – ${topicsFor(d).last()}"
-        16 -> "Revisit difficult topics"
-        17 -> "Trace code & diagrams"
-        18 -> "First timed mock"
-        19 -> "Repair missed concepts"
-        20 -> "Numerical practice"
-        21 -> "Second timed mock"
-        22 -> "Final mock & corrections"
-        else -> "Light recall & formulas"
-    }
-    internal fun planCards(d:Int):List<Card> = when(d) {
-        in 1..15 -> topicsFor(d).flatMap {study.topic(it)}
-        16 -> study.weak().take(6).flatMap {study.topic(it)}
-        17 -> cards.filter {it.kind=="Code" || it.kind=="Diagram"}
-        19 -> missed()
-        20 -> cards.filter {it.kind=="Numerical"}
-        else -> study.due(now)
-    }
-    internal fun planAction(d:Int) {
-        if(d in listOf(18,21,22)) mainTab(3)
-        else if(d==23) mainTab(2)
-        else {
-            val pool=planCards(d)
-            if(pool.isEmpty()) mixed()
-            else if(d<=15) {
-                val sample=topicsFor(d).flatMap { study.guided(it,now) }
-                start("Day $d · Core practice",sample)
-            } else practice(planName(d),pool,12)
-        }
     }
     internal fun missed()=cards.filter {p.records[it.id]?.missed==true}
     internal fun topicTile(t:String) {

@@ -52,13 +52,16 @@ internal fun MainActivity.preferences(){
     body.tile("Daily goal   ·   ${p.dailyGoal} attempts","Includes learning sessions and answers in submitted mocks."){
         choose("Questions per day",p.dailyGoal,listOf(5,10,15,20,30,40,60,80,100,120)){p.dailyGoal=it}
     }
-    body.tile("Score target   ·   ${p.target} / 100"){
-        choose("Full paper goal",p.target,listOf(50,60,70,75,80,85,90,95,100)){p.target=it}
+    body.tile("Score target   ·   ${targetLabel(p.target)} / 100",if(p.target==TARGET)"Aim for 70, then stretch to 75." else "Applies to full papers."){
+        val options=listOf(50,60,TARGET,75,80,85,90,95,100)
+        picker("Full paper goal",options.map(::targetLabel),targetLabel(p.target)){i->
+            p.target=options[i];save();redraw()
+        }
     }
     body.tile("Full mock timer   ·   ${p.minutes} min","Applies to new full papers only."){
         choose("Minutes per paper",p.minutes,listOf(75,90,100,110,120,135,150,180)){p.minutes=it}
     }
-    body.tile("Plan begins   ·   $firstDay","Move the 23-day calendar without losing answers."){
+    body.tile("Plan begins   ·   $firstDay","Move the ${roadmap.size}-day calendar without losing answers."){
         DatePickerDialog(this,if(colors.dark)android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert,{_,y,m,d->
             p.startDate=LocalDate.of(y,m+1,d).toEpochDay();save();render()
         },firstDay.year,firstDay.monthValue-1,firstDay.dayOfMonth).show()
@@ -108,7 +111,7 @@ object Backup {
         require(env.format==FORMAT && env.hash==digest(env.data))
         val root=JsonParser.parseString(env.data).asJsonObject
         require(listOf("daily","records","saved","notes","mocks","history","startDate","target","minutes","dailyGoal").all(root::has))
-        val q=gson.fromJson(root,Progress::class.java)
+        val q=readProgress(root)
         fun known(ids:Collection<String>)=ids.all {it in study.byId}
         require(q.startDate in -100000L..200000L && q.target in 1..100 && q.dailyGoal in 1..1000 && q.minutes in 1..360)
         require(known(q.records.keys) && known(q.notes.keys) && known(q.saved) && known(q.mistakes.keys))

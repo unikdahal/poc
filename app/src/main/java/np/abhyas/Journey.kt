@@ -1,33 +1,75 @@
 package np.abhyas
 
-import android.view.Gravity
 import android.view.View
-import android.widget.LinearLayout
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private fun MainActivity.startPaper(name:String,split:List<Int>) {
+    p.exam?.let { play(it);return }
+    ask("Start $name?","You have ${p.minutes} minutes. No deductions in this simulation. Flag uncertain answers and use the grid to return to them. The timer continues outside the app. Feedback appears after submission.","Start"){
+        val s=study.mock(split,now)
+        p.exam=s;save();play(s)
+    }
+}
+
+internal fun MainActivity.planAction(task:PlanDay) {
+    when(task) {
+        is PlanDay.Chapter -> start("Day ${task.number} · Core practice",task.topics.flatMap { study.guided(it,now) })
+        is PlanDay.Paper -> startPaper(task.title,task.split)
+        PlanDay.Repair -> start(task.title,study.repairSet(now))
+        PlanDay.Applied -> start(task.title,study.appliedSet(now))
+        PlanDay.Recall -> open{notebook()}
+    }
+}
+
+internal fun MainActivity.planDetails(task:PlanDay) {
+    when(task) {
+        is PlanDay.Chapter -> {
+            caption(task.focus)
+            body.button("12 follow-up questions",false) {
+                start("Day ${task.number} · Follow-up",study.followUp(task,now))
+            }
+        }
+        is PlanDay.Paper -> caption("Reserve ${p.minutes} minutes for 100 questions. Aim for ${targetLabel(p.target)} marks. Flag guesses and review them after submission.")
+        PlanDay.Repair,PlanDay.Applied -> {
+            caption(if(task==PlanDay.Repair) "Retry blanks, errors and guesses from your latest full paper. Use weak sections to fill any gaps."
+                else "Review the last paper, then try four calculations, four code traces and four diagrams. Save a cue for each mistake.")
+            p.mocks.firstOrNull{it.full}?.let { paper ->
+                body.tile("Review latest mock   ·   ${paper.score}/100",p.scoreFeedback(paper.score)){open{summary(paper)}}
+            }
+        }
+        PlanDay.Recall -> caption("Spend up to 15 minutes recalling familiar formulas and checking your cues. Skip new material and rest. Check your admit card for your exam time and venue.")
+    }
+}
 
 internal fun MainActivity.openPlan() {
     var active=day
     open {
-        heading("Study calendar","Your 23 days")
+        heading("Study calendar","Your ${roadmap.size} days")
         val format=DateTimeFormatter.ofPattern("d MMM",Locale.ENGLISH)
-        caption("${firstDay.format(format)} – ${firstDay.plusDays(22).format(format)}    ·    Today is day $day")
-        val cols=if(resources.configuration.screenWidthDp<355 || resources.configuration.fontScale>1.1)5 else 6
-        (1..23).chunked(cols).forEach {row->
+        val lastDay=firstDay.plusDays(roadmap.lastIndex.toLong())
+        val status=when {
+            today<firstDay -> "Starts soon"
+            today>lastDay -> "Plan ended"
+            else -> "Today is day $day"
+        }
+        caption("${firstDay.format(format)} – ${lastDay.format(format)}    ·    $status")
+        caption("Full paper target   ·   ${targetLabel(p.target)} / 100")
+        (1..roadmap.size).chunked(5).forEach {row->
             body.box(true,gap=7) {
-                for(i in 0 until cols){
+                row.forEachIndexed { i,d->
                     if(i>0)space(5)
-                    val d=row.getOrNull(i)
-                    if(d==null){box(weight=1f);continue}
+                    val task=roadmap[d-1]
                     val current=active==d
-                    val started=d<=15 && topicsFor(d).any{study.seen(study.topic(it))>0}
-                    val mock=d in listOf(18,21,22)
+                    val isToday=today==firstDay.plusDays(d-1L)
+                    val started=task is PlanDay.Chapter && task.topics.any{study.seen(study.topic(it))>0}
+                    val mock=task is PlanDay.Paper
                     val fill=when{current->colors.primary;mock->colors.lilac;started->colors.mint;else->colors.surface}
                     val ink=when{current->colors.onPrimary;mock->colors.violet;started->colors.green;else->colors.ink}
                     label("$d",14,ink,true,weight=1f,center=true).apply {
                         minHeight=dp(48);isSelected=current
-                        background=shape(fill,if(day==d)colors.teal else 0,14)
-                        contentDescription="Day $d, ${planName(d)}"+(if(started)", started" else "")+(if(day==d)", today" else "")
+                        background=shape(fill,if(isToday)colors.teal else 0,14)
+                        contentDescription="Day $d, ${task.title}"+(if(started)", started" else "")+(if(isToday)", today" else "")
                         tap { active=d;redraw() }
                     }
                 }
@@ -41,19 +83,15 @@ internal fun MainActivity.openPlan() {
         }
         val d=active
         section("Day $d   ·   ${firstDay.plusDays(d-1L).format(format)}")
-        if(d<=15){
-            caption("Cover these four sections. Repeat the core set for fresh examples.")
-            topicsFor(d).forEach{topicTile(it)}
+        val task=roadmap[d-1]
+        body.label(task.title,17,bold=true)
+        planDetails(task)
+        if(task is PlanDay.Chapter){
+            task.topics.forEach{topicTile(it)}
             body.button("Syllabus coverage",false){open{coverage()}}
-        } else {
-            body.tile(planName(d),when(d){
-                18,21,22->"Reserve ${p.minutes} minutes. Flag guesses, then review the errors after submission."
-                23->"Recall the main formulas. Revisit your notes and stop early to rest."
-                else->"Do a short set. Explain each solution aloud and repeat after a break."
-            })
         }
         foot.pad(16,10)
-        foot.button(if(d<=15)"Start day $d   ·   12 questions" else "Open session",gap=0){planAction(d)}
+        foot.button(task.action,gap=0){planAction(task)}
     }
 }
 
@@ -128,7 +166,7 @@ internal fun MainActivity.review() {
 private fun MainActivity.flash()=start("Flash recall",study.session(cards.filter{it.kind=="Concept"},8,now),true)
 
 internal fun MainActivity.exams() {
-    heading("Timed practice   ·   Target ${p.target}/100","Mock exams")
+    heading("Timed practice   ·   Target ${targetLabel(p.target)}/100","Mock exams")
     val exam=p.exam
     if(exam!=null) {
         body.box(fill=colors.surface,pad=18,gap=16) {
@@ -148,12 +186,7 @@ internal fun MainActivity.exams() {
         section("Full papers","Timer"){open{settings()}}
         caption("100 questions   ·   ${p.minutes} minutes   ·   1 mark each")
         fun paper(name:String,description:String,split:List<Int>,icon:Int,tint:Int) {
-            link(name,description,icon,tint){
-                ask("Start $name?","You have ${p.minutes} minutes. No deductions in this simulation. Flag uncertain answers and use the grid to return to them. The timer continues outside the app. Feedback appears after submission.","Start"){
-                    val s=study.mock(split,now)
-                    p.exam=s;save();play(s)
-                }
-            }
+            link(name,description,icon,tint){startPaper(name,split)}
         }
         paper("Model layout","Chapter order and counts based on the NEC sample.",modelSplit,3,0)
         paper("Balanced mock","10 per chapter, shuffled across all 60 sections.",evenSplit,36,3)

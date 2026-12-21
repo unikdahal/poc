@@ -10,7 +10,7 @@ Study Computer Engineering for NEC with offline MCQs, explanations and mocks.
 
 Learn one concept on a short break or set aside time for a complete practice paper. Start with a guided case, check each answer and see where the other options would apply. Work through numerical examples, trace code and draw on a scratchpad. Review missed questions after a delay and track how often you recall a method without help.
 
-Choose chapters, question types and set length. Use a 23-day study plan, diagnostic quiz or 100-question practice paper. Answers, memory cues and progress stay on your phone. Export a private backup whenever you choose.
+Choose chapters, question types and set length. Use a 15-day study plan, diagnostic quiz or 100-question practice paper. Answers, memory cues and progress stay on your phone. Export a private backup whenever you choose.
 
 This independent study aid has no affiliation with Nepal Engineering Council. The questions are original. Check official NEC instructions for the rules of your examination.
 

@@ -35,13 +35,13 @@ internal fun MainActivity.insights() {
         label("Retention takes two confident recalls on separate reviews and no unresolved misses.",13,colors.soft,gap=12)
     }
     if(due.isNotEmpty())body.button("Review ${minOf(12,due.size)} due now"){start("Due review",due.take(12))}
-    section("Exam target   ·   ${p.target} / 100")
+    section("Exam target   ·   ${targetLabel(p.target)} / 100")
     if(full.isEmpty())link("No full papers yet","Take a timed mock to track exam scores.",33,3){mainTab(3)}
     else {
         val average=full.take(3).map{it.score}.average().toInt()
         statRow("${full.first().score}" to "Latest","$average" to "Recent mean","${full.maxOf{it.score}}" to "Best")
         body.box(fill=colors.surface,stroke=colors.line,pad=16,gap=9) {
-            label("Mean of the latest ${minOf(3,full.size)} full papers. ${if(average>=p.target)"Target met on average." else "${p.target-average} more points to target."}",14,colors.soft)
+            label("Mean of the latest ${minOf(3,full.size)} full papers. ${p.scoreFeedback(average)}",14,colors.soft)
             full.take(5).forEach {s->
                 label("${date(s.finished)}     ${s.score}/100",15,bold=true,gap=10)
                 meter(s.score)

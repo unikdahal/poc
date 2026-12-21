@@ -1,7 +1,5 @@
 package np.abhyas
 
-import android.graphics.Color
-import android.view.Gravity
 import android.widget.*
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -13,7 +11,8 @@ internal fun MainActivity.home() {
     val due=study.due(now)
     val answers=p.daily[today.toString()]?:0
     val hits=p.dailyHits[today.toString()]?:0
-    val topics=topicsFor(day)
+    val task=roadmap[day-1]
+    val topics=(task as? PlanDay.Chapter)?.topics.orEmpty()
     val date=today.format(DateTimeFormatter.ofPattern("EEE, d MMM",Locale.ENGLISH))
     body.box(true) {
         addView(ImageView(context).apply {
@@ -54,17 +53,20 @@ internal fun MainActivity.home() {
     } else p.practice?.let {s->
         link("Continue  ·  ${s.title}","Question ${s.index+1} of ${s.ids.size}",21){play(s)}
     }
-    val ids=topics.map{it.substringBefore('.').toInt()-1}.distinct()
-    val short=listOf("Electronics","Digital logic","C & C++","Architecture","Networks","Computation","Algorithms","Software","AI","Engineering practice")
-    val title=when(ids.size){
-        0->planName(day)
-        1->chapters[ids.first()]
-        else->ids.joinToString(" + "){short[it]}
+    val phase=when(task) {
+        is PlanDay.Chapter -> "${topics.first()} – ${topics.last()}"
+        is PlanDay.Paper -> "${p.minutes} min"
+        PlanDay.Recall -> "15 min"
+        else -> "Revision"
     }
-    hero(0,"DAY ${day.toString().padStart(2,'0')} / 23     •     ${date.uppercase()}",title,
-        if(day<=15)"4 sections  ·  ${topics.first()} – ${topics.last()}" else "Revision week",
-        if(day<=15)"Start 12 questions   →" else "Open today’s task   →"){planAction(day)}
-    body.box(true,colors.surface,pad=14,gap=11){
+    val stage=when {
+        today<firstDay -> "PREVIEW"
+        today>firstDay.plusDays(roadmap.lastIndex.toLong()) -> "PLAN ENDED"
+        else -> "DAY ${day.toString().padStart(2,'0')} / ${roadmap.size}"
+    }
+    hero(0,"$stage     •     ${date.uppercase()}",task.title,
+        "$phase  ·  Target ${targetLabel(p.target)}", "${task.action}   →"){planAction(task)}
+    if(task!=PlanDay.Recall)body.box(true,colors.surface,pad=14,gap=11){
         addView(Dial(this@home,answers.coerceAtMost(p.dailyGoal),p.dailyGoal,colors),dp(46),dp(46))
         space(11)
         box(weight=1f) {
@@ -99,9 +101,9 @@ internal fun MainActivity.home() {
             if(due.isEmpty())builder() else start("Due now",due.take(10))
         }
     }
-    section(if(topics.isNotEmpty())"Today’s lessons" else "Today’s plan","23-day plan"){openPlan()}
-    if(topics.isEmpty())body.tile(planName(day),"Day $day of 23"){planAction(day)}
-    else body.box(fill=colors.surface){
+    section(if(topics.isNotEmpty())"Today’s lessons" else "Today’s plan","${roadmap.size}-day plan"){openPlan()}
+    planDetails(task)
+    if(topics.isNotEmpty())body.box(fill=colors.surface){
         topics.forEachIndexed { i,t->
             val lesson=study.bank.topics.getValue(t)
             val (seen,_,all)=study.progress(study.topic(t))
@@ -120,6 +122,10 @@ internal fun MainActivity.home() {
                 tap{open{detail(t)}}
             }
         }
+    }
+    if(task==PlanDay.Recall) {
+        link("Memory cues","Open your review collections",8,2){mainTab(2)}
+        return
     }
     paceCard()
     section("More practice")

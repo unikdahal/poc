@@ -33,7 +33,16 @@ class AppTest {
         assertTrue(study.cards.all {it.answers.size==4 && it.answers.all{a->a.why.isNotBlank()}})
         val firstPass=study.untried()
         assertEquals(study.families.size,firstPass.distinctBy{it.family}.size)
-        assertEquals(topicKeys.take(4),firstPass.take(4).map{it.topic})
+        assertEquals(topicKeys.take(6),firstPass.take(6).map{it.topic})
+        for(day in lessonDays) {
+            val followUp=study.followUp(day,1234)
+            assertEquals(12,followUp.distinctBy{it.scenario}.size)
+            assertEquals(day.topics.associateWith{2},followUp.groupingBy{it.topic}.eachCount())
+            assertEquals(6,followUp.count{it.kind=="Case"})
+        }
+        assertEquals(mapOf("Code" to 4,"Numerical" to 4,"Diagram" to 4),
+            study.appliedSet(1234).groupingBy{it.kind}.eachCount())
+        assertEquals(12,study.repairSet(1234).size)
         assertTrue(study.cards.filter{it.kind=="Concept"}.all{c->
             c.answers.drop(1).all{!it.cue.isNullOrBlank()} && c.answers.first().cue==null
         })
@@ -45,6 +54,14 @@ class AppTest {
             assertTrue(guided.all {it.kind=="Concept" && it.topic==t})
             assertTrue(study.topic(t).size>=12)
         }
+        val mock=study.mock(modelSplit,1234)
+        mock.ids.drop(1).forEach{mock.picks[it]=0}
+        mock.picks[mock.ids[1]]=1
+        mock.flags.add(mock.ids[2])
+        study.p.submit(mock,2345)
+        val repair=study.repairSet(3456)
+        assertEquals(12,repair.distinctBy{it.scenario}.size)
+        assertEquals(mock.ids.take(3).toSet(),repair.take(3).map{it.id}.toSet())
         repeat(12) {
             for(split in listOf(modelSplit,evenSplit)) {
                 val s=study.mock(split,1234)

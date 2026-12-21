@@ -15,7 +15,9 @@ private val accents=Regex("\\p{M}+")
 private fun String.foldSearch()=Normalizer.normalize(lowercase(),Normalizer.Form.NFD).replace(accents,"")
 
 internal class QuestionIndex(bank:Bank) {
-    private val topics=bank.topics.mapValues{(_,t)->"${t.title} ${t.guide.name} ${t.guide.body}".foldSearch()}
+    private val topics=bank.topics.mapValues{(_,t)->with(t.workshop){
+        "${t.title} ${t.guide.name} ${t.guide.body} $name $prompt $solution $trap".foldSearch()
+    }}
     private val cards=bank.cards.associateWith{c->
         "${c.id} ${c.stem} ${c.note} ${c.figure} ${c.answers[0].text} ${c.answers[0].why}".foldSearch()
     }

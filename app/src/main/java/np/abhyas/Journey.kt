@@ -14,7 +14,7 @@ private fun MainActivity.startPaper(name:String,split:List<Int>) {
 
 internal fun MainActivity.planAction(task:PlanDay) {
     when(task) {
-        is PlanDay.Chapter -> start("Day ${task.number} · Core practice",task.topics.flatMap { study.guided(it,now) })
+        is PlanDay.Chapter -> start("Day ${task.number} · Core practice",study.coreSet(task,now))
         is PlanDay.Paper -> startPaper(task.title,task.split)
         PlanDay.Repair -> start(task.title,study.repairSet(now))
         PlanDay.Applied -> start(task.title,study.appliedSet(now))
@@ -26,19 +26,30 @@ internal fun MainActivity.planDetails(task:PlanDay) {
     when(task) {
         is PlanDay.Chapter -> {
             caption(task.focus)
+            link("Study 6 worked examples","Predict each answer, then check the reasoning",1,0){workshop(task.topics)}
             body.button("12 follow-up questions",false) {
                 start("Day ${task.number} · Follow-up",study.followUp(task,now))
             }
         }
-        is PlanDay.Paper -> caption("Reserve ${p.minutes} minutes for 100 questions. Aim for ${targetLabel(p.target)} marks. Flag guesses and review them after submission.")
+        is PlanDay.Paper -> {
+            val reserve=maxOf(1,p.minutes/10)
+            caption("Aim for ${targetLabel(p.target)} marks. Allow ${p.minutes-reserve} minutes for 100 questions and keep $reserve minutes for blanks and flags.")
+            caption(if(task.split==modelSplit) "On your first pass, flag slow calculations and move on. After submission, separate missed rules from time pressure."
+                else "Expect the chapters to be mixed. Before choosing, identify the unit, sign or condition that rules out the closest alternative.")
+        }
         PlanDay.Repair,PlanDay.Applied -> {
             caption(if(task==PlanDay.Repair) "Retry blanks, errors and guesses from your latest full paper. Use weak sections to fill any gaps."
                 else "Review the last paper, then try four calculations, four code traces and four diagrams. Save a cue for each mistake.")
             p.mocks.firstOrNull{it.full}?.let { paper ->
+                mockWorkshop(paper)
                 body.tile("Review latest mock   ·   ${paper.score}/100",p.scoreFeedback(paper.score)){open{summary(paper)}}
             }
         }
-        PlanDay.Recall -> caption("Spend up to 15 minutes recalling familiar formulas and checking your cues. Skip new material and rest. Check your admit card for your exam time and venue.")
+        PlanDay.Recall -> {
+            caption("Recall familiar rules for up to 15 minutes. Stop early, rest and check your admit card for your time and venue.")
+            val recall=study.finalRecall()
+            if(recall.isNotEmpty())link("Recall without options","One example per studied chapter",13,3){workshop(recall,light=true)}
+        }
     }
 }
 
@@ -158,9 +169,9 @@ internal fun MainActivity.review() {
         }
     }
     section("By question type")
-    listOf("Case","Numerical","Code","Diagram","Concept").forEachIndexed{i,kind->
+    listOf("Case","Numerical","Code","Diagram","Concept","Challenge").forEachIndexed{i,kind->
         val items=cards.filter{it.kind==kind}
-        link(kind,status(items),listOf(3,33,25,27,18)[i],i){practice(kind,items,10)}
+        link(kind,status(items),listOf(3,33,25,27,18,1)[i],i){practice(kind,items,10)}
     }
 }
 private fun MainActivity.flash()=start("Flash recall",study.session(cards.filter{it.kind=="Concept"},8,now),true)

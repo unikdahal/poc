@@ -37,7 +37,8 @@ internal fun MainActivity.summary(s:Session) {
             }
         }
     }
-    val errors=s.ids.filter{(s.picks[it]?:0)!=0}
+    if(s.mock)mockWorkshop(s)
+    val errors=s.ids.filter{(s.picks[it]?:-1)!=0}
     if(errors.isNotEmpty()){
         val worst=errors.groupingBy{study.byId.getValue(it).topic}.eachCount().maxBy{it.value}.key
         section("Focus next")

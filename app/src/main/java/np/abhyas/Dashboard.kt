@@ -65,7 +65,7 @@ internal fun MainActivity.builder() {
     var count=10;var mode="Adaptive";var type="All"
     open {
         heading("Custom practice","Build a set")
-        val types=listOf("All","Concept","Case","Numerical","Code","Diagram")
+        val types=listOf("All","Concept","Case","Numerical","Code","Diagram","Challenge")
         val modes=listOf("Adaptive","Unseen","Missed","Saved","Foundation","Applied")
         val eligible=cards.filter {c->
             (selected.isEmpty() || c.chapter in selected) && (type=="All" || c.kind==type) && when(mode){

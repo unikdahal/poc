@@ -11,12 +11,13 @@ import android.widget.TextView
 
 internal fun MainActivity.notebook() {
     heading("Quick reference","Field notes")
-    val methods=cards.filter{it.kind in listOf("Numerical","Code","Diagram")}.distinctBy{it.family}
+    val methods=cards.filter{it.worked}.distinctBy{it.family}
     caption("${methods.size} worked methods. Try each example from memory, then check the reasoning and practise with new values.")
     chapters.forEachIndexed {i,title->
         val examples=methods.filter{it.chapter==i+1}
         body.tile("${i+1}   $title","${examples.size} methods   ·   6 guided cases"){open {
             methods(examples,title)
+            body.button("Study 6 worked examples",false){workshop(lessonDays[i].topics)}
             body.kicker("Guided cases")
             topicKeys.filter{it.substringBefore('.').toInt()==i+1}.forEach { t->
                 val topic=study.bank.topics.getValue(t)

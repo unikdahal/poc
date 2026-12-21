@@ -212,6 +212,7 @@ class MainActivity : CanvasActivity() {
         val list=study.topic(t)
         heading("Section $t",topic.title)
         caption(status(list))
+        body.tile(topic.workshop.name,"Worked example and practice question"){workshop(listOf(t))}
         body.box(fill=colors.pine,pad=17,gap=15){
             label("GUIDED CASE    /    $t",12,colors.lime,true)
             label(topic.guide.name,21,Color.WHITE,true,gap=6)
@@ -229,7 +230,7 @@ class MainActivity : CanvasActivity() {
                 button("Learn these four",false) { start(l.name,list.filter{it.family.startsWith("$t-c${i+1}")}.shuffled()) }
             }
         }
-        val extra=list.filter{it.kind!="Concept" && it.kind!="Case"}
+        val extra=list.filter{it.worked}
         if(extra.isNotEmpty()) {
             body.button("Applied practice"){practice("Applications $t",extra,10)}
             body.button("Walk through examples",false){open{methods(extra,topic.title)}}

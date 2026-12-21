@@ -53,9 +53,15 @@ internal fun Progress.scoreFeedback(score:Int):String = when {
     else -> "Target of $target reached. Aim for $STRETCH next."
 }
 
+// Leave a gap between a recall cue and its application in the same section.
+internal fun Study.coreSet(chapter:PlanDay.Chapter,now:Long):List<Card> {
+    val sets=chapter.topics.map{guided(it,now)}
+    return (0..2).flatMap{round->sets.map{it[round]}}
+}
+
 internal fun Study.followUp(chapter:PlanDay.Chapter,now:Long) = chapter.topics.flatMap { key ->
     val items=topic(key)
-    val applied=items.filter { it.kind!="Concept" && it.kind!="Case" }
+    val applied=items.filter { it.worked }
     session(items.filter{it.kind=="Case"},1,now) +
         session(applied.ifEmpty{items.filter{it.kind=="Concept"}},1,now)
 }
@@ -81,4 +87,11 @@ internal fun readProgress(root:JsonObject):Progress {
         if(progress.target==85) progress.target=TARGET
     }
     return progress
+}
+
+// The last day revisits attempted challenges only, with unresolved ones first.
+internal fun Study.finalRecall()=lessonDays.mapNotNull { day ->
+    day.topics.map{challenge(it)}.filter{it.id in p.records}
+        .sortedWith(compareByDescending<Card>{p.records.getValue(it.id).missed}
+            .thenBy{p.records.getValue(it.id).due}).firstOrNull()?.topic
 }

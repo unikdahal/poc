@@ -14,11 +14,13 @@ const val MINUTE = 60_000L
 const val DAY = 1440 * MINUTE
 const val MOCK_TIME = 120 * MINUTE
 data class Lesson(val name:String, val body:String)
-data class Topic(val title:String, val lessons:List<Lesson>,val guide:Lesson)
+data class Workshop(val name:String,val prompt:String,val solution:String,val trap:String,val warmup:List<String>)
+data class Topic(val title:String, val lessons:List<Lesson>,val guide:Lesson,val workshop:Workshop)
 data class Choice(val text:String, val why:String,val cue:String?=null)
 data class Card(val id:String,val topic:String,val family:String,val kind:String,val stem:String,
                 val figure:String,val note:String,val answers:List<Choice>,val parameter:Int=0) {
     val scenario get() = if(kind=="Case") topic+"-case" else family
+    val worked get() = kind=="Numerical" || kind=="Code" || kind=="Diagram"
     val chapter get() = topic.substringBefore('.').toInt()
 }
 data class Bank(val topics:Map<String,Topic>, val cards:List<Card>)
@@ -169,17 +171,28 @@ class Study(val bank:Bank,val p:Progress) {
         }.shuffled()
         return Session("20-question diagnostic",chosen.map{it.id},now+24*MINUTE).apply{started=now}
     }
+    fun challenge(t:String)=topic(t).single{it.kind=="Challenge"}
+
+    // Prioritize actual marks lost (including blanks), then flagged correct answers.
+    fun reviewTopics(s:Session):List<String> = s.retry.groupBy{byId.getValue(it).topic}.entries
+        .sortedWith(compareByDescending<Map.Entry<String,List<String>>> { entry ->
+            entry.value.count{s.picks[it]!=0}
+        }.thenByDescending{it.value.size}).map{it.key}
+
     fun guided(t:String,now:Long):List<Card> {
         val list=topic(t)
         val seenFamilies=list.filter {it.id in p.records}.map {it.family}.toSet()
-        // On the first pass interleave the first prompt from successive lessons.
-        // Repeating the day brings in applied questions and previously missed concepts.
+        val review=due(now).firstOrNull{it.topic==t}
         val concepts=list.filter { it.kind=="Concept" && it.id !in p.records }.sortedBy {it.family.last()}
-        val applied=list.filter {it.kind!="Concept" && it.kind!="Case" && it.family !in seenFamilies}.shuffled().distinctBy {it.family}
-        val review=due(now).filter{it.topic==t}
-        val cases=list.filter{it.kind=="Case" && it.id !in p.records}
-        val intro=if(seenFamilies.isEmpty())concepts.take(3) else cases.take(1)+applied.take(1)+concepts.take(1)
-        return (review.take(1)+intro+concepts+session(list,3,now)).distinctBy {it.family}.take(3)
+        val test=challenge(t)
+        if(test.id !in p.records) {
+            val warmup=bank.topics.getValue(t).workshop.warmup.filterNot{it in p.records}.map(byId::getValue)
+            val prep=listOfNotNull(review)+warmup+concepts+session(list.filter{it!=test},3,now)
+            return prep.distinctBy{it.scenario}.take(2)+test
+        }
+        val applied=list.filter {it.worked && it.family !in seenFamilies}.randomOrNull()
+        val case=list.firstOrNull{it.kind=="Case" && it.id !in p.records}
+        return (listOfNotNull(review,case,applied)+concepts+session(list,4,now)).distinctBy{it.scenario}.take(3)
     }
     fun session(list:List<Card>,limit:Int,now:Long):List<Card> {
         val eligible=list.map { it.id }.toHashSet()

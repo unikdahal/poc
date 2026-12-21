@@ -70,6 +70,18 @@ class ScreenTest {
         aboveFold("Start 18 questions")
         aboveFold("5 quick MCQs")
         assertNotNull(text("Target 70–75"))
+        click("Study 6 worked examples")
+        assertNotNull(text("A loaded voltage divider"))
+        assertNull(text("Watch for this"))
+        click("Show reasoning");screen(a,"worked-reasoning")
+        assertNotNull(text("Watch for this"))
+        click("Next example")
+        assertNull(text("Watch for this"))
+        assertTrue(a.p.records.isEmpty())
+        click("Show reasoning");click("Try the challenge")
+        assertEquals("1.2-challenge-0",a.p.practice!!.id)
+        a.p.practice=null
+        a.mainTab(0)
         click("15-day plan");screen(a,"plan")
         click("11");screen(a,"plan-mock")
         assertNotNull(text("Model layout"))
@@ -80,6 +92,7 @@ class ScreenTest {
         click("10");click("Start 18 questions")
         val core=a.p.practice!!.ids
         assertEquals(18,core.size)
+        assertEquals(6,core.count{a.study.byId.getValue(it).kind=="Challenge"})
         assertTrue(core.all{a.study.byId.getValue(it).chapter==10})
         a.p.practice=null
         a.back()

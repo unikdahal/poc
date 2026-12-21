@@ -25,8 +25,8 @@ class AppTest {
         val study=Study(bank,Progress())
         assertEquals(60,study.groups.size)
         assertEquals(study.cards.size,study.byId.size)
-        assertTrue(study.cards.size>=1496)
-        assertTrue(study.families.size>=854)
+        assertTrue(study.cards.size>=1556)
+        assertTrue(study.families.size>=914)
         val diagrams=study.cards.filter{it.kind=="Diagram"}
         assertEquals(diagramFamilies,diagrams.map{it.family}.toSet())
         assertTrue(diagrams.all{it.parameter in 3..10 && it.figure.isNotEmpty()})
@@ -35,6 +35,10 @@ class AppTest {
         assertEquals(study.families.size,firstPass.distinctBy{it.family}.size)
         assertEquals(topicKeys.take(6),firstPass.take(6).map{it.topic})
         for(day in lessonDays) {
+            val core=study.coreSet(day,1234)
+            assertEquals(18,core.distinctBy{it.scenario}.size)
+            assertEquals(day.topics,core.takeLast(6).map{it.topic})
+            assertTrue(core.takeLast(6).all{it.kind=="Challenge"})
             val followUp=study.followUp(day,1234)
             assertEquals(12,followUp.distinctBy{it.scenario}.size)
             assertEquals(day.topics.associateWith{2},followUp.groupingBy{it.topic}.eachCount())
@@ -51,7 +55,11 @@ class AppTest {
             assertEquals(2,study.topic(t).count{it.kind=="Case"})
             val guided=study.guided(t,1234)
             assertEquals(3,guided.size)
-            assertTrue(guided.all {it.kind=="Concept" && it.topic==t})
+            assertEquals(listOf("Concept","Concept","Challenge"),guided.map{it.kind})
+            assertTrue(guided.all{it.topic==t})
+            val example=bank.topics.getValue(t).workshop
+            assertTrue(example.prompt!=guided.last().stem && example.solution.isNotBlank() && example.trap.isNotBlank())
+            assertEquals("$t-challenge-0",guided.last().id)
             assertTrue(study.topic(t).size>=12)
         }
         val mock=study.mock(modelSplit,1234)
@@ -76,6 +84,31 @@ class AppTest {
         }
         assertEquals(5,study.mixed(5,1234567).size)
     }
+    @Test fun reviewByLostMarksAndFinalRecall() {
+        val bank=RuntimeEnvironment.getApplication().assets.open("bank.json").bufferedReader().use {
+            gson.fromJson(it,Bank::class.java)
+        }
+        val p=Progress()
+        val study=Study(bank,p)
+        assertTrue(study.finalRecall().isEmpty())
+        for(day in lessonDays) {
+            for(t in day.topics) {
+                p.grade(study.topic(t).first().id,1,false,100)
+                val guided=study.guided(t,100+DAY)
+                assertEquals(3,guided.distinctBy{it.scenario}.size)
+                assertEquals(study.challenge(t),guided.last())
+                p.grade(guided.last().id,if(t.endsWith(".4"))1 else 0,false,200)
+            }
+        }
+        assertEquals((1..10).map{"$it.4"},study.finalRecall())
+        val ids=listOf("1.1","2.1","3.1","3.1").mapIndexed{i,t->study.topic(t)[i].id}
+        val s=Session("Results",ids,MOCK_TIME)
+        s.flags.add(ids[0])
+        s.picks[ids[0]]=0
+        s.picks[ids[2]]=1
+        assertEquals(listOf("3.1","2.1","1.1"),study.reviewTopics(s))
+    }
+
     @Test fun diagnosticRecoveryAndBackup() {
         val bank=RuntimeEnvironment.getApplication().assets.open("bank.json").bufferedReader().use {
             gson.fromJson(it,Bank::class.java)

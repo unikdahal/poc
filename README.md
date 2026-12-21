@@ -20,8 +20,8 @@ Headings use the bundled Montserrat family. Its [SIL Open Font License](app/src/
 
 ## Study from day one
 
-1. Open **Today → Today’s lessons → 1.1 Circuits and materials**. Read the case, predict the voltage drop and then try the change to the circuit. Work through **Learn these four** to distinguish easily confused concepts. Choose **Teach me** if the question is unfamiliar. After checking, read when each alternative would fit and write a short cue in your own words.
-2. Use **Start 18 questions** to practise three questions per section. Then choose **12 follow-up questions** for a case and a second question in each section. The default daily goal counts 30 attempts, including reviews. **Continue coverage** helps you catch up on untouched sections. Use **Progress → Coverage** for extra practice on untried methods.
+1. Start with **Today → Study 6 worked examples**. Predict the answer before tapping **Show reasoning**. Read the warning about the common mistake, then try the challenge or move on. Reading an example leaves your score unchanged. For a longer lesson, open **Today → Today’s lessons → 1.1 Circuits and materials**. Read the case, predict the voltage drop and then try the change to the circuit. Work through **Learn these four** to distinguish easily confused concepts. Choose **Teach me** if the question is unfamiliar. After checking, read when each alternative would fit and write a short cue in your own words.
+2. Use **Start 18 questions** to practise three rounds across the six sections. On a fresh chapter, two rounds of selected concepts lead into six application challenges. If you already tried some challenges, the set also draws on your due reviews, cases and fresh problems. Then choose **12 follow-up questions** for a case and a second question in each section. The default daily goal counts 30 attempts, including reviews. **Continue coverage** helps you catch up on untouched sections. Use **Progress → Coverage** for extra practice on untried methods.
 3. During short breaks, try **5 quick MCQs** or **Flash recall**. Use a hint or mark an uncertain choice to schedule it sooner. Long-press an answer to cross it out. Use **Field notes** to see the rule and the worked calculation in stages before applying it to another example.
 4. In **Review**, repair misses, revisit notes or build a set by chapter, pool, size and question type. In **Progress**, check first attempts, delayed recall, common mistake tags and weak sections. Scores on familiar questions can overstate readiness.
 5. Start a **20-question diagnostic** when you have 24 minutes. Reserve two hours by default for a full mock. Flag uncertain choices, revisit blanks from the grid and review errors after submitting. The clock keeps running when you leave. Papers that expire while the app is closed are graded on return. Full paper scores have a separate history and a configurable target.
@@ -34,17 +34,17 @@ The plan runs from **21 December 2026 to 4 January 2027** in local time. Full mo
 | --- | --- | --- |
 | 1–5 | Dec 21–25 | One chapter each day in order, from electrical and electronics through networks. Try the diagnostic on day 1 if you have 24 minutes. |
 | 6–10 | Dec 26–30 | Continue through computation, algorithms and systems, software engineering, AI and professional practice. Check for gaps across all 60 sections. |
-| 11 | Dec 31 | Take the 100-question model paper under timed conditions. Flag guesses. |
-| 12 | Jan 1 | Revisit missed, blank and uncertain answers. Try the 12-question repair set and explain the rule behind each miss. |
+| 11 | Dec 31 | Take the 100-question model paper under timed conditions. Flag guesses. Reserve the final 12 minutes of a two-hour paper for flags and blanks. |
+| 12 | Jan 1 | Open **Review priority sections** for examples from up to six sections, ranked by marks lost including blanks, then uncertainty. Try the 12-question repair set and explain the rule behind each miss. |
 | 13 | Jan 2 | Take a timed balanced mock. Compare it to the target and review the sections that cost you marks. |
 | 14 | Jan 3 | Review the latest mock, then practise four calculations, four code traces and four diagrams. |
-| 15 | Jan 4 | Allow up to 15 minutes for familiar formulas and memory cues. Check your exam arrangements and rest. |
+| 15 | Jan 4 | Use **Recall without options** for one example per chapter with attempted challenges, prioritizing unresolved ones. Allow up to 15 minutes for familiar formulas and cues. Check your exam arrangements and rest. |
 
 Change the start date or target in **Today → Settings**, or open any day manually. Upgrading or restoring an older backup replaces the old default start (12 December 2026) and goal (85) while keeping other dates, goals, answers, notes and mock history.
 
 ## What is included
 
-The bank spans 60 numbered sections. It contains **1,496 questions in 854 families**. The 656 concept prompts come from 164 four-way lessons. Another 120 prompts form 60 paired application cases. The 78 worked methods supply 512 numerical, 128 code and 80 diagram questions with different inputs. Every question has four answers with explanations. Variants count once toward method coverage. A full paper draws at most one variant per method and one question per linked case.
+The bank spans 60 numbered sections. It contains **1,556 questions in 914 families**. The 656 concept prompts come from 164 four-way lessons. Another 120 prompts form 60 paired application cases. The 78 worked methods supply 512 numerical, 128 code and 80 diagram questions with different inputs. Each section also has a [worked example and a separate challenge](content/workshops.txt). The 60 scored challenges are original practice material. Every question has four answers with explanations. Variants count once toward method coverage. A full paper draws at most one variant per method and one question per linked case.
 
 ## Exam evidence
 
@@ -69,6 +69,8 @@ The exact intervals are a short-plan heuristic. Misses return after ten minutes,
 ## Engineering and validation
 
 This branch has its own Git root. The Android app uses Kotlin views and targets API 36 with minimum API 26. The [workflow](.github/workflows/android.yml) uses Java 21 and Gradle 8.11.1 with Java 17 bytecode. Builds, testing, phone renders and packaging run on GitHub Actions. Push to the dedicated branch to run the pipeline.
+
+Each ten-line block in `content/workshops.txt` begins with a section number, example title and two exact concept names from that section. The next three lines give a prediction prompt, reasoning and common error. The remaining lines give the separate challenge, hint and four answer/explanation pairs, correct first. The generator resolves the concept names to stable question IDs and validates coverage.
 
 The numbered content files hold contrast lessons. Each row includes a prompt, the correct term and reasoning. A distractor also shows a question it would answer correctly. See [guides](content/guides.txt), [worked problems](content/worked.py) and [additional calculations](content/lab.py) for other question formats. Progress references stable IDs based on file and variant order.
 

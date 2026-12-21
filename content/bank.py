@@ -53,7 +53,24 @@ for block in Path(__file__).with_name('guides.txt').read_text().strip().split('#
         add(topic,topic+'-case'+str(i),'Case',scene+'\n\n'+prompt,'',rule,list(zip(values[::2],values[1::2])))
 exercises(add)
 problems(add)
+# Append only. Previously saved attempts and backups use the original IDs.
+# A workshop has a revealable example and a separately scored transfer problem.
+for block in Path(__file__).with_name('workshops.txt').read_text().strip().split('#')[1:]:
+    heading, prompt, solution, trap, stem, hint, *options = block.strip().splitlines()
+    topic, name, first, second = heading.split('|')
+    assert topic in topics and 'workshop' not in topics[topic], heading
+    assert all(field.strip() for field in (name, prompt, solution, trap, stem, hint)), heading
+    assert prompt != stem and len(options) == 4, heading
+    # Resolve the two named prerequisite concepts within this section only.
+    concepts = {c['answers'][0]['text']: c['id'] for c in cards
+                if c['topic'] == topic and c['kind'] == 'Concept'}
+    assert first != second and first in concepts and second in concepts, heading
+    topics[topic]['workshop'] = dict(name=name, prompt=prompt, solution=solution, trap=trap,
+                                     warmup=[concepts[first], concepts[second]])
+    add(topic, topic+'-challenge', 'Challenge', stem, '', hint, [row.split('|') for row in options])
+
 for t in topics:
+    assert 'workshop' in topics[t]
     assert 'guide' in topics[t]
     assert sum(c['kind']=='Case' and c['topic']==t for c in cards)==2
 

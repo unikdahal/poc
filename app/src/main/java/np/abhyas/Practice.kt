@@ -193,7 +193,12 @@ internal fun MainActivity.explained(c:Card,s:Session,live:Boolean) {
         label(c.note,16,gap=8)
         if(live)label("Next review   ·   ${date(p.records.getValue(c.id).due)}",13,colors.teal,true,10)
     }
-    if(!right || unsure) classify(c)
+    if(!right || unsure) {
+        if(c.kind=="Challenge")body.tile("See a worked example",study.bank.topics.getValue(c.topic).workshop.name){
+            workshop(listOf(c.topic),light=true)
+        }
+        classify(c)
+    }
     body.kicker("Why the others don't fit")
     order.filter{it!=0 && it!=k}.forEach {i->
         val a=c.answers[i]

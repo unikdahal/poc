@@ -1,0 +1,600 @@
+#1.1|A loaded voltage divider|Ohm law|Kirchhoff current law
+Two 6 Ω resistors in series span 12 V. A 3 Ω load is placed across the lower resistor. What voltage does the load receive?
+The lower resistor and load share both nodes. Replace them by (6 × 3)/(6 + 3) = 2 Ω. The source sees 6 + 2 = 8 Ω and supplies 1.5 A. The lower pair gets 1.5 × 2 = 3 V.
+The unloaded midpoint was 6 V. A finite load draws current and lowers that voltage. Check that the two branch currents add to 1.5 A.
+An ideal 18 V source feeds a 3 Ω resistor in series with two parallel 6 Ω resistors. What current flows in just one 6 Ω branch?
+Reduce the pair first, then split the source current at the junction.
+1.5 A|The pair equals 3 Ω. The source gives 18/(3 + 3) = 3 A. Symmetry splits this equally, so each branch carries 1.5 A.
+3 A|This is the current before the junction. Both branches conduct.
+2 A|Using 18/(3 + 6) ignores the other branch and changes the junction voltage.
+1.2 A|Adding 3 + 6 + 6 treats both return paths as a single series path.
+#1.2|Superposition before squaring|Superposition|Maximum power transfer
+Two independent sources acting alone drive +3 A and −1 A through the same 4 Ω resistor in a linear DC circuit. What heat power does it dissipate with both sources on?
+Fix a positive direction. The net current is 3 − 1 = 2 A. Square the total once, giving P = 2² × 4 = 16 W. The voltage across the resistor is 8 V, so VI agrees.
+Separate powers add to 40 W. They miss the cross term in (3 − 1)².
+In a linear DC circuit two sources separately produce +12 V and −8 V across the same 4 Ω resistor with the same reference polarity. Find its power with both active.
+Combine signed terminal voltages before applying the resistor power law.
+4 W|The net drop is 12 − 8 = 4 V. The resistor carries 1 A and dissipates 4 × 1 = 4 W.
+52 W|36 + 16 adds the powers calculated for each source acting alone.
+20 W|36 − 16 subtracts powers. A reversed contribution changes voltage before squaring.
+100 W|This uses (12 + 8)²/4 and ignores the opposing polarity.
+#1.3|Three-phase power from line readings|RMS|Power factor
+A balanced sinusoidal load takes 10 A line current at 400 V line-to-line and 0.8 power factor. Estimate total real power.
+For a star connection, each phase sees 400/√3 V and 10 A. Multiply by 0.8 and by three phases. Equivalently P = √3 × 400 × 10 × 0.8 ≈ 5.54 kW. The line formula also holds for balanced delta.
+√3 × 400 × 10 gives 6.93 kVA. The power factor converts apparent power to real power.
+A balanced delta load has 200 V RMS line voltage, 5 A RMS in each branch and power factor 0.6. How much real power do all three branches use?
+Identify which of the readings already applies to a single branch.
+1,800 W|Each delta branch sees the full 200 V. Each uses 200 × 5 × 0.6 = 600 W. Three branches give 1,800 W.
+600 W|This accounts for only one branch of the delta.
+1,039 W|The line formula needs line current. Here 5 A is a branch current and line current is √3 times larger.
+3,000 W|This is the numerical value of total apparent power in VA before applying the power factor.
+#1.4|Follow the conducting diode|PN diode|Saturation
+A 5 V supply feeds a forward-biased silicon diode and a 1 kΩ resistor in series. With a constant 0.7 V diode drop, what is the current?
+Subtract the conducting diode drop. The resistor gets 4.3 V, giving 4.3 V / 1 kΩ = 4.3 mA. The positive current agrees with the assumed direction.
+A reverse-biased diode in this model blocks below breakdown. Check its orientation before subtracting a drop.
+A 9 V battery drives two forward-biased silicon diodes and a 2 kΩ resistor in one loop. Use 0.7 V per diode. Find the current.
+Write one loop equation. Volts divided by kilohms give milliamperes.
+3.8 mA|Together the diodes drop 1.4 V. The resistor gets 7.6 V and 7.6/2 = 3.8 mA.
+4.5 mA|This treats both conducting diodes as ideal shorts.
+4.15 mA|This subtracts the drop of only one diode.
+0.7 mA|This puts the combined diode voltage across the resistor. The remaining supply voltage drives the resistor.
+#1.5|Which threshold matters now?|Schmitt trigger|Colpitts
+An inverting Schmitt trigger switches low above +3 V and high below −1 V. It starts high. Its input visits 4 V, 1 V and −2 V. Trace the output.
+At 4 V the upper threshold is crossed, so the output goes low. At 1 V neither threshold is crossed and it stays low. At −2 V the lower threshold is crossed and it returns high.
+Inside the hysteresis band, the same input can produce either output. Carry the previous state forward.
+An inverting Schmitt trigger goes low above 5 V and high below 2 V. It starts low. The input visits 1 V, 4 V, 6 V, then 3 V. What are the four output states?
+Update the stored state only after crossing the relevant threshold.
+High, high, low, low|1 V sets high. 4 V holds it. 6 V sets low. 3 V lies inside the band, so the final state stays low.
+High, high, low, high|Returning below 5 V does not cross the lower switching point of 2 V.
+Low, low, high, high|This traces a non-inverting response. The specified high input forces a low output.
+High, low, low, low|The rise to 4 V is too small to reach the upper threshold.
+#1.6|Gain with a moving reference|Non-inverting amplifier|Inverting amplifier
+An ideal op-amp has negative feedback, a 10 kΩ resistor from output to the minus input and 5 kΩ from that input to ground. The plus input is 1 V. Find the output with ample headroom.
+Feedback holds the minus input at 1 V. The grounded resistor draws 1/5 = 0.2 mA. That same current needs 2 V across the feedback resistor, placing the output at 1 + 2 = 3 V.
+The two inputs are at equal voltage in linear operation. Calling the minus input a virtual ground requires the plus input to be grounded.
+An ideal non-inverting amplifier has 12 kΩ feedback and 4 kΩ from the minus input to ground. The input is 2 V and the output is limited to ±6 V. What appears at the output?
+Compute the linear prediction, then compare it with the permitted output swing.
++6 V|The gain is 1 + 12/4 = 4. A requested +8 V exceeds the positive limit, so the output clips at +6 V.
++8 V|This is the linear prediction before checking the rail limit.
+−6 V|The non-inverting input drives the output in the positive direction.
++2 V|Unity gain requires a follower connection. The feedback divider here gives a larger gain.
+#2.1|Wrap a Karnaugh map|Minterm|K-map grouping
+In a four-variable map, row labels AB and column labels CD use order 00, 01, 11, 10. Only the four corners contain ones. Which variables survive?
+The first and last rows differ only in A, leaving B = 0. The first and last columns differ only in C, leaving D = 0. The corners form one group of four and give B′D′.
+Both edges wrap. Joining cells diagonally without the other two corners would be invalid.
+A four-variable K-map has ones only in rows AB = 01 and 11, at both columns CD = 00 and 10. What is the minimal product term?
+Keep each bit that stays fixed across all four cells.
+BD′|The rows fix B at 1 while A changes. The columns fix D at 0 while C changes. Thus the group contributes BD′.
+B′D′|B is 1 in both selected rows. Complementing B selects the other two rows.
+BC′|C changes between 00 and 10. The fixed column bit is D.
+AD′|A changes between 01 and 11. Keeping it discards half the group.
+#2.2|Turn a truth table into a multiplexer|Multiplexer|Full adder
+A 4-to-1 MUX uses AB as its binary select, A most significant. To implement A XOR B, what constants go on inputs I0 through I3?
+Read the select codes in numerical order. At 00 and 11 the inputs agree, so output 0. At 01 and 10 they differ, so output 1. Wire 0, 1, 1, 0.
+A select code indexes one input. Gray-code ordering belongs to a K-map.
+A 4-to-1 MUX uses AB as select, A most significant. F is 1 at minterms 1, 2, 6 and 7 of ABC with A most significant. Which input list implements F in order I0 to I3?
+For each fixed AB, read the outputs at C = 0 and C = 1 as a pair.
+C, C′, 0, 1|The four pairs for AB = 00, 01, 10, 11 are 01, 10, 00, 11. These implement C, its complement, constant 0 and constant 1.
+C′, C, 0, 1|The first pair is 0 then 1, so it follows C. The second pair inverts it.
+C, 0, C′, 1|This interchanges select codes 01 and 10 by reversing the significance of A and B.
+C, C′, 1, 0|Neither minterm 4 nor 5 is present. Both 6 and 7 are present.
+#2.3|Counter capacity versus modulus|T flip-flop|Synchronous counter
+How many flip-flops are needed for a synchronous counter that repeatedly visits states 0 through 9?
+Ten states require 2ⁿ ≥ 10. Three bits give eight states, four give sixteen. Use four flip-flops and design the transition from 9 back to 0.
+Four bits give capacity for sixteen states. The next-state logic decides the actual period.
+A binary counter visits 0 through 11, then returns directly to 0. It advances at 24 kHz. What is the minimum number of flip-flops and the repetition rate of the complete sequence?
+Count both endpoints. Divide the clock by the number of visited states.
+4 and 2 kHz|Twelve states fit in four bits. One sequence takes 12 clocks, giving 24/12 = 2 thousand sequences per second.
+4 and 1.5 kHz|This divides by all 16 possible codes, including four the sequence skips.
+3 and 2 kHz|Three bits represent only eight distinct states, even with custom reset logic.
+12 and 2 kHz|A one-hot design could use twelve flip-flops. A binary counter needs fewer.
+#2.4|Track 8085 flags separately|Accumulator|Flag register
+On an 8085, A holds FFH. Execute ADI 01H. What happens to A, zero and carry?
+FFH + 01H = 100H. The accumulator stores the low eight bits, 00H. That sets Z, and the ninth bit sets CY. Both flags can be set at once.
+A later instruction can change one flag while preserving another. Check each instruction’s flag effects.
+On an 8085, A = FFH and CY = 0. Execute INR A followed by JZ TARGET. Which path is taken and what is CY?
+INR updates the zero flag. Check separately whether INR writes carry.
+Jump taken, CY = 0|Incrementing FFH wraps A to 00H, setting Z. JZ branches. INR leaves the previous carry unchanged.
+Jump taken, CY = 1|ADI 01H would set carry on this wrap. INR preserves it.
+No jump, CY = 0|JZ reads the zero flag, which is set by the eight-bit result 00H.
+No jump, CY = 1|This treats the ninth bit as part of A and also changes a flag that INR preserves.
+#2.5|Decode a memory address range|UART|SRAM
+In a byte-addressed 16-bit system, chip select is active exactly when A15…A13 = 101. What addresses reach the chip?
+The remaining 13 bits span 2¹³ = 8192 bytes. Set all low bits to zero for A000H, then all to one for BFFFH. The next chip starts at C000H.
+An inclusive end address equals start + size − 1. Adding the full size gives the next range.
+A 4 KiB byte-wide memory starts at 6000H in a fully decoded byte-addressed system. What is its last address?
+Convert the byte count to hexadecimal before computing the inclusive endpoint.
+6FFFH|4 KiB is 4096 bytes or 1000H. Offsets run from 0000H to 0FFFH, giving 6FFFH.
+7000H|This is the first address after the chip.
+63FFH|The interval through 63FFH contains only 0400H bytes, which is 1 KiB.
+7FFFH|This endpoint would span 2000H bytes, which is 8 KiB.
+#2.6|An interrupt can outlive its pulse|Interrupt mask|RST 7.5
+An enabled 8085 sees a valid rising pulse on RST 7.5 while that input is masked. The pulse ends before the mask is cleared. Can it still be serviced?
+RST 7.5 stores the rising edge in a latch. If nothing clears the latch and interrupts remain enabled, unmasking allows the pending request to be considered at an instruction boundary.
+RST 6.5 and 5.5 are level-sensitive. A pulse that ended before sampling does not leave the same stored request.
+On an 8085, RST 7.5 and RST 6.5 receive valid pulses while masked. Both lines return low. Both are then unmasked with interrupts enabled, no pending reset and no other requests. What remains pending?
+Distinguish a stored edge from a level that must still be asserted.
+Only RST 7.5|The rising edge sets the 7.5 latch. The low 6.5 input no longer requests service when the mask is cleared.
+Only RST 6.5|RST 6.5 is level-sensitive. It would need to remain high at sampling.
+Both requests|Masking prevents acceptance, but only the 7.5 input here stores the completed pulse.
+Neither request|This misses the edge latch on RST 7.5. Clearing a mask does not itself reset that latch.
+#3.1|Array capacity versus string length|sizeof s|Null terminator
+In C, char s[8] = "NEC". What do sizeof s and strlen(s) return in this block?
+The array owns eight bytes. N, E and C occupy the first three, followed by a zero byte. sizeof s gives 8. strlen stops at the first zero and returns 3.
+Inside a function declared with parameter char s[], the parameter is adjusted to a pointer. Its sizeof measures the pointer.
+A local C array is initialized as char a[] = "ABCD". Then a[1] = 0 executes. What are sizeof a and strlen(a), in that order?
+Sketch all bytes including the original terminator. Mark where a string scan stops now.
+5 and 1|The original initializer allocated A B C D and a terminator. Overwriting B with zero leaves five bytes allocated, with only A before the first zero.
+4 and 1|The initializer provides a fifth byte for the original terminator.
+5 and 4|The new zero at index 1 stops strlen before it reaches C or D.
+2 and 1|Only two bytes are needed for the shorter string, but assignment cannot resize an array.
+#3.2|Move the pointer or change the value?|p + 1|(*p)++
+For C array a = {3, 8, 12} of int and int *p = a, execute (*p)++ and then ++p in separate statements. What changed?
+The parentheses make (*p) the operand of the first increment, so a[0] becomes 4. The second increment moves p by one int. It now points to a[1], which still holds 8.
+In *p++ the postfix operator binds to p. In (*p)++ it binds to the stored integer.
+In C, int a[] = {2, 5, 9} and int *p = a. Execute int x = *++p, then int y = (*p)++, as separate statements. Find (x, y, *p).
+Track the index and the stored value in separate columns. Postfix increment yields the old value.
+(5, 5, 6)|First p moves to index 1 and reads 5 into x. The second statement copies 5 into y before increasing a[1] to 6. The pointer stays at index 1.
+(2, 5, 6)|The prefix increment moves p before the first dereference.
+(5, 6, 6)|A prefix increment of the pointed value would give y the new value. This increment is postfix.
+(5, 5, 9)|This would follow from *p++ in the second statement. Parentheses increment the object instead.
+#3.3|Count live objects by scope|static data member|Copy constructor
+A C++ class increments a shared counter on default construction and decrements it on destruction. Starting at zero, construct one local outside and two inside a nested block. What is the count just after the block?
+The outer object raises the count to 1. The two inner objects bring it to 3. Both destructors run at the closing brace in reverse construction order, leaving 1.
+An ordinary pointer or reference to an existing object creates no additional object of the class.
+In C++, X increments a static live count on both default and copy construction, and decrements it on destruction. Starting at zero, execute X a, then inside a nested block create X b = a and X& r = b. What is the peak count and the count after the block?
+Separate a new object initialized by copying from another name for that object.
+2 then 1|a and b each have their own lifetime. r aliases b. At block exit b is destroyed while a remains alive.
+3 then 1|This counts the reference r as a third X object.
+1 then 1|The copy initialization of b invokes a copy constructor and creates a distinct X.
+2 then 2|The local copy has automatic storage duration and its destructor runs at block exit.
+#3.4|Base and member construction order|Multiple inheritance|Multilevel inheritance
+D publicly derives from B and declares members x then y. Its constructor initializer list names y before x. In what order are the components initialized?
+The direct base B comes first. Members then follow their declaration order x, y. The constructor body runs last. On normal destruction the body of the destructor runs before y, x and B are destroyed.
+Reordering the initializer list cannot fix a dependency on a member declared later.
+A C++ class D has direct nonvirtual bases Left then Right, and members first then second in declaration order. After the D destructor body, which subobjects are destroyed first and last?
+Write the construction order, then read it backwards.
+second, Left|Construction proceeds Left, Right, first, second. Destruction reverses that sequence, so second is first out and Left is last.
+Left, second|These are the endpoints of construction order.
+Right, first|Members must complete destruction before the direct bases.
+first, Right|Both the member group and the base group are destroyed in reverse declaration order.
+#3.5|Separate virtual dispatch from default arguments|virtual|override
+B declares virtual f(int n = 2). D overrides it with f(int n = 5). Which argument reaches the override when a B reference to D calls f()?
+The compiler sees a B reference and supplies 2. Virtual dispatch then chooses D’s function body at runtime. D receives 2 even though its own declaration lists 5.
+The default argument comes from the visible declaration at the call site. Dispatch chooses the implementation.
+B has public virtual int f(int x = 3) returning x. D publicly overrides it with int f(int x = 7) returning 2*x. For D d and B& b = d, what do b.f() and d.f() return?
+For each call find the static type for the omitted argument and the dynamic type for the body.
+6 and 14|Both calls run D’s body. The B reference supplies 3, giving 2 × 3 = 6. The D object supplies 7, giving 14.
+14 and 14|This selects both defaults from the dynamic type. The call through b sees B’s declaration.
+3 and 14|The reference preserves virtual dispatch. The first call still executes D’s body.
+6 and 6|The call written through d uses the default in D’s own declaration.
+#3.6|Trace a half-open iterator range|Iterator|std::sort
+For vector v = {8, 5, 3, 1}, what changes after std::sort(v.begin()+1, v.end())?
+The starting iterator points to 5. The end iterator sits past 1. Sorting the included values 5, 3, 1 produces {8, 1, 3, 5}.
+The second iterator is excluded. Subtracting one from end excludes the last element as well.
+A C++ vector contains {9, 4, 2, 7, 1}. Execute std::sort(v.begin()+1, v.end()-1). What is the result?
+Mark the first included index and the first excluded index.
+{9, 2, 4, 7, 1}|The range covers indices 1, 2 and 3. Sort 4, 2, 7 into 2, 4, 7. Both endpoints of the original vector stay fixed.
+{9, 1, 2, 4, 7}|This includes the last value 1, as a call with v.end() would.
+{1, 2, 4, 7, 9}|Sorting the entire vector would move both outer values.
+{2, 4, 7, 9, 1}|This starts at index 0. The actual starting iterator skips 9.
+#4.1|Weight the instruction mix|Instruction register|Pipelining
+A processor spends 1 cycle on each arithmetic instruction and 4 on each load. A program executes 75 arithmetic instructions and 25 loads. Find average CPI.
+The arithmetic instructions cost 75 cycles and loads cost 100. Divide 175 cycles by 100 instructions to get 1.75 cycles per instruction.
+An unweighted average of the two costs assumes equal execution counts. Count dynamically executed instructions.
+A 2 GHz core runs 4 million instructions without overlap. Three quarters need 1 cycle each and the rest need 5 each. With no other stalls, how long does this take?
+Compute total cycles before dividing by cycles per second.
+4 ms|Three million fast instructions use 3 million cycles and one million slow ones use 5 million. Divide 8 million by 2 billion cycles/s to get 0.004 s.
+2 ms|This assumes every instruction takes a single cycle.
+6 ms|A simple mean of 1 and 5 gives 3 CPI, appropriate only for an equal mix.
+8 ms|This uses 8 million cycles at 1 GHz. The specified clock runs twice as fast.
+#4.2|Charge a miss penalty once|Direct mapped|LRU
+A cache lookup takes 2 ns and 5% of lookups miss. Each miss costs 60 ns extra. Find average access time.
+Every access costs 2 ns. In 100 accesses, five also cost 60 ns, so the mean is (200 + 300)/100 = 5 ns.
+A total miss time already includes the lookup. An extra penalty starts after it. Read which quantity is given.
+A cache hit takes 3 ns. A miss takes 43 ns in total, including lookup. With a 90% hit rate, what is the average access time?
+Use mutually exclusive paths or subtract the lookup to find the additional miss cost.
+7 ns|Across ten accesses on average, nine cost 3 ns and one costs 43 ns. Their mean is (27 + 43)/10 = 7 ns.
+7.3 ns|Adding 0.1 × 43 to the base 3 ns counts the lookup twice on misses.
+4.3 ns|This includes the time on the miss path but drops the nine hits.
+39 ns|This uses a 90% miss rate. The 90% describes hits.
+#4.3|Bound parallel speedup|Cache coherence|Barrier
+A task spends 20 s in serial work and 80 s in perfectly parallel work. How fast can four identical cores finish it?
+The serial 20 s remains. Four cores split 80 s into 20 s each. Total time is 40 s, giving speedup 100/40 = 2.5.
+Even unlimited cores cannot shorten the serial part. In this case the speedup ceiling is 100/20 = 5.
+A 120 s job contains 30 s of inherently serial work. With six identical processors, perfect division of the rest and zero overhead, what speedup results?
+Separate serial and parallel seconds before taking the ratio of old to new time.
+2.67×|The parallel work takes (120 − 30)/6 = 15 s. The new time is 45 s, so speedup is 120/45 ≈ 2.67.
+6×|This divides even the serial part among the processors.
+4×|This is the limit as the processor count tends to infinity. Six processors still need time for parallel work.
+8×|This divides 120 by 15 and drops all 30 serial seconds from the new runtime.
+#4.4|Size an embedded energy budget|Microcontroller|Mobile design
+A sensor draws 20 mA for 1 second and 2 mA for 9 seconds in each cycle. Find average current.
+Charge per cycle is 20 × 1 + 2 × 9 = 38 mA·s. Spread it over 10 s to get 3.8 mA. The result should be nearer the sleep current.
+Battery capacity in mAh divided by average current in mA gives an ideal time in hours. Include the idle draw.
+A controller draws 50 mA for 2 seconds and 5 mA for 8 seconds each cycle. Estimate ideal life from a 1,400 mAh battery at the same voltage.
+Weight each current by its share of the cycle, then divide capacity by the mean current.
+100 h|The mean is (50 × 2 + 5 × 8)/10 = 14 mA. At 14 mA the ideal usable time is 1,400/14 = 100 hours.
+140 h|This ignores the 5 mA sleep current and uses an average of 10 mA.
+28 h|This assumes continuous operation at the active current.
+280 h|This assumes the controller remains asleep for the entire discharge.
+#4.5|Trace priority inversion|Rate monotonic|Priority inheritance
+Low-priority L holds a mutex. High-priority H blocks on it, then medium-priority M becomes ready. On a preemptive single core without inheritance, who runs?
+H is blocked and cannot compete for CPU time. M outranks the ready lock holder L. M runs and delays the release that H needs. With priority inheritance L temporarily inherits H’s priority.
+Inheritance gives the lock holder a chance to finish the critical section. It never transfers ownership of a locked mutex.
+On one core, L owns a mutex and has 2 ms of CPU work left before releasing it. H blocks on that mutex as M becomes ready for 8 ms. H outranks M and M outranks L. With priority inheritance and no overhead, how long until H can acquire it?
+Identify who can release the mutex and what its effective priority becomes.
+2 ms|L inherits H’s priority and runs ahead of M. It releases after its remaining 2 ms. H can then acquire the mutex.
+10 ms|Without inheritance M could run for 8 ms before L completes its 2 ms.
+0 ms|H cannot enter the protected region until L releases the mutex.
+8 ms|The length of M’s work is irrelevant while the boosted lock holder outranks it.
+#4.6|Separate signal and variable updates|signal|Clocked register
+Inside a rising-edge VHDL process, q <= d is followed by r <= q. Before the edge d = 1 and q = 0. What do q and r hold after updates settle?
+The first assignment schedules q to become 1. The second reads the current q, still 0, so r receives 0. These two statements model a pair of registers.
+A process variable assigned with := changes immediately. Signals assigned with <= update later in the simulation cycle.
+A clocked VHDL process executes v := d, then q <= v, then r <= q. v is a variable and q and r are signals. Before the edge d = 0, v = 1, q = 1. After updates settle, what are (q, r)?
+Walk the statements in order. Keep pending signal values separate from current values.
+(0, 1)|v takes 0 immediately. q schedules that 0. The old q is still 1 when read for r, so r schedules 1.
+(0, 0)|This makes the scheduled q change visible too early to the last statement.
+(1, 1)|This delays the variable update as if v were a signal.
+(1, 0)|This preserves the old variable value for q while incorrectly passing d straight through to r.
+#5.1|Separate serialization from travel time|Router|Data link
+One 1,000-byte frame travels over a 2 Mbit/s link with 3 ms propagation delay. When does its last bit arrive, measured from the start of transmission?
+Convert 1,000 bytes to 8,000 bits. Pushing them onto the link takes 8,000/2,000,000 = 4 ms. The last bit then travels for 3 ms, giving 7 ms total.
+A faster transmitter reduces serialization time. Propagation still depends on distance and signal speed.
+One 1,500-byte packet crosses two identical 6 Mbit/s links through a store-and-forward router. Each link adds 1 ms propagation. Ignore headers, processing and queues. When does the last bit arrive?
+Draw the complete reception time at the router before starting the next transmission.
+6 ms|Each link needs 12,000/6,000,000 = 2 ms to transmit and 1 ms for propagation. The router waits for the full packet, so the two 3 ms intervals add.
+4 ms|This counts two transmissions but leaves out both propagation delays.
+3 ms|This is arrival at the router. A second full hop remains.
+2.5 ms|This treats 1,500 bytes as 1,500 bits. Multiplying by eight changes both transmission intervals.
+#5.2|Follow a gap in the receive window|CRC|Stop-and-wait
+A Go-Back-N receiver accepts frame 0, loses frame 1, then receives frames 2 and 3. Which frames can the receiver deliver immediately in order?
+Only frame 0 reaches the application. The receiver expects 1 and discards the out-of-order frames. When the timer for 1 expires, the sender retransmits the outstanding sequence from 1.
+Selective Repeat can buffer correctly received frames beyond a gap. Buffering and in-order delivery are separate events.
+A Selective Repeat link sends frames 0 through 3. Only frame 1 is lost. The receiver buffers later frames and the ACKs for 0, 2 and 3 reach the sender before any timeout. Which frames need retransmission?
+Track individual acknowledgements at the sender, then identify the missing frame.
+1 only|The ACKs confirm that 2 and 3 are safe at the receiver. Sending 1 again fills the gap and enables ordered delivery.
+1, 2 and 3|This is the typical Go-Back-N response to the missing 1.
+0 through 3|The sender already has an ACK for 0. Restarting the whole window wastes that progress.
+None|An ACK for frame 3 here confirms just that frame. Frame 1 still needs recovery.
+#5.3|Size a subnet from the host count|ARP|OSPF
+A conventional IPv4 LAN needs 50 usable host addresses. What is the smallest block that fits?
+Five host bits yield 32 total addresses, too few. Six yield 64, with 62 usable after reserving network and broadcast. The prefix is 32 − 6 = /26. Last-octet boundaries are multiples of 64.
+Count the two reserved addresses before choosing a power of two. This exercise uses an ordinary multi-access LAN.
+Inside 192.168.8.0/24, assign the smallest conventional subnet supporting 30 hosts that contains 192.168.8.77. Which prefix and broadcast address apply?
+Find the host bit count, then locate 77 between consecutive block boundaries.
+/27 and 192.168.8.95|Five host bits yield 32 addresses and 30 usable. The block containing 77 starts at 64. The next begins at 96, so broadcast is 95.
+/27 and 192.168.8.96|96 is the first address of the following block.
+/28 and 192.168.8.79|A /28 contains 16 addresses and supplies just 14 usable hosts.
+/26 and 192.168.8.127|This covers 77 and offers enough addresses, but it consumes twice the required space.
+#5.4|Which TCP window limits the sender?|Receive window|Congestion window
+The congestion window is 12 KiB, the receiver advertises 8 KiB and 5 KiB are outstanding. How much new data can be sent immediately?
+The smaller window sets the bound, 8 KiB. Existing unacknowledged data occupies 5 KiB, leaving 3 KiB for new data. Assume no other limits.
+Both constraints must hold simultaneously. Adding the windows overstates the allowed flight size.
+A TCP sender has cwnd = 10 KiB, rwnd = 16 KiB and 6 KiB unacknowledged. With 2 KiB of payload per full segment and no other limits, how many more full segments can it send now?
+Calculate free window space in bytes before converting to segments.
+2|The congestion window limits flight size to 10 KiB. Subtract 6 KiB to get 4 KiB free, which holds two 2 KiB segments.
+5|This fills the entire congestion window again without counting the outstanding bytes.
+4|This is the number of free KiB. Each full segment takes two.
+8|This uses only the advertised window and assumes no outstanding data.
+#5.5|Read a DNS cache clock|DNS|connect
+A resolver caches an IPv4 address at 09:00 with TTL 300 seconds. The authoritative address changes at 09:02. Assuming no eviction, refresh or stale serving, what happens at 09:04?
+The cached record is 240 seconds old and has 60 seconds left. The resolver can return the old address until 09:05. A lookup after expiry needs fresh information.
+A normal cache hit spends the remaining TTL. It does not restart the original lifetime.
+A resolver caches an A record at 10:00:00 for 180 seconds. It gets a cache hit at 10:02:00. At 10:03:10, what is the record’s status with no refresh, eviction or stale serving?
+Use elapsed time since the original response. A read leaves the expiry time unchanged.
+Expired 10 seconds ago|Expiry was 10:03:00. By 10:03:10 the original entry is 190 seconds old and a fresh lookup is needed.
+110 seconds remaining|This restarts the timer at the second query, which was only a cache hit.
+60 seconds remaining|This was true at 10:02:00. Another 70 seconds have passed.
+Valid until an address change|TTL expiry can require revalidation even if the authoritative value stays unchanged.
+#5.6|Separate identity from permission|Authentication|Authorization
+A student signs in successfully. The grade portal then refuses to let that student edit marks. Which two decisions just occurred?
+The portal authenticated the student’s identity. It then checked authorization for a specific action and denied it because the role lacks edit access. A successful login and a denied action are consistent.
+A protected connection safeguards traffic in transit. The application still needs a permission check for each protected operation.
+A hospital allows nurses to read only the records of assigned patients. A signed-in nurse changes wards. Which check most directly enforces that rule on the next record request?
+Identify the resource, requested action and current relationship between the user and the resource.
+Check the current assignment before allowing the read|The rule depends on this nurse and this patient at request time. A resource-level authorization check can account for the ward change.
+Ask for the same password again|A second identity check alone establishes nothing about current patient assignments.
+Require an encrypted connection|Transport protection safeguards data on the link. The server must still decide who can read it.
+Log each record view after delivery|An audit log helps investigate access after the fact. The rule requires a decision before disclosure.
+#6.1|Find a distinguishing suffix|DFA|Distinguishing suffix
+A DFA has two nonaccepting states P and Q. On a, P moves to accepting F while Q moves to nonaccepting R. Can P and Q merge?
+The empty suffix rejects from both. The one-letter suffix a accepts from P and rejects from Q. This single witness proves different future behaviour, so the states must remain distinct.
+Moving to different state names alone proves little. Compare acceptance after the same entire suffix.
+P and Q both reject. On a they go to rejecting R and S respectively. On b both loop to themselves. From R, b reaches an accepting state. From S, b reaches a rejecting state. Which listed suffix distinguishes P from Q?
+Trace the same suffix starting once at P and once at Q. Compare only the final acceptance.
+ab|From P the path goes through R to acceptance. From Q it goes through S to rejection. One distinguishing suffix prevents a merge.
+a|R and S both reject after this single symbol despite their different names.
+b|Both starting states loop and remain rejecting.
+ba|The initial b leaves P and Q unchanged. The final a reaches R and S, both rejecting.
+#6.2|Read a grammar from the outside in|Pushdown automaton|Top-down parsing
+For S → aSb or ε, derive aabb. What stays fixed after each recursive expansion?
+Start with S, then aSb, then aaSbb. Replacing S by ε gives aabb. Each recursive step adds one a on the left and one b on the right. All a symbols precede all b symbols.
+Matching counts alone are insufficient. The word abab has equal counts and the wrong order.
+A grammar has only S → 0S11 or ε. Which word can it generate?
+Each recursion adds a fixed prefix and a fixed suffix. Track both the count and the order.
+001111|Two recursive steps give 00S1111. The empty production removes S and leaves two zeros followed by four ones.
+0011|Two zeros require two recursive steps, each appending two ones.
+011011|The counts fit, but a zero cannot appear after the first terminal one in a completed word.
+0001111|Three zeros require six ones. This word supplies only four.
+#6.3|Deciding versus recognizing|Recognizer|Decider
+A machine accepts every member of L and may run forever on nonmembers. Why does swapping accept and reject fail to recognize the complement in general?
+A looping computation never reaches either exit. Swapping labels leaves that loop unchanged. A decider halts on every input, so exchanging its two outcomes does decide the complement.
+An elapsed time limit cannot distinguish an infinite loop from a computation that finishes one step later.
+There is a recognizer for L and another for its complement. Each accepts its own members and may loop otherwise. How can a machine decide L on every input?
+Exactly one recognizer must eventually accept. Give both a chance to take steps.
+Alternate one step of each until one accepts|Every input belongs to exactly one side. Its recognizer eventually accepts. Accept for the first machine and reject for the complement machine.
+Run the L recognizer to completion first|On a nonmember it may never return control to the second machine.
+Reject if neither accepts in 1,000 steps|A valid member can need more than 1,000 steps. No such time bound is given.
+Wait until both machines accept|The languages are disjoint, so simultaneous acceptance cannot occur.
+#6.4|Include row padding in a bitmap|Frame buffer|Raster scan
+A 3-pixel-wide image stores 24 bits per pixel. Each row is padded to a multiple of 4 bytes. How many bytes do two rows take?
+Each pixel takes 3 bytes. A row uses 9 data bytes, rounded up to 12. The two stored rows occupy 24 bytes including 6 padding bytes.
+Align each row separately. Rounding the whole image once can give a smaller and incorrect result.
+A bitmap is 5 pixels wide and 3 rows high, with 24 bits per pixel. Each row starts on a 4-byte boundary and includes trailing padding, including the last row. Excluding headers, how many bytes are stored?
+Convert pixel width to bytes and round the row stride up to a multiple of four.
+48 bytes|Five pixels take 15 bytes. Add one padding byte per row to get a stride of 16. Three rows take 3 × 16 = 48 bytes.
+45 bytes|This counts the pixel bytes alone and ignores row padding.
+60 bytes|This expands every pixel to 4 bytes. Alignment applies to rows here.
+16 bytes|This is the padded stride for one row of the three.
+#6.5|Transform a point about a pivot|Translation|Rotation
+Rotate (4, 2) by 90° counterclockwise about (1, 1) in Cartesian coordinates. Where does it land?
+Move the pivot to the origin by subtraction, giving (3, 1). Rotate with (x, y) → (−y, x) to get (−1, 3). Add the pivot back, yielding (0, 4).
+Rotation preserves distance from the pivot. Check squared distance before and after to catch a missing translation.
+In Cartesian coordinates with y upward, rotate (6, 4) by 90° counterclockwise around (2, 2). What is the final point?
+Translate to pivot-relative coordinates, rotate, then return to the original frame.
+(0, 6)|The relative vector is (4, 2). A counterclockwise quarter turn gives (−2, 4). Adding (2, 2) gives (0, 6).
+(−4, 6)|This rotates the original point about the origin instead of the specified pivot.
+(−2, 4)|This is the rotated displacement before translating back.
+(4, −2)|A clockwise quarter turn gives (2, −4) relative to the pivot, producing this result.
+#6.6|Use homogeneous coordinates|Perspective|Z-axis rotation
+A point is represented in 3D homogeneous coordinates by (6, 4, 8, 2). What is its Cartesian position?
+Divide each spatial coordinate by the nonzero last component. This gives (3, 2, 4). Multiplying all four components by the same nonzero scalar represents the same point.
+A direction vector has w = 0. A translation contributes t times w and leaves such a vector unchanged.
+A 3D translation by (3, −1, 2) acts on the homogeneous point (4, 6, 2, 2). What are the resulting Cartesian coordinates?
+Normalize to w = 1 before translating, or multiply the translation by w before normalizing.
+(5, 2, 3)|The original Cartesian point is (2, 3, 1). Add the translation componentwise to get (5, 2, 3).
+(7, 5, 4)|This treats the initial three coordinates as Cartesian despite w = 2.
+(3.5, 2.5, 2)|This adds the translation once to the unnormalized coordinates and only then divides by two.
+(2, 3, 1)|This normalizes correctly but leaves out the translation. A point with nonzero w moves.
+#7.1|Rebuild a tree from traversals|Preorder|Postorder
+A binary tree with distinct keys has preorder A B D C and inorder D B A C. Find its postorder.
+Preorder puts A at the root. Split the inorder sequence at A into D B and C. The left subtree has B at its root and D on its left. Finish each subtree before its root to get D B C A.
+Inorder determines the sizes of the left and right subtrees. Dividing the remaining preorder into equal halves can misplace a node.
+A binary tree has distinct keys, preorder M G A J T and inorder A G J M T. Which sequence is its postorder?
+Find the root from preorder. Use its inorder position to partition the remaining keys.
+A J G T M|M is the root. Its left subtree has root G with children A and J. Visit A, J, G, then the right leaf T, then M.
+A G J T M|The left subtree has been copied in inorder. G must follow both children in postorder.
+T A J G M|This visits the right subtree before the left one.
+M G A J T|This visits each root before its descendants and reproduces the preorder.
+#7.2|Count comparisons by shrinking the range|Binary search|Dijkstra
+A sorted array has indices 0 through 6. Binary search for the first element uses the lower middle index each time. Which indices are probed?
+Start with floor((0 + 6)/2) = 3. The target is smaller, so the upper bound becomes 2. Probe 1, then 0. Three probes suffice.
+After a mismatch discard the midpoint too. Keeping it in a one-element range can prevent termination.
+Binary search looks for 13 in [2, 4, 6, 8, 10, 12, 14, 16] with inclusive bounds and the lower middle index. Which values are probed before failure?
+After each comparison replace one bound with mid + 1 or mid − 1.
+8, 12, 14|Indices 3, 5 and 6 give 8, 12 and 14. The lower bound remains 6 and the upper bound drops to 5. The range is empty.
+10, 14, 12|The first probe uses the upper middle index 4. The stated rule starts at index 3.
+8, 12, 16, 14|The last two-element range starts at index 6, so its lower middle is 14.
+8, 12|There are two candidates left after probing 12. One more probe is required.
+#7.3|Count rows after a left join|Foreign key|INNER JOIN
+Two students have IDs 1 and 2. Student 1 has two attempts and student 2 has none. A LEFT JOIN from students to attempts on student ID produces how many rows?
+Student 1 contributes two matches. Student 2 contributes one row padded with NULLs. COUNT(*) is 3, while COUNT(attempt.id) is 2 when actual attempt IDs are non-null.
+COUNT(column) skips NULLs. A filter on the joined table in WHERE may also discard the padded row.
+Three orders have 2, 0 and 3 matching lines. Every actual line has a non-null ID. After Orders LEFT JOIN Lines on order ID, with no filters or grouping, what are COUNT(*) and COUNT(Lines.id)?
+Give every unmatched order a placeholder row before counting non-null IDs.
+6 and 5|The orders contribute 2 + 1 + 3 rows. One row has a null line ID, leaving five non-null values.
+5 and 5|This drops the unmatched order as an inner join would.
+6 and 6|The placeholder row counts for the star but supplies no line ID.
+3 and 5|Three is the number of distinct orders. The join repeats an order for each match.
+#7.4|Recognize the lost update|Isolation|Lost update
+A balance is 100. T1 reads 100 and plans to add 10. T2 reads 100 and plans to subtract 20. T1 writes 110, then T2 writes 80. What went wrong?
+Both computed from the same old value. A serial execution would finish at 90, but the final write replaces the effect of T1. This is a lost update.
+A dirty read requires a read of someone else’s uncommitted write. Both reads here happened before either write.
+Stock starts at 40. T1 and T2 each read 40. T1 writes 37 and commits. T2 then writes 35 from its earlier read and commits. Which anomaly and final value result?
+Compare the last stored value with the result of subtracting both quantities in sequence.
+Lost update, 35|The last write stores 40 − 5 = 35. The earlier deduction of 3 disappears. A serial result would be 32.
+Lost update, 32|32 would preserve both deductions. T2 never read the updated value 37.
+Dirty read, 35|Neither transaction read an uncommitted value. Both read the original 40.
+Phantom read, 37|A phantom concerns rows entering or leaving a repeated predicate query. Here a later write overwrites 37.
+#7.5|Distinguish response from waiting|Ready|Round robin
+A job arrives at 1 ms, runs from 3 to 5 and from 8 to 10, then completes. It never blocks for I/O. Find response and total waiting time.
+The first service starts at 3, so response is 3 − 1 = 2 ms. Waiting includes 1 to 3 and 5 to 8, giving 5 ms. Check with turnaround 9 minus CPU time 4.
+Preemption creates extra waiting after the first response. Turnaround also includes time spent executing.
+A process arrives at 2 ms, runs from 5 to 7 and 10 to 14, then finishes. There is no I/O. What are its response and total waiting times respectively?
+Measure response up to first service. Sum every ready interval for waiting.
+3 ms and 6 ms|Response is 5 − 2 = 3 ms. The process also waits from 7 to 10, giving 3 + 3 = 6 ms in total.
+3 ms and 3 ms|This omits the second wait while the process is preempted.
+5 ms and 6 ms|The first service begins at time 5, but the process only arrived at time 2.
+3 ms and 12 ms|12 ms is turnaround, which includes six milliseconds of execution.
+#7.6|Split a virtual address|TLB|Page fault
+With 1 KiB pages, virtual byte address 2500 maps through page 2 to frame 7. What physical byte address results?
+Divide 2500 by 1024. The quotient is 2 and the remainder is 452. Replace page 2 with frame 7 and keep the offset. Physical address = 7 × 1024 + 452 = 7620.
+Translation changes the page number. The position inside that page must stay fixed.
+With 4 KiB pages, virtual byte address 9000 lies in a page mapped to physical frame 5. Frames start at 0. Find the physical byte address.
+Compute the remainder after dividing by 4096. Add that remainder to the frame base.
+21,288|9000 = 2 × 4096 + 808. Frame 5 begins at 20,480. Add 808 to get 21,288.
+20,480|This is the start of the frame. The byte is 808 positions farther in.
+29,480|Adding the entire virtual address to the frame base keeps the virtual page number as well.
+17,192|This uses frame 4. With zero-based numbering the specified frame 5 begins at five page lengths.
+#8.1|Choose a life cycle from the uncertainty|Prototyping|Validation
+A client can name the core workflows but cannot decide how a specialist dashboard should behave until staff try it. What should be tested first?
+Build a small interactive prototype and observe staff completing real tasks. Turn the observations into acceptance criteria. This tests the uncertain interaction before investing in production code.
+A prototype establishes what users need. A production increment must also meet release-quality constraints.
+A hospital needs a first production release for registration this month, then billing next month. Each delivered part must operate independently and satisfy acceptance tests. Which approach best matches this request?
+Look for the requirement that usable functionality reaches production in stages.
+Incremental delivery|Each release adds an accepted, usable slice of the system. Registration creates value before billing is ready.
+Throwaway prototyping|A disposable model helps clarify requirements but does not itself deliver the required production service.
+Single final delivery|Waiting for all functions would miss the earlier registration deadline.
+Big-bang integration|Combining all modules at once postpones the integration feedback needed for independently usable releases.
+#8.2|Distinguish coupling and cohesion|High cohesion|Low coupling
+A report module calculates totals, formats invoices and operates a door lock. Separately, two modules read each other’s private storage layouts. Diagnose each smell.
+The report module combines unrelated reasons to change, giving low cohesion. The shared storage knowledge makes changes propagate across modules, giving high coupling.
+Cohesion concerns responsibilities inside a module. Coupling concerns dependencies across a boundary. They can vary independently.
+A tax module performs only closely related tax calculations. It directly reads the private memory layout of a billing object and must change whenever that layout changes. How would you classify it?
+Judge focus within the tax module separately from its reliance on billing internals.
+High cohesion, high coupling|Its tasks serve one purpose, so cohesion is high. Reliance on billing representation creates strong coupling across the boundary.
+High cohesion, low coupling|A narrow purpose helps cohesion. Direct access to another module’s internals still binds the modules tightly.
+Low cohesion, high coupling|The dependency is strong, but all the stated work belongs to one coherent responsibility.
+Low cohesion, low coupling|This would describe scattered responsibilities and few dependencies. Both clues point the other way.
+#8.3|Statements can pass while a branch is missed|Acceptance testing|Branch coverage
+A routine sets y = 0, executes y = 1 only if x > 0, then returns y. Does one test with x = 1 cover all statements and both branch outcomes?
+It executes the initialization, decision, assignment and return. Statement coverage is complete. Only the true outcome has run, giving 1 of 2 outcomes. Add x = 0 for the false path.
+A missing else still leaves a false outcome. Count decision outcomes even when a path contains no extra statement.
+A routine has two independent sequential decisions, if x > 0 then A and if y > 0 then B. Tests use (1, 1) and (−1, −1). What fraction of decision outcomes and feasible paths is covered?
+Count true and false separately for each decision, then list the four possible outcome pairs.
+100% of outcomes, 50% of paths|Both decisions see true and false, covering four of four outcomes. Only TT and FF run. TF and FT are feasible and untested.
+100% of outcomes, 100% of paths|The two mixed paths remain absent even though all outcomes occur individually.
+50% of outcomes, 50% of paths|Each test exercises two decision outcomes, so together they exercise all four.
+50% of outcomes, 100% of paths|Covering every path would necessarily include every feasible outcome. The mixed paths are missing.
+#8.4|Read the direction of a use-case arrow|Include relationship|Extend relationship
+Every checkout invokes a reusable Calculate total step. A separate Apply coupon action may augment a complete checkout when the customer has a coupon. Which arrows connect them?
+Checkout points to Calculate total with «include» because the step is required. Apply coupon points to Checkout with «extend» because the base can complete alone at the named extension point.
+Start at the use case doing the including or extending. The two relationships place the common base at opposite ends.
+Every Submit application must invoke Verify identity. Optional Add supporting note can augment an otherwise complete submission at an extension point. Which arrow is correct?
+Decide whether the step is required or conditional, then locate the source of the arrow.
+Submit application «include» → Verify identity|The submitting use case always performs the shared verification, so the include dependency points to verification.
+Verify identity «include» → Submit application|This reverses the dependency and would require a submission during verification.
+Submit application «extend» → Add supporting note|The conditional addition should point toward the independently complete submission.
+Add supporting note «include» → Submit application|This makes full submission a required subtask of writing a note. The note instead extends submission.
+#8.5|Choose who receives a change|Strategy|Observer
+A score model must refresh a chart and a progress badge whenever a result changes. More views may subscribe later. What collaboration fits?
+The model publishes a change to registered observers. Each view decides how to redraw. A new subscriber can join without the model naming each concrete view.
+A Strategy selects one way to perform an operation. Observer delivers an event to interested dependents.
+A route planner can switch between shortest distance, lowest toll and fastest time at runtime. Each computes one route through the same interface. Which design pattern addresses the changing calculation?
+Ask whether clients need a notification or the caller needs one interchangeable algorithm.
+Strategy|Each cost policy implements the same operation. The planner delegates to the chosen policy and receives one route.
+Observer|Observers react to events. Subscribing several listeners would not select the requested optimization rule.
+Singleton|Restricting the number of planner objects does not encapsulate alternative cost functions.
+Adapter|An adapter reconciles incompatible interfaces. These policies already share an interface.
+#8.6|Translate a sequence message into a method|Receiver method|Return type
+A sequence diagram sends reserve(date) from Screen to Calendar and returns a Booking. Which class owns the operation and what does it return?
+Calendar receives the call, so its public operation accepts a Date parameter and returns a Booking. Screen needs a reference to a Calendar so it can make the call.
+The lifeline that initiates a message and the object responsible for handling it have different roles.
+Checkout sends charge(amount, token) to Gateway and receives a Receipt. Under a direct synchronous mapping, which method belongs in the design?
+Read the arrowhead for the receiver. Use the reply to determine the result type.
+Gateway.charge(Money, Token) → Receipt|Gateway receives both arguments and sends a receipt back to the caller. Its method signature describes that contract.
+Checkout.charge(Money, Token) → Receipt|Checkout sends the message. Placing the operation there reverses the stated direction.
+Gateway.charge(Receipt) → Money|This makes the reply an argument and turns an input into the return value.
+Gateway.charge(Money) → Token|This drops a required argument and returns the token instead of the specified receipt.
+#9.1|Choose by expected utility|Utility based|Acting rationally
+A robot can earn a guaranteed utility of 6 or try a shortcut that yields 10 with probability 0.7 and −10 otherwise. Which action maximizes expected utility?
+The shortcut averages 0.7 × 10 + 0.3 × (−10) = 4. The safe route gives 6, so it wins. The payoff in the failure case changes the decision.
+The most likely outcome can look attractive even when the weighted average is poor. Include every outcome once.
+A utility-maximizing agent chooses between A, worth 5 for sure, and B, worth 12 with probability 0.6 and −2 otherwise. Which action and expected utility are optimal?
+The two probabilities must sum to one. Keep the negative sign on the bad outcome.
+B with 6.4|B gives 0.6 × 12 + 0.4 × (−2) = 7.2 − 0.8 = 6.4. This is larger than A’s guaranteed 5.
+A with 5|A has a certain outcome, but its expected utility is lower than B’s.
+B with 7.2|This includes only the contribution of the good outcome.
+B with 8|This adds the magnitude of the loss as though it were a reward.
+#9.2|Test a heuristic against an edge|Greedy best first|A*
+An edge U → V costs 3. The heuristic gives h(U) = 8 and h(V) = 4. Does it satisfy consistency on this edge?
+Consistency requires h(U) ≤ cost(U,V) + h(V). Here 8 > 3 + 4, so the estimate drops by more than the edge cost. The edge violates consistency.
+Admissibility compares each estimate with the true remaining cost. A local consistency failure alone does not prove overestimation.
+A directed graph has only S → A costing 2 and A → G costing 5. G is the goal. Let h(S) = 6, h(A) = 3 and h(G) = 0. Which description fits?
+Compute true remaining costs first. Then check the inequality on each edge separately.
+Admissible and inconsistent|True costs are 7, 5 and 0, so no estimate is too high. But 6 > 2 + 3 on S → A, which violates consistency.
+Admissible and consistent|The estimates are valid lower bounds, but the first edge drops by 3 at cost 2.
+Inadmissible and inconsistent|The local inequality fails, but 6 remains below the true cost 7 from S.
+Inadmissible and consistent|Both claims fail. The true remaining costs bound all estimates, while the first edge breaks consistency.
+#9.3|Negate a quantified claim|First-order logic|∃x (S(x) ∧ ¬P(x))
+What is the logical negation of “Every submitted form is signed”?
+A single unsigned submitted form disproves the claim. In symbols, negate ∀x (Submitted(x) → Signed(x)) to get ∃x (Submitted(x) ∧ ¬Signed(x)).
+“No submitted form is signed” goes too far. A mixture of signed and unsigned submissions already defeats the original claim.
+For a nonempty set of students and a nonempty set of tests, negate “Every student passed at least one test.”
+Move the negation inward, switching each universal quantifier with an existential one and vice versa.
+Some student passed no tests|The original form is ∀s ∃t Pass(s,t). Its negation is ∃s ∀t ¬Pass(s,t). One student with no pass is a counterexample.
+No student passed any test|This would require failure for every student. One student with no pass is enough.
+Some student failed at least one test|That student might still have passed another test, satisfying the original claim.
+There is one test that everyone failed|Everyone could fail the same test and pass a different one. This statement changes the quantifier order.
+#9.4|Work backwards from a goal|Knowledge base|Inference engine
+Facts are B and C. The rules are A → Goal and B ∧ C → A. How can backward chaining prove Goal?
+Find a rule whose conclusion matches Goal. This creates subgoal A. The rule for A requires both B and C. Both are facts, so A succeeds and Goal follows.
+A rule with two premises needs both. Two separate rules with the same conclusion provide alternative proof paths.
+Facts are P and R. Rules are P ∧ Q → S, R → S and S → T. There is no rule for Q. What follows when a complete backward-chaining search tries to prove T?
+If one proof of a subgoal fails, check other rules with that same conclusion.
+T succeeds via R → S → T|T needs S. The first rule for S lacks Q, but the alternative requires only R. That fact supplies S and hence T.
+T fails because Q is missing|Only one route to S requires Q. A complete search considers the other route.
+T succeeds from P alone|The rule using P has a conjunction. It also needs evidence for Q.
+T fails because S is absent from the initial facts|A subgoal can be proved by a rule. It need not be supplied as a starting fact.
+#9.5|Choose the correct denominator|Supervised learning|Naive Bayes
+A detector raises 20 alarms. Fifteen are real defects. Inspectors find a further 10 defects that caused no alarm. Find precision and recall.
+Precision asks how many alarms were right, so divide 15 by 20 to get 75%. Recall asks how many real defects were found, so divide 15 by 25 to get 60%.
+The numerator is the same. Label the denominator as predicted positives or actual positives before dividing.
+A classifier flags 50 items, of which 40 are defective. It misses 40 other defective items. Which pair gives precision and recall respectively?
+Draw the true positives, false positives and false negatives before forming either ratio.
+80% and 50%|Precision = 40/50 = 80%. There are 40 + 40 = 80 actual positives, so recall = 40/80 = 50%.
+50% and 80%|These values reverse the denominators used for precision and recall.
+80% and 80%|The second denominator must include the missed defects. Fifty counts predictions only.
+20% and 50%|Ten of fifty alarms were false. That 20% is the fraction of alarms that were wrong.
+#9.6|Apply the activation after the bias|ReLU|Feedforward multilayer perceptron
+A unit has inputs (2, 3), weights (1, −2) and bias 1. Find its output with ReLU activation.
+First calculate the weighted sum 2 − 6 = −4. Add the bias to obtain −3. ReLU keeps the larger of zero and this total, so the output is 0.
+Keep negative contributions until the sum is complete. Applying ReLU to each product separately changes the network.
+A hidden layer has pre-activations −2 and 3. Both units use ReLU. The output is linear with weights 4 and −1 respectively and bias 2. Find the output.
+Apply the hidden activation to each unit, then compute the linear output with its bias.
+−1|ReLU gives (0, 3). The output equals 4 × 0 − 1 × 3 + 2 = −1. A linear output can be negative.
+0|This also applies ReLU to the output, although the final layer is linear.
+−9|Keeping −2 as the first hidden value skips its ReLU. That adds an erroneous −8.
+−3|This is the weighted sum before adding the output bias of 2.
+#10.1|Recognize the projection convention|First-angle projection|Third-angle projection
+A drawing places the top view beneath the front view and the right-side view to its left. Which orthographic convention is in use?
+In first-angle projection the object is between the viewer and the plane. Unfolding the planes places these views on opposite sides from their viewing directions. Both placements match first angle.
+In third-angle projection the top view appears above the front view and the right view appears to its right. Check the drawing symbol if supplied.
+A drawing explicitly uses first-angle projection. Where should the left-side view and bottom view sit relative to the front view?
+Place each view using the first-angle unfolding convention. Handle horizontal and vertical directions separately.
+Right and above|The left-side view appears on the right. Looking from below gives the view placed above the front elevation.
+Left and below|Both placements follow third-angle conventions.
+Right and below|The side view is correct, but a bottom view belongs above the front in first angle.
+Left and above|The vertical placement is correct, but the left-side view belongs on the right.
+#10.2|Compare costs at the same date|NPV|MARR
+A machine costs Rs 10,000 now and returns Rs 6,000 at the end of each of the next two years. Find NPV at 10% with no other cash flows.
+Move each receipt to year zero. Year 1 contributes 6,000/1.1 and year 2 contributes 6,000/1.21. Their sum is about Rs 10,413.22. Subtract the cost to get NPV ≈ Rs 413.22.
+The first receipt is available a year earlier. Discounting both for two years undervalues it.
+An investment costs Rs 20,000 now and returns Rs 11,000 after one year and Rs 12,100 after two years. With annual compounding at 10% and no other flows, what is the NPV?
+Draw three dated cash flows. Discount only future receipts.
+Rs 0|The two present values are 11,000/1.10 = 10,000 and 12,100/1.21 = 10,000. They exactly cover the initial cost at the required rate.
+Rs 3,100|This is the undiscounted surplus, treating both receipts as immediate cash.
+Rs 1,000|This discounts both receipts for only one year. The second receipt needs two years of discounting.
+Rs 20,000|This gives the present value of the receipts before subtracting the purchase cost.
+#10.3|Check the resource assumption|Critical path method|Resource levelling
+Two independent activities need 4 days and 6 days. A 2-day inspection follows both. Compare completion time with two crews and with one crew. Each activity uses one whole crew.
+Two crews can finish both activities by day 6, then inspect for 2 days, finishing at day 8. One crew must work for 4 + 6 days before inspection, finishing at day 12.
+A precedence diagram shows what may overlap. Real overlap also requires available resources.
+Activities B and C both follow a 2-day setup. B takes 3 days and C takes 5. Both require the same single machine continuously. A 1-day handover follows both. What is the earliest finish from time zero?
+Decide whether the machine permits parallel execution before taking the maximum of the two durations.
+11 days|Setup ends at day 2. The machine then needs 3 + 5 = 8 days in either order. Handover takes the final day, giving 11.
+8 days|This assumes B and C can run together and counts only the longer activity.
+10 days|This reaches the end of machine work. The required handover is still outstanding.
+13 days|Setup is shared and happens once. Repeating it before the second activity adds two days.
+#10.4|Price a risk response|Mitigate|Transfer
+A project has a 30% probability of a Rs 50,000 delay. A measure costs Rs 4,000 and cuts the probability to 10%. What is the expected net saving?
+Expected loss falls from Rs 15,000 to Rs 5,000. The gross reduction is Rs 10,000. Subtract the certain Rs 4,000 cost to get an expected saving of Rs 6,000.
+Count the residual risk after treatment. The cost of prevention is paid even if the delay never occurs.
+A defect would cost Rs 80,000. A preventive check reduces its probability from 25% to 5% with no change in consequence. What is the highest fee for the check that breaks even on expected cost?
+Find the drop in expected loss. At break-even that drop equals the fixed fee.
+Rs 16,000|Expected loss falls from 0.25 × 80,000 = 20,000 to 0.05 × 80,000 = 4,000. The difference is 16,000.
+Rs 20,000|This is the entire untreated risk. Some risk remains even with the check.
+Rs 4,000|This is the expected residual loss after the check, before its fee.
+Rs 64,000|This subtracts the expected saving from the full consequence. The full consequence occurs only with some probability.
+#10.5|Identify the precise professional duty|Identification on documents|Accurate reporting
+An engineer with adequate expertise has verified a truthful report but signs it without including their position or registration number. Which Rule 18 duty is most directly involved?
+The issue is identification on a signed professional document. Under NEC Regulations Rule 18(1)(g), check the name, position and registration number. The factual findings and competence are separate checks.
+Locate the defect in the scenario first. A correct signature block cannot cure unsupported technical findings.
+A signed report includes the engineer’s name, position and registration number. The engineer knowingly records a failed load test as passed. Which NEC Regulations Rule 18 provision addresses this most directly?
+Distinguish an inaccurate statement of observed facts from missing identification, limited expertise or accidental omission.
+Rule 18(1)(k) · False reporting|The recorded result deliberately contradicts the observed test. Rule 18(1)(k) addresses reporting contrary to fact. Preserve the failed result and correct the report.
+Rule 18(1)(g) · Identification|All three specified identification details are present. The problem lies in the reported outcome.
+Rule 18(1)(d) · Competence|The facts establish misreporting. There is no indication that the assignment exceeds the engineer’s expertise.
+Rule 18(1)(j) · Negligence|This addresses careless or reckless work. The question specifically describes a knowingly false report.
+#10.6|Separate recognition from registration|Examination Committee|Nepal Engineering Council
+A college wants to conduct engineering teaching. A graduate wants their own name registered. Which parts of the amended NEC Act distinguish these requests?
+For the institution, look to section 21A on recognition. For an applicant, follow the examination and recommendation process through sections 14 and 15. Section 16 deals with issuing the certificate.
+An institution, a qualification and an individual are different subjects in the Act. Underline which one the question names and what action is requested.
+Under the NEC Act as amended in 2079, a successful candidate’s name has been recommended by the Examination Committee. Which actor and section cover the next act of registering the name?
+Separate the recommendation, the register entry and the later issue of a certificate.
+Council under section 15(2)|The committee has completed the recommendation in section 15(1). The Council registers the name under section 15(2). Certificate issuance comes afterward.
+Examination Committee under section 15(1)|This is the preceding recommendation, already completed in the question.
+Registrar under section 16|The Registrar issues the certificate after registration. The question asks about the register entry.
+Council under section 21A|This is the right institution for a different action, recognition of an academic institution.

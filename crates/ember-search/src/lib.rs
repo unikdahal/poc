@@ -1097,7 +1097,7 @@ impl QueryStore {
             bytes_scanned: bytes,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             recovered: q.recovered.then_some(RecoverySummary { failed_tasks, engines: engines.len(), users: users.len(), partial }),
-            failures: q.failures.then(|| failures::FailureSummary {
+            failures: q.failures.then_some(failures::FailureSummary {
                 users: users.len(), engines: engines.len(), groups, partial,
             }),
             facets: Facets { users: top(users), states: top(states), engines: top(engines) },

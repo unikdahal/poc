@@ -267,7 +267,7 @@ impl TaskEndReason {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct SqlPlanMetric {
     pub name: String,
     #[serde(rename = "accumulatorId")]
@@ -276,7 +276,7 @@ pub struct SqlPlanMetric {
     pub metric_type: String,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct SparkPlanInfo {
     #[serde(rename = "nodeName")]
     pub node_name: String,

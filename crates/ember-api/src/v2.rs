@@ -2,6 +2,9 @@
 //! run diffs). Unlike `/api/v1` it has no Spark compatibility constraints,
 //! so it returns compact JSON and a packed binary format for task timelines.
 
+mod failure_events;
+mod stage_evidence;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
@@ -68,7 +71,8 @@ pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) ->
         ["diff"] => run_diff(p, q),
         ["cost-profiles"] => cost_profiles(p),
         ["queries"] => queries_search(p, q, scope),
-        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q_first(q, "plan"), scope),
+        ["failure-events"] => failure_events::scan(p, q, scope),
+        ["queries", app, attempt, key] => query_detail(p, &decode(app), &decode(attempt), &decode(key), q, scope),
         ["query-runs", fp] => query_runs(p, &decode(fp), q, scope),
         _ => Err(nf(format!("no such resource: /v2{path}"))),
     };
@@ -319,9 +323,11 @@ fn app(p: &Arc<HistoryProvider>, id: &str, attempt: Option<&str>, rest: &[&str],
             })))
         }
         ["sql"] => app_sql_slot(st, q),
+        ["sql", eid, "stages"] => stage_evidence::report(st, eid.parse().map_err(|_| bad("execution id must be a number"))?),
         ["sql", eid, "graph"] => sql_graph(st, eid.parse().map_err(|_| bad("execution id must be a number"))?),
         ["stages", sid, att, "skew"] => {
             let key = (sid.parse().map_err(|_| bad("stage id"))?, att.parse().map_err(|_| bad("attempt"))?);
+            if q_first(q, "compact") == Some("1") { return stage_evidence::compact(st, key); }
             Ok(json(&stage_distribution(st, key)))
         }
         _ => Err(nf("no such app resource")),
@@ -644,31 +650,27 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
     let strings = exec.metric_values.as_ref();
     let totals = exec.metric_totals.as_ref();
     let node_json = |n: &ember_core::status::sql::PlanNode, cluster: Option<i64>| {
-        let mut time_ms = 0f64;
-        let mut spill = 0i64;
-        let mut shuffle = 0i64;
-        let mut rows = 0i64;
+        let mut time_ms = None;
+        let mut spill = None;
+        let mut shuffle = None;
+        let mut rows = None;
         let mut stages: Vec<String> = vec![];
-        let metrics: Vec<Value> = n
-            .metrics
-            .iter()
+        let mut seen = std::collections::HashSet::new();
+        let metrics: Vec<Value> = n.metrics.iter().filter(|m| seen.insert(m.accumulator_id))
             .map(|m| {
                 let total = totals.and_then(|values| values.get(&m.accumulator_id)).copied();
-                let t = total.unwrap_or(0);
-                match m.metric_type.as_str() {
-                    "timing" => time_ms += t as f64,
-                    "nsTiming" => time_ms += t as f64 / 1e6,
-                    _ => {}
-                }
-                let name = m.name.to_ascii_lowercase();
-                if name.contains("spill") {
-                    spill += t;
-                }
-                if name.contains("shuffle bytes written") || name == "data size" {
-                    shuffle += t;
-                }
-                if name == "number of output rows" {
-                    rows += t;
+                if let Some(t) = total.filter(|v| *v >= 0) {
+                    let name = m.name.trim().to_ascii_lowercase();
+                    match m.metric_type.as_str() {
+                        "timing" => *time_ms.get_or_insert(0f64) += t as f64,
+                        "nsTiming" => *time_ms.get_or_insert(0f64) += t as f64 / 1e6,
+                        // Exchange "data size" is logical size and can also be a
+                        // broadcast. Only actual writes constitute shuffle traffic.
+                        "size" | "sum" if name == "shuffle bytes written" => shuffle = Some(t),
+                        "size" | "sum" if matches!(name.as_str(), "spill size" | "disk bytes spilled" | "spill bytes" | "bytes spilled") => spill = Some(t),
+                        "sum" if name == "number of output rows" => rows = Some(t),
+                        _ => {}
+                    }
                 }
                 if let Some(s) = strings.and_then(|values| values.get(&m.accumulator_id)) {
                     for c in STAGE_REF.captures_iter(s) {
@@ -678,7 +680,7 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
                         }
                     }
                 }
-                json!({"name": m.name, "type": m.metric_type, "value": strings.and_then(|values| values.get(&m.accumulator_id)), "total": total})
+                json!({"id": m.accumulator_id, "name": m.name, "type": m.metric_type, "value": strings.and_then(|values| values.get(&m.accumulator_id)), "total": total})
             })
             .collect();
         let tables = if plan::is_scan(&n.name) { plan::scan_table(n) } else { plan::write_table(n) };
@@ -689,7 +691,10 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
             "cluster": cluster,
             "isCluster": n.cluster.is_some(),
             "metrics": metrics,
-            "heat": {"timeMs": time_ms, "spillBytes": spill, "shuffleBytes": shuffle, "rows": rows},
+            "heat": {"timeMs": time_ms.unwrap_or_default(), "spillBytes": spill.unwrap_or_default(),
+                "shuffleBytes": shuffle.unwrap_or_default(), "rows": rows.unwrap_or_default()},
+            "measured": {"timeMs": time_ms.is_some(), "spillBytes": spill.is_some(),
+                "shuffleBytes": shuffle.is_some(), "rows": rows.is_some()},
             "stages": stages,
             "table": tables,
         })
@@ -704,40 +709,38 @@ fn sql_graph_value(st: &AppStore, eid: i64) -> Result<Value, V2Error> {
         }
     }
     let tables = plan::execution_tables(&v);
-    Ok(json!({
+    let mut result = json!({
         "executionId": eid,
         "description": exec.description,
         "submissionTime": exec.submission_time,
         "completionTime": exec.completion_time,
         "jobs": exec.jobs.entries.iter().map(|(j, _)| j).collect::<Vec<_>>(),
-        "nodes": nodes,
         "edges": g.edges.iter().map(|(f, t)| json!({"from": f, "to": t})).collect::<Vec<_>>(),
         "tablesRead": tables.read,
         "tablesWritten": tables.written,
         "joins": plan::join_strategies(&v),
-    }))
+    });
+    result["nodes"] = Value::Array(nodes);
+    Ok(result)
 }
 
 /// Per-task distribution of one stage (duration, shuffle read) for the skew view.
 fn stage_distribution(st: &AppStore, key: (i32, i32)) -> Value {
-    let tasks: Vec<_> = st.tasks_of_stage(key).into_iter().filter(|t| t.status == "SUCCESS").collect();
-    let rows: Vec<Value> = tasks
-        .iter()
-        .map(|t| {
-            let m = t.api_metrics();
-            json!({
-                "taskId": t.task_id,
-                "index": t.index,
-                "executorId": t.executor_id,
-                "durationMs": t.duration,
-                "shuffleReadBytes": m.map(|m| m.shuffle_remote_bytes_read + m.shuffle_local_bytes_read),
-                "inputBytes": m.map(|m| m.input_bytes_read),
-                "spillBytes": m.map(|m| m.disk_bytes_spilled),
-                "gcMs": m.map(|m| m.jvm_gc_time),
-            })
-        })
-        .collect();
-    json!({"stageId": key.0, "attemptId": key.1, "tasks": rows})
+    let mut v = json!({"stageId": key.0, "attemptId": key.1});
+    v["tasks"] = Value::Array(st.stage_tasks.get(&key).into_iter().flatten()
+        .filter_map(|id| st.tasks.get(id)).filter(|t| t.status == "SUCCESS").map(stage_task).collect());
+    v
+}
+
+fn stage_task(t: &ember_core::status::model::TaskDataWrapper) -> Value {
+    let m = t.api_metrics();
+    json!({
+        "taskId": t.task_id, "index": t.index, "executorId": t.executor_id, "durationMs": t.duration,
+        "shuffleReadBytes": m.map(|m| m.shuffle_remote_bytes_read.saturating_add(m.shuffle_local_bytes_read)),
+        "inputBytes": m.map(|m| m.input_bytes_read),
+        "spillBytes": m.map(|m| m.disk_bytes_spilled),
+        "gcMs": m.map(|m| m.jvm_gc_time),
+    })
 }
 
 fn tables(p: &Arc<HistoryProvider>) -> R {
@@ -841,20 +844,31 @@ fn q_text(q: &Query, k: &str) -> Option<String> {
     q_first(q, k).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
+fn search_window(q: &Query) -> Result<(i64, i64), V2Error> {
+    let now = ember_core::util::now_ms();
+    let to = q_i64(q, "to")?.unwrap_or(now);
+    let from = q_i64(q, "from")?.unwrap_or(to.saturating_sub(ember_search::MAX_RANGE_MS));
+    if to <= from {
+        return Err(bad("'to' must be after 'from'"));
+    }
+    if to.saturating_sub(from) > ember_search::MAX_RANGE_MS {
+        return Err(bad("A search covers at most 24 hours. Pick one day, or a window inside it."));
+    }
+    Ok((from, to))
+}
+
 /// `GET /v2/queries?from=&to=&q=&user=&state=&app=&minDurationMs=&fp=&sort=&limit=&binMs=`
 ///
 /// SQL statements submitted in `[from, to)` (epoch milliseconds, at most
 /// 24 hours apart). Without `from`/`to`, the last 24 hours.
+/// `failures=1` returns grouped failures instead of hits. `reason` (exact group)
+/// and `error` (substring) also work on the regular history for drill-down.
 fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
     let ix = index(p)?;
-    let now = ember_core::util::now_ms();
-    let to = q_i64(q, "to")?.unwrap_or(now);
-    let from = q_i64(q, "from")?.unwrap_or(to - ember_search::MAX_RANGE_MS);
-    if to <= from {
-        return Err(bad("'to' must be after 'from'"));
-    }
-    if to - from > ember_search::MAX_RANGE_MS {
-        return Err(bad("A search covers at most 24 hours. Pick one day, or a window inside it."));
+    let (from, to) = search_window(q)?;
+    let recovered = q_first(q, "recovered") == Some("1");
+    if recovered && (q_first(q, "failures") == Some("1") || q_text(q, "error").is_some() || q_text(q, "reason").is_some()) {
+        return Err(bad("Recovered statements cannot be combined with failure filters."));
     }
     let limit = match q_first(q, "limit").filter(|s| !s.is_empty()) {
         None => None,
@@ -866,6 +880,10 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
         text: q_text(q, "q"),
         user: q_text(q, "user"),
         state: q_text(q, "state"),
+        failures: q_first(q, "failures") == Some("1"),
+        recovered,
+        reason: q_text(q, "reason"),
+        error: q_text(q, "error"),
         app: q_text(q, "app"),
         min_duration_ms: q_i64(q, "minDurationMs")?.filter(|v| *v > 0),
         fingerprint: q_text(q, "fp"),
@@ -881,7 +899,9 @@ fn queries_search(p: &Arc<HistoryProvider>, q: &Query, scope: &Scope) -> R {
 /// with its full SQL and, when the engine's log is still there, the plan of
 /// its longest SQL execution (skipped with `plan=false`: loading a plan can
 /// mean replaying the engine's log).
-fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, mode: Option<&str>, scope: &Scope) -> R {
+fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, q: &Query, scope: &Scope) -> R {
+    let mode = q_first(q, "plan");
+    let selected = q_first(q, "execution").map(|s| s.parse::<i64>().map_err(|_| bad("Invalid SQL execution ID"))).transpose()?;
     let ix = index(p)?;
     let attempt = (attempt != "_").then_some(attempt);
     let (row, sql) = ix
@@ -898,7 +918,7 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, m
     v["sql"] = Value::String(sql);
     let (mut plan, mut note) = (Value::Null, Value::Null);
     let with_plan = mode != Some("false");
-    if mode == Some("summary") && let Some(profile) = row.profile.as_deref()
+    if selected.is_none() && mode == Some("summary") && let Some(profile) = row.profile.as_deref()
         && let Ok(summary) = serde_json::from_str::<Value>(profile) {
         v["comet"] = summary;
         v["plan"] = Value::Null;
@@ -908,7 +928,13 @@ fn query_detail(p: &Arc<HistoryProvider>, app: &str, attempt: &str, key: &str, m
     match with_plan.then(|| p.get_app(app, attempt)).flatten() {
         Some(ui) => {
             let st = &ui.store;
-            if let Some(eid) = comet::profiled_execution(st, &row.execution_ids) {
+            let available: Vec<_> = row.execution_ids.iter().copied()
+                .filter(|id| st.sql_graphs.contains_key(id) && st.sql_executions.contains_key(id)).collect();
+            if selected.is_some_and(|id| !available.contains(&id)) {
+                return Err(nf("That execution has no retained plan for this statement."));
+            }
+            v["planIds"] = json!(available);
+            if let Some(eid) = selected.or_else(|| comet::profiled_execution(st, &available)) {
                 v["comet"] = comet::statement_summary(st, eid);
                 // Comparison needs operator aggregates, never the full DAG.
                 if mode != Some("summary") {
@@ -977,6 +1003,90 @@ mod tests {
             assert_eq!(header["stages"][i32_at(n * 24 + i * 4) as usize]["stageId"], task.stage_id);
             assert_eq!(header["statuses"][i32_at(n * 28 + i * 4) as usize], task.status);
         }
+    }
+
+    #[test]
+    fn graph_heat_respects_units_missing_values_and_repeated_accumulators() {
+        let mut store = replay_fixture("app-fixture-join-smj");
+        let node = &mut store.sql_graphs.get_mut(&0).unwrap().nodes[0];
+        node.metrics = [(1,"data size","size"),(2,"shuffle bytes written","size"),(3,"spill count","sum"),
+            (4,"spill time","nsTiming"),(4,"spill time","nsTiming"),(5,"number of output rows","sum")]
+            .into_iter().map(|(accumulator_id,name,kind)| ember_core::events::SqlPlanMetric {
+                name:name.into(), accumulator_id, metric_type:kind.into(),
+            }).collect();
+        let exec = store.sql_executions.get_mut(&0).unwrap();
+        exec.metric_totals = Some(HashMap::from([(1,9999),(2,700),(3,7),(4,500_000),(5,0)]));
+        let mut other = exec.clone();
+        other.completion_time = Some(i64::MAX);
+        other.execution_id = 1;
+        store.sql_executions.insert(1, other);
+        assert_eq!(comet::profiled_execution(&store, &[0,1]), Some(0));
+        let data = sql_graph_value(&store, 0).ok().unwrap();
+        let n = &data["nodes"][0];
+        assert_eq!(n["heat"]["shuffleBytes"], 700);
+        assert_eq!(n["heat"]["timeMs"], 0.5);
+        assert_eq!(n["measured"]["spillBytes"], false);
+        assert_eq!(n["measured"]["rows"], true);
+    }
+
+    #[tokio::test]
+    async fn compact_stage_caps_bars_and_keeps_the_true_tail() {
+        let mut store = replay_fixture("app-fixture-skew");
+        let template = store.tasks_of_stage((0,0))[0].clone();
+        for id in 1000..11000 {
+            let mut t = template.clone();
+            t.task_id = id;
+            t.duration = id;
+            t.status = if id == 10999 { "FAILED".into() } else { "SUCCESS".into() };
+            store.tasks.insert(id,t);
+            store.stage_tasks.entry((9,0)).or_default().insert(id);
+        }
+        let response = stage_evidence::compact(&store, (9,0)).ok().unwrap();
+        let buf = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(data["sample"],8192);
+        assert_eq!(data["retained"],9999);
+        assert_eq!(data["durations"].as_array().unwrap().len(),900);
+        assert_eq!(data["slowest"][0]["taskId"],10998);
+        assert_eq!(data["slowest"][4]["taskId"],10994);
+    }
+
+    #[tokio::test]
+    async fn stage_evidence_caps_attempts_without_losing_counts() {
+        let mut store = replay_fixture("app-fixture-join-smj");
+        store.sql_executions.get_mut(&0).unwrap().stages = vec![4, 999];
+        let template = store.stages.values().next().unwrap().clone();
+        store.stages.clear();
+        for attempt in 0..250 {
+            let mut stage = template.clone();
+            stage.info.submission_time = Some(0);
+            stage.info.completion_time = Some(i64::from(attempt));
+            store.stages.insert((4, attempt), stage);
+        }
+        let response = stage_evidence::report(&store, 0).ok().unwrap();
+        let buf = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(data["total"], 250);
+        assert_eq!(data["missing"], 1);
+        assert_eq!(data["stages"].as_array().unwrap().len(), 200);
+        assert_eq!(data["stages"][0]["attempt"], 249);
+        assert_eq!(data["stages"][199]["attempt"], 50);
+    }
+
+    #[tokio::test]
+    async fn stage_evidence_uses_retained_successes() {
+        let mut store = replay_fixture("app-fixture-skew");
+        let mut exec = replay_fixture("app-fixture-join-smj").sql_executions.remove(&0).unwrap();
+        exec.stages = vec![0, 999];
+        store.sql_executions.insert(0, exec);
+        let mut tasks: Vec<_> = store.tasks_of_stage((0,0)).into_iter().filter(|t|t.status=="SUCCESS").map(|t|t.duration).collect();
+        tasks.sort_unstable();
+        let response = stage_evidence::report(&store, 0).ok().unwrap();
+        let buf = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let data: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(data["missing"], 1);
+        assert_eq!(data["stages"][0]["median"], tasks[tasks.len()/2]);
+        assert_eq!(data["stages"][0]["slowest"]["durationMs"], *tasks.last().unwrap());
     }
 
     #[test]

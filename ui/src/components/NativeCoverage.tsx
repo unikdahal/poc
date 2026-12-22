@@ -38,7 +38,7 @@ export function NativeWork({ data, baseline, focus }: {
           <thead><tr><th>Operator</th>{baseline && <th className="r">Base</th>}<th className="r">Count</th><th className="r">Time</th></tr></thead>
           <tbody>{ops.map((op) => <tr key={op.operator}>
             <td className="max-w-56 truncate" title={op.operator}>{focus ?
-              <button className="text-cool hover:underline" onClick={() => focus(op.operator)}>{op.operator} ↗</button> : op.operator}</td>
+              <button className="text-cool hover:underline" onClick={() => focus(op.operator)}>{op.operator} →</button> : op.operator}</td>
             {baseline && <td className="r num">{previous.get(op.operator) ?? 0}</td>}
             <td className="r num">{op.count}</td><td className="r num">{op.timeMs > 0 ? ms(op.timeMs) : "–"}</td>
           </tr>)}</tbody>
@@ -73,7 +73,7 @@ export function NativeSection({ data, focus }: { data: NativeProfile; focus: (op
       <Coverage data={data} />
       <div className="text-[13px]">
         <div className="font-medium num">{s.nativeTimePct == null ? "Operator timing unavailable" : s.nativeTimePct.toFixed(1) + "% of recorded operator time in native code"}</div>
-        <p className="text-xs text-mist mt-1">Longest execution only. Operator timers can overlap. Transitions are excluded from operator coverage.</p>
+        <p className="text-xs text-mist mt-1">Selected execution only. Operator timers can overlap. Transitions are excluded from operator coverage.</p>
       </div>
     </div>
     <NativeWork data={data} focus={focus} />

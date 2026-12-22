@@ -93,19 +93,24 @@ export function CopyButton({
   copiedLabel?: string;
   className?: string;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<"copied" | "blocked" | null>(null);
   return (
     <button
       type="button"
-      onClick={(e) => {
+      aria-live="polite"
+      onClick={async (e) => {
         e.stopPropagation();
-        navigator.clipboard?.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
+        try {
+          await navigator.clipboard.writeText(text);
+          setStatus("copied");
+        } catch {
+          setStatus("blocked");
+        }
+        setTimeout(() => setStatus(null), 1800);
       }}
       className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border border-steel-2 bg-steel-0 hover:border-steel-3 text-[12px] text-mist hover:text-ink transition-colors ${className}`}
     >
-      {copied ? copiedLabel : label}
+      {status === "copied" ? copiedLabel : status === "blocked" ? "Copy blocked" : label}
     </button>
   );
 }

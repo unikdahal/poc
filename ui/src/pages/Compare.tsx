@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { comparisonPath, parseStatement, selectStatements, useSelection } from "../comparison";
+import { Icon } from "../components/Icon";
 import { Coverage, NativeWork } from "../components/NativeCoverage";
 import { CopyButton, Link, Loading } from "../components/ui";
 import { bytes, count, ms } from "../format";
@@ -9,12 +10,12 @@ import { navigate, withBase } from "../router";
 function Statement({ q, label }: { q: QueryDetail; label: string }) {
   return <article className="card min-w-0 p-4">
     <div className="flex items-center justify-between gap-2">
-      <h2 className="font-semibold">{label} · {q.state}</h2>
-      <Link className="text-cool text-xs hover:underline" to={"/queries/" + statementPath(q)}>Profile &amp; DAG ↗</Link>
+      <h2 className="font-semibold">{label} · <span className={q.state === "FAILED" ? "text-fail" : q.state === "FINISHED" ? "text-ok" : ""}>{q.state}</span></h2>
+      <Link className="inline-flex items-center gap-1 text-cool text-xs hover:underline" to={"/queries/" + statementPath(q)}>Profile &amp; DAG <Icon name="arrow" size={14} /></Link>
     </div>
     <div className="my-2 text-xs text-mist break-all">{q.appId} · {q.attemptId && "attempt " + q.attemptId + " · "}{q.key} · {new Date(q.submitted).toLocaleString()}</div>
     <pre className="code text-xs p-3 bg-steel-1 rounded-lg whitespace-pre-wrap break-all overflow-auto max-h-48">{q.sql}</pre>
-    {q.error && <p className="text-fail text-xs mt-2 break-all">{q.error.slice(0, 500)}</p>}
+    {q.error && <p className="text-fail text-xs mt-2 whitespace-pre-wrap break-words">{q.error.slice(0, 500)}</p>}
     <Coverage data={q.comet} />
     {q.planNote && <p className="mt-1 text-xs text-mist">{q.planNote}</p>}
   </article>;
@@ -23,6 +24,7 @@ function Statement({ q, label }: { q: QueryDetail; label: string }) {
 type Value = number | null | undefined;
 const percent = (v: number) => v.toFixed(1) + "%";
 function Metrics({ a, b }: { a: QueryDetail; b: QueryDetail }) {
+  const completed = a.state === "FINISHED" && b.state === "FINISHED";
   const x = a.comet?.summary;
   const y = b.comet?.summary;
   const rows: [string, Value, Value, (n: number) => string, ("points" | "lower" | "neutral")?][] = [
@@ -46,13 +48,14 @@ function Metrics({ a, b }: { a: QueryDetail; b: QueryDetail }) {
     <table className="grid-table w-full num text-[13px]">
       <thead><tr><th>Metric</th><th className="r">Baseline</th><th className="r">Candidate</th><th className="r">Change</th></tr></thead>
       <tbody>{rows.map(([name, l, r, fmt, kind]) => {
+        if (l == null && r == null) return null;
         const d = l == null || r == null ? null : r - l;
         const good = d && kind && (kind === "points" ? d > 0 : d < 0);
         const delta = d == null ? "–" : !d ? "=" : (d > 0 ? "+" : "") +
           (kind === "points" ? d.toFixed(1) + " pp" : fmt(d)) +
           (kind !== "points" && l ? " (" + percent(100 * d / l) + ")" : "");
         return <tr key={name}><td>{name}</td><td className="r">{l == null ? "–" : fmt(l)}</td><td className="r">{r == null ? "–" : fmt(r)}</td>
-          <td className={`r ${!kind || !d ? "text-mist" : good ? "text-[var(--color-ink-ok)]" : "text-[var(--color-ink-mark)]"}`}>{delta}</td></tr>;
+          <td className={`r ${!completed || !kind || !d ? "text-mist" : good ? "text-[var(--color-ink-ok)]" : "text-[var(--color-ink-mark)]"}`}>{delta}</td></tr>;
       })}</tbody>
     </table>
   </section>;

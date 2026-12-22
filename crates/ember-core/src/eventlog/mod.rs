@@ -246,7 +246,17 @@ impl EventLogReader {
         self.lines_with_budget(files, u64::MAX, f)
     }
 
-    fn lines_with_budget(&self, files: &[LogFile], mut remaining: u64, mut f: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+    fn lines_with_budget(&self, files: &[LogFile], remaining: u64, mut f: impl FnMut(&str) -> bool) -> std::io::Result<()> {
+        self.read_lines(files, remaining, u64::MAX, |line| line.is_none_or(&mut f))
+    }
+
+    /// For selective inspection only. An oversized record is skipped to the
+    /// next newline and reported as None. Full replays never skip large records.
+    pub fn bounded_lines(&self, max_bytes: u64, f: impl FnMut(Option<&str>) -> bool) -> std::io::Result<()> {
+        self.read_lines(&self.event_files(), u64::MAX, max_bytes, f)
+    }
+
+    fn read_lines(&self, files: &[LogFile], mut remaining: u64, max_bytes: u64, mut f: impl FnMut(Option<&str>) -> bool) -> std::io::Result<()> {
         let mut buf = Vec::with_capacity(8192);
         for file in files {
             if remaining == 0 {
@@ -261,7 +271,15 @@ impl EventLogReader {
             let mut r = BufReader::with_capacity(64 << 10, decoder.take(remaining));
             loop {
                 buf.clear();
-                let n = r.read_until(b'\n', &mut buf)?;
+                let mut n = if max_bytes == u64::MAX {
+                    r.read_until(b'\n', &mut buf)?
+                } else {
+                    r.by_ref().take(max_bytes + 1).read_until(b'\n', &mut buf)?
+                };
+                let oversized = n as u64 > max_bytes;
+                if oversized && !buf.ends_with(b"\n") {
+                    n += r.skip_until(b'\n')?;
+                }
                 if failed.load(Ordering::Relaxed) {
                     return Err(io::Error::other(format!("incomplete object read for {}", file.path)));
                 }
@@ -269,12 +287,16 @@ impl EventLogReader {
                     break;
                 }
                 remaining -= n as u64;
+                if oversized {
+                    if !f(None) { return Ok(()); }
+                    continue;
+                }
                 let line = String::from_utf8_lossy(&buf);
                 let line = line.trim_end_matches(['\n', '\r']);
                 if line.is_empty() {
                     continue;
                 }
-                if !f(line) {
+                if !f(Some(line)) {
                     return Ok(());
                 }
             }

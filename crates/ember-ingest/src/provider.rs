@@ -999,6 +999,11 @@ impl HistoryProvider {
             Some(id) => app.attempts.iter().find(|a| a.info.attempt_id.as_deref() == Some(id))?,
             None => app.attempts.first()?,
         };
+        self.attempt_acls(app_id, attempt)
+    }
+
+    /// Resolve an exact listed attempt, even if an unnamed attempt isn't the latest.
+    pub fn attempt_acls(&self, app_id: &str, attempt: &AttemptListing) -> Option<ember_core::acl::AppAcls> {
         let att = attempt.info.attempt_id.as_deref();
         if let Some(ix) = &self.index
             && let Some(acls) = ix.catalog.app(app_id, att.unwrap_or("")).and_then(|r| r.view_acls).and_then(|j| ember_core::acl::AppAcls::from_json(&j))
@@ -1172,6 +1177,15 @@ impl HistoryProvider {
         let e = cache.remove(pos);
         cache.push(e);
         Some(entry)
+    }
+
+    /// One explicitly requested scan, subject to the same memory/concurrency
+    /// gate as cold UI replays. Do not populate the application cache.
+    pub fn visit_log(&self, attempt: &AttemptListing, visit: impl FnMut(Option<&str>) -> bool) -> std::io::Result<()> {
+        let _permit = self.replays.try_acquire().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
+        let reader = EventLogReader::open(self.store.clone(), &attempt.log_path)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        reader.bounded_lines(1 << 20, visit)
     }
 
     pub fn attempt_reader(&self, app_id: &str, attempt_id: Option<&str>) -> Vec<EventLogReader> {

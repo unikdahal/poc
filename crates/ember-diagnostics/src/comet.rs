@@ -144,10 +144,9 @@ pub fn analyze(store: &AppStore) -> CometReport {
 /// Multi-execution statements (e.g. CTAS) frequently have a short command
 /// and a longer query. Always use the same execution for coverage and DAG.
 pub fn profiled_execution(store: &AppStore, ids: &[i64]) -> Option<i64> {
-    ids.iter().filter_map(|id| store.sql_executions.get(id).map(|x| {
+    ids.iter().filter(|id| store.sql_graphs.contains_key(*id)).filter_map(|id| store.sql_executions.get(id).map(|x| {
         (*id, x.completion_time.unwrap_or(x.submission_time).saturating_sub(x.submission_time))
     })).max_by_key(|(_, duration)| *duration).map(|(id, _)| id)
-        .filter(|id| store.sql_graphs.contains_key(id))
 }
 
 /// Compact, configuration-free result shared by indexed and replayed SQL.

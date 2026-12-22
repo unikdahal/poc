@@ -258,3 +258,121 @@ async fn crashed_app_in_runs_list() {
     assert_eq!(r["duration"].as_i64(), Some(a.last_updated - a.start_time), "not now - start");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grouped_failures_use_the_same_window_and_visibility_as_history() {
+    let dir = logs("failures");
+    let p = provider(&dir, &[("ember.warehouse.enabled", "false")], true);
+    let index = &p.index.as_ref().unwrap().queries;
+    for id in ["app-shared", "app-private"] {
+        let engine = ember_search::Engine {
+            app_id: id.into(), attempt_id: None, name: "engine".into(), spark_user: "etl".into(),
+            usd_per_core_ms: 0.0, acls: p.app_acls(id, None).unwrap(),
+        };
+        index.write_engine(&engine, &[ember_core::status::queries::Statement {
+            sql: format!("SELECT '{id}'"), submitted: 1000, key: id.into(), state: "FAILED".into(),
+            error: Some(format!("AccessDeniedException on {id}")), ..Default::default()
+        }]).unwrap();
+    }
+    let path = "/v2/queries?failures=1&from=0&to=86400000&limit=0";
+    let (status, body, _) = get(&p, path, Some("bob"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("app-private"));
+    let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(result["failures"]["groups"]["Access denied"]["count"], 1);
+    assert_eq!(result["failures"]["engines"], 1);
+    assert_eq!(result["blocksScanned"], 0);
+    let (_, body, _) = get(&p, path, Some("etl"), None).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["matched"], 2);
+    let (_, body, _) = get(&p, "/v2/queries?from=0&to=86400000&reason=Access+denied&error=DENIED", Some("bob"), None).await;
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["hits"][0]["key"], "app-shared");
+    for range in ["from=0&to=86400001", "from=1&to=1", "from=-9223372036854775808&to=9223372036854775807"] {
+        assert_eq!(get(&p, &format!("/v2/queries?failures=1&{range}"), Some("bob"), None).await.0, StatusCode::BAD_REQUEST);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spark_evidence_links_attempts_and_respects_scope_and_limits() {
+    let dir = logs("events");
+    let file = dir.join("logs/app-shared");
+    let mut lines = std::fs::read_to_string(&file).unwrap();
+    lines.push('\n');
+    lines.push_str(&"x".repeat(1_048_600));
+    lines.push_str(r#"
+{"Event":"SparkListenerJobStart","Job ID":34,"Submission Time":100,"Stage IDs":[88],"Properties":{"spark.jobGroup.id":"q1","spark.sql.execution.id":"13"}}
+{"Event":"SparkListenerJobStart","Job ID":35,"Submission Time":100,"Stage IDs":[89],"Properties":{"spark.jobGroup.id":"q2"}}
+{"Event":"SparkListenerExecutorRemoved","Timestamp":103,"Executor ID":"3","Removed Reason":"Container killed, exit code 137"}
+{"Event":"SparkListenerTaskEnd","Stage ID":88,"Task Info":{"Task ID":1,"Index":7,"Attempt":0,"Executor ID":"2","Finish Time":110},"Task End Reason":{"Reason":"FetchFailed","Block Manager Address":{"Executor ID":"3"}}}
+{"Event":"SparkListenerTaskEnd","Stage ID":88,"Task Info":{"Task ID":2,"Index":7,"Attempt":1,"Executor ID":"2","Finish Time":112},"Task End Reason":{"Reason":"ExceptionFailure","Description":"password=do-not-leak"}}
+{"Event":"SparkListenerTaskEnd","Stage ID":88,"Task Info":{"Task ID":3,"Index":7,"Attempt":2,"Executor ID":"5","Launch Time":113,"Finish Time":114,"Speculative":true},"Task End Reason":{"Reason":"Success"}}
+{"Event":"SparkListenerTaskEnd","Stage ID":88,"Task Info":{"Task ID":4,"Index":8,"Executor ID":"2","Finish Time":115},"Task End Reason":{"Reason":"TaskKilled"}}
+{"Event":"SparkListenerStageCompleted","Stage Info":{"Stage ID":88,"Completion Time":119,"Failure Reason":"failed"}}
+{"Event":"SparkListenerTaskEnd","Stage ID":88,"Stage Attempt ID":1,"Task Info":{"Task ID":5,"Index":7,"Attempt":0,"Executor ID":"4","Launch Time":120,"Finish Time":125},"Task End Reason":{"Reason":"Success"}}
+{"Event":"SparkListenerJobEnd","Job ID":34,"Completion Time":129,"Job Result":{"Result":"JobFailed","Exception":{"Message":"job aborted"}}}
+{"Event":"SparkListenerTaskEnd","Stage ID":89,"Task Info":{"Task ID":6,"Index":9,"Executor ID":"6","Finish Time":130},"Task End Reason":{"Reason":"TaskResultLost"}}
+{"Event":"SparkListenerTaskEnd","Stage ID":89,"Task Info":{"Task ID":7,"Index":9,"Executor ID":"6","Finish Time":140},"Task End Reason":{"Reason":"TaskResultLost"}}
+"#);
+    std::fs::write(file, lines).unwrap();
+    let p = provider(&dir, &[], false);
+    let url = "/v2/failure-events?app=app-shared&from=110&to=140";
+    assert_eq!(get(&p, &url.replace("shared","private"), Some("bob"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(&p, &format!("{url}&attempt=bad"), Some("bob"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&p, &url.replace("to=140","to=86400111"), Some("bob"), None).await.0, StatusCode::BAD_REQUEST);
+    let (_, body, _) = get(&p, url, Some("bob"), None).await;
+    let parsed = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let all = parsed(&body);
+    assert_eq!(all["failedTasks"], 3);
+    assert!(all["executors"]["3"]["removed"].is_null());
+    assert!(!body.contains("do-not-leak"));
+    let (_, body, _) = get(&p, "/v2/failure-events?app=app-shared&from=103&to=140&statement=q1", Some("bob"), None).await;
+    let r = parsed(&body);
+    assert_eq!(r["skippedLines"], 1);
+    assert_eq!(r["failedTasks"], 2);
+    assert_eq!(r["failedJobs"], 1);
+    assert_eq!(r["failedStages"], 1);
+    assert_eq!(r["partitions"][0]["job"], 34);
+    assert_eq!(r["partitions"][0]["execution"], 13);
+    assert_eq!(r["partitions"][0]["failures"], 2);
+    assert_eq!(r["partitions"][0]["prior"][0]["task"], 1);
+    assert_eq!(r["partitions"][0]["prior"][0]["shuffleSource"], "3");
+    assert_eq!(r["partitions"][0]["recovered"]["durationMs"], 5);
+    assert_eq!(r["partitions"][0]["recovered"]["task"], 5);
+    assert_eq!(r["executors"]["2"]["failures"], 2);
+    assert_eq!(r["executors"]["3"]["fetches"], 1);
+    assert_eq!(r["executors"]["3"]["removed"], 103);
+    let (_, body, _) = get(&p, "/v2/failure-events?app=app-shared&from=110&to=125&statement=exec-13&executions=13", Some("bob"), None).await;
+    assert!(parsed(&body)["partitions"][0]["recovered"].is_null());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failure_scan_caps_details_and_keeps_counting() {
+    use std::io::Write;
+    let dir = logs("event-caps");
+    let mut log = std::fs::OpenOptions::new().append(true).open(dir.join("logs/app-shared")).unwrap();
+    writeln!(log).unwrap();
+    for i in 0..200 {
+        writeln!(log, r#"{{"Event":"SparkListenerTaskEnd","Stage ID":1,"Task Info":{{"Task ID":{i},"Index":{i},"Executor ID":"{i}","Finish Time":101}},"Task End Reason":{{"Reason":"TaskResultLost"}}}}"#).unwrap();
+        writeln!(log, r#"{{"Event":"SparkListenerJobEnd","Job ID":{i},"Completion Time":101,"Job Result":{{"Result":"JobFailed"}}}}"#).unwrap();
+    }
+    for i in 200..207 {
+        writeln!(log, r#"{{"Event":"SparkListenerTaskEnd","Stage ID":1,"Task Info":{{"Task ID":{i},"Index":0,"Executor ID":"0","Finish Time":102}},"Task End Reason":{{"Reason":"TaskResultLost"}}}}"#).unwrap();
+    }
+    drop(log);
+    let p = provider(&dir, &[], false);
+    let (status, body, _) = get(&p, "/v2/failure-events?app=app-shared&from=101&to=103", Some("root"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let report: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["limited"], true);
+    assert_eq!(report["failedTasks"], 207);
+    assert_eq!(report["failedJobs"], 200);
+    assert_eq!(report["incidents"].as_array().unwrap().len(), 64);
+    assert_eq!(report["executors"].as_object().unwrap().len(), 128);
+    assert_eq!(report["partitions"].as_array().unwrap().len(), 128);
+    assert_eq!(report["partitions"][0]["failures"], 8);
+    assert_eq!(report["partitions"][0]["prior"][0]["task"], 203);
+    assert_eq!(report["partitions"][0]["last"]["task"], 206);
+    assert_eq!(p.cache_bytes(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -14,6 +14,7 @@ const NAV: { to: string; label: string; key: string; icon: Glyph; match: (p: str
   { to: "/tables", label: "Tables", key: "t", icon: "tables", match: (p) => p.startsWith("/tables") },
   { to: "/compare", label: "SQL compare", key: "c", icon: "compare", match: (p) => p.startsWith("/compare") },
   { to: "/query", label: "SQL console", key: "s", icon: "sql", match: (p) => p.startsWith("/query") },
+  { to: "/failures", label: "Failures", key: "f", icon: "alert", match: (p) => p.startsWith("/failures") },
 ];
 
 const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }[] }[] = [
@@ -26,6 +27,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
       { keys: ["g", "t"], label: "Go to Tables" },
       { keys: ["g", "c"], label: "Go to SQL compare" },
       { keys: ["g", "s"], label: "Go to SQL Console" },
+      { keys: ["g", "f"], label: "Go to Failures" },
     ],
   },
   {
@@ -170,6 +172,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
   // Global keyboard shortcuts: Cmd/Ctrl+K for palette, ? for shortcuts guide, g+<key> for quick navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector("dialog[open]")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShortcutsOpen(false);
@@ -224,6 +227,11 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
 
   const [collapsed, setCollapsed] = useState(false);
   const current = NAV.find((n) => n.match(path));
+  useEffect(() => {
+    if (window.matchMedia("(max-width: 700px)").matches) {
+      document.querySelector(".sidebar [aria-current]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [current, consoleEnabled]);
   const scanning = (s?.listingRead ?? 0) < (s?.listingToRead ?? 0);
   const health = status.error ? "Disconnected" : !s ? "Connecting…" : s.diskPressure ? "Index paused · disk low" : scanning
     ? `Scanning ${count(s.listingRead ?? 0)}/${count(s.listingToRead ?? 0)}`

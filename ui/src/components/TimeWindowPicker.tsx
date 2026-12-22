@@ -285,3 +285,18 @@ export function TimeWindowPicker({
     </div>
   );
 }
+
+export function initWindow(p0: URLSearchParams): TimeWindow {
+  const f = Number(p0.get("from"));
+  const t = Number(p0.get("to"));
+  if (p0.has("from") && Number.isSafeInteger(f) && Number.isSafeInteger(t) && f >= 0 && t > f && t < 8.64e15 - MAX_WINDOW_MS) {
+    const c = clampWindow(f, t);
+    return { from: c.from, to: c.to, presetMs: null };
+  }
+  const preset = Number(p0.get("win"));
+  if (Number.isSafeInteger(preset) && preset >= 60_000 && preset <= MAX_WINDOW_MS) {
+    return makePresetWindow(preset);
+  }
+  // Default to Last 6 hours (rolling, snappy, strictly <= 24h)
+  return makePresetWindow(6 * 60 * 60_000);
+}

@@ -1,3 +1,4 @@
+import { engineEvents } from "../queries";
 import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useState } from "react";
 import { api, appBase, type Diagnostics, type Finding, type StreamingQuery, type TimelineData } from "../api";
@@ -68,7 +69,7 @@ export function AppPage({ path }: { path: string }) {
   const diag = useLoad(() => needsReport ? api.diagnostics(id, attempt) : Promise.resolve(null), [id, attempt, needsReport]);
   const util = useLoad(() => showStats ? api.utilization(id, attempt) : Promise.resolve(null), [id, attempt, showStats]);
   const running = Boolean(summary.data && !summary.data.attempt.completed && !summary.data.incomplete);
-  const [focusStage, setFocusStage] = useState<string | null>(null);
+  const [focusStage, setFocusStage] = useState<string | null>(() => new URLSearchParams(location.search).get("stage"));
 
   const setTab = (t: Tab) => navigate(`/history/${appBase(id, attempt)}/${TO_PATH[t] ? TO_PATH[t] + "/" : ""}`, true);
   const openStage = (s: string) => {
@@ -127,6 +128,7 @@ export function AppPage({ path }: { path: string }) {
           <span className="px-2 py-0.5 rounded-md bg-steel-0 border border-steel-2 text-[11.5px] text-mist code">
             Spark {s.attempt.app_spark_version}
           </span>
+          <Link className="control" to={engineEvents(id, attempt ?? s.attempt.attempt_id, running ? Date.now() : s.window.end)}>Trace Spark events</Link>
           {s.comet && (
             <button
               type="button"
@@ -459,13 +461,6 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
   const [sort, setSort] = useState<{ key: StageSort; desc: boolean }>({ key: "stageId", desc: true });
   const [stageLimit, setStageLimit] = useState(100);
 
-  useEffect(() => {
-    if (focus) {
-      setOpen(focus);
-      setTimeout(() => document.getElementById(`stage-${focus}`)?.scrollIntoView({ block: "center" }), 50);
-    }
-  }, [focus, st.data]);
-
   const enriched = useMemo(
     () =>
       (st.data ?? []).map((s) => ({
@@ -492,9 +487,22 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
     return list;
   }, [enriched, filter, search, sort]);
 
+  useEffect(() => {
+    if (!focus || !st.data) return;
+    setOpen(focus);
+    const frame = requestAnimationFrame(() => document.getElementById(`stage-${focus}`)?.scrollIntoView({ block: "center" }));
+    return () => cancelAnimationFrame(frame);
+  }, [focus, st.data]);
+
+  // A deep link should not mount thousands of preceding stage rows.
+  const displayed = rows.slice(0, stageLimit);
+  if (focus && !displayed.some(s => `${s.stageId}.${s.attemptId}` === focus)) {
+    const pinned = rows.find(s => `${s.stageId}.${s.attemptId}` === focus);
+    if (pinned) displayed.unshift(pinned);
+  }
   const failedCount = enriched.filter((s) => s.numFailedTasks > 0 || s.status === "FAILED").length;
   const spilledCount = enriched.filter((s) => s.diskBytesSpilled > 0).length;
-  const maxDur = Math.max(1, ...enriched.map((r) => (Number.isFinite(r.duration) ? r.duration : 0)));
+  const maxDur = enriched.reduce((max, r) => Number.isFinite(r.duration) ? Math.max(max, r.duration) : max, 1);
 
   if (st.error) return <ErrorNote error={st.error} />;
   if (!st.data) return <Loading what="stages" />;
@@ -590,7 +598,7 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
             </tr>
           </thead>
           <tbody>
-            {rows.slice(0, stageLimit).map((s) => {
+            {displayed.map((s) => {
               const key = `${s.stageId}.${s.attemptId}`;
               const isOpen = open === key;
               return [
@@ -645,9 +653,9 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
             })}
           </tbody>
         </table>
-        {rows.length > stageLimit && (
+        {rows.length > displayed.length && (
           <div className="px-4 py-3 border-t border-steel-2 bg-steel-1 flex items-center justify-between text-[12.5px]">
-            <span className="text-mist num">Showing {stageLimit} of {count(rows.length)} stages</span>
+            <span className="text-mist num">Showing {displayed.length} of {count(rows.length)} stages</span>
             <div className="flex gap-2">
               <button
                 type="button"
@@ -675,57 +683,56 @@ function StageDistribution({ id, attempt, stage, stageAttempt }: { id: string; a
   const d = useLoad(() => api.stageTasks(id, attempt, stage, stageAttempt), [id, attempt, stage, stageAttempt]);
   if (d.error) return <ErrorNote error={d.error} />;
   if (!d.data) return <Loading what="tasks" />;
-  const tasks = [...d.data.tasks].sort((a, b) => a.durationMs - b.durationMs);
-  if (tasks.length === 0) return <p className="text-mist py-3">No successful tasks retained for this stage.</p>;
-  const p50 = Math.max(1, tasks[Math.floor(tasks.length * 0.5)].durationMs);
-  const p95 = tasks[Math.min(tasks.length - 1, Math.floor(tasks.length * 0.95))].durationMs;
-  const p99 = tasks[Math.min(tasks.length - 1, Math.floor(tasks.length * 0.99))].durationMs;
-  const max = Math.max(1, tasks[tasks.length - 1].durationMs);
-  const skew = max / p50;
+  const { durations, retained, sample, p50, p95, p99, slowest } = d.data;
+  if (!slowest.length || p50 == null) return <p className="text-mist py-3">No successful tasks retained for this stage.</p>;
+  const max = slowest[0].durationMs;
+  const skew = p50 > 0 ? max / p50 : null;
   const w = 900;
   const h = 110;
-  const bw = w / tasks.length;
+  const bw = w / durations.length;
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 text-[12.5px] num">
-        <span className="font-semibold">{count(tasks.length)} tasks sorted by duration</span>
+        <span className="font-semibold">{count(retained)} retained successful tasks</span>
+        {sample < retained && <span className="text-mist">Percentiles sampled from {count(sample)} tasks</span>}
+        {durations.length < sample && <span className="text-mist">{count(durations.length)} duration bars</span>}
         <span className="text-mist">p50 {ms(p50)}</span>
         <span className="text-mist">p95 {ms(p95)}</span>
         <span className="text-mist">p99 {ms(p99)}</span>
         <span className="text-ink font-medium">max {ms(max)}</span>
         <span
           className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
-            skew >= 3
+            (skew ?? 0) >= 3
               ? "bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)]"
               : "bg-steel-2 text-mist"
           }`}
         >
-          {skew.toFixed(1)}× skew (max/p50)
+          {skew == null ? "Median is zero" : `${skew.toFixed(1)}× skew (max/p50)`}
         </span>
       </div>
       <div className="rounded-md border border-steel-2 bg-steel-0 p-2">
         <svg viewBox={`0 0 ${w} ${h}`} width="100%" height={h} preserveAspectRatio="none" role="img" aria-label="Task durations sorted, slowest on the right">
-          {tasks.map((t, i) => {
-            const bh = Math.max(2, (t.durationMs / max) * (h - 4));
-            const r = t.durationMs / p50;
+          {durations.map((duration, i) => {
+            const bh = Math.max(2, (duration / Math.max(1, max)) * (h - 4));
+            const r = duration / Math.max(1, p50);
             return (
               <rect
-                key={t.taskId}
+                key={i}
                 x={i * bw}
                 y={h - bh}
                 width={Math.max(bw - (bw > 3 ? 1 : 0), 0.6)}
                 height={bh}
                 fill={heat(Math.min(1, 0.1 + Math.log2(Math.max(r, 1)) / 3.2))}
               >
-                <title>{`Task ${t.taskId} (exec ${t.executorId}): ${ms(t.durationMs)}`}</title>
+                <title>{`${Math.round((i + 1) / durations.length * 100)}% · ${ms(duration)}`}</title>
               </rect>
             );
           })}
         </svg>
       </div>
       <div>
-        <div className="text-[11.5px] font-semibold uppercase tracking-wide text-mist mb-1.5">Top 5 slowest straggler tasks</div>
+        <div className="text-[11.5px] font-semibold uppercase tracking-wide text-mist mb-1.5">Slowest retained tasks</div>
         <div className="card overflow-x-auto">
           <table className="grid-table text-[12px]">
             <thead>
@@ -740,20 +747,17 @@ function StageDistribution({ id, attempt, stage, stageAttempt }: { id: string; a
               </tr>
             </thead>
             <tbody>
-              {tasks
-                .slice(-5)
-                .reverse()
-                .map((t) => (
+              {slowest.map((t) => (
                   <tr key={t.taskId}>
                     <td className="num font-medium">{t.taskId}</td>
                     <td className="code text-mist">{t.executorId}</td>
                     <td className="r num font-semibold text-[var(--color-heat-3)]">{ms(t.durationMs)}</td>
-                    <td className="r num text-mist">{t.inputBytes ? bytes(t.inputBytes) : "–"}</td>
-                    <td className="r num text-mist">{t.shuffleReadBytes ? bytes(t.shuffleReadBytes) : "–"}</td>
+                    <td className="r num text-mist">{bytes(t.inputBytes)}</td>
+                    <td className="r num text-mist">{bytes(t.shuffleReadBytes)}</td>
                     <td className={`r num ${t.spillBytes ? "text-fail font-medium" : "text-mist"}`}>
-                      {t.spillBytes ? bytes(t.spillBytes) : "–"}
+                      {bytes(t.spillBytes)}
                     </td>
-                    <td className="r num text-mist">{t.gcMs ? ms(t.gcMs) : "–"}</td>
+                    <td className="r num text-mist">{ms(t.gcMs)}</td>
                   </tr>
                 ))}
             </tbody>

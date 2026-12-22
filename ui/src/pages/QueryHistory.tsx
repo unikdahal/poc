@@ -7,7 +7,7 @@ import { navigate } from "../router";
 import { Icon } from "../components/Icon";
 import { CopyButton, Link } from "../components/ui";
 import { SqlHighlight } from "../components/SqlHighlight";
-import { clampWindow, makePresetWindow, MAX_WINDOW_MS, TimeWindowPicker, type TimeWindow } from "../components/TimeWindowPicker";
+import { clampWindow, initWindow, TimeWindowPicker, type TimeWindow } from "../components/TimeWindowPicker";
 
 const timeFormat = (seconds: boolean) => new Intl.DateTimeFormat(undefined, {
   hour: "2-digit", minute: "2-digit", second: seconds ? "2-digit" : undefined, hourCycle: "h23",
@@ -361,21 +361,6 @@ const DURATIONS: [string, number][] = [
   ["> 5 min", 300_000],
 ];
 
-function initWindow(p0: URLSearchParams): TimeWindow {
-  const f = Number(p0.get("from"));
-  const t = Number(p0.get("to"));
-  if (Number.isFinite(f) && Number.isFinite(t) && f > 0 && t > f) {
-    const c = clampWindow(f, t);
-    return { from: c.from, to: c.to, presetMs: null };
-  }
-  const preset = Number(p0.get("win"));
-  if (Number.isFinite(preset) && preset >= 60_000 && preset <= MAX_WINDOW_MS) {
-    return makePresetWindow(preset);
-  }
-  // Default to Last 6 hours (rolling, snappy, strictly <= 24h)
-  return makePresetWindow(6 * 60 * 60_000);
-}
-
 const identity = (row: QueryRow) => statementPath(row);
 
 function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
@@ -491,7 +476,9 @@ export function QueryHistoryPage({ search }: { search: string }) {
   const [reset, setReset] = useState(0);
   const [user, setUser] = useState(p0.get("user") ?? "");
   const [app, setApp] = useState(p0.get("app") ?? "");
-  const [state, setState] = useState(p0.get("state") ?? "");
+  const [reason, setReason] = useState(p0.get("reason") ?? "");
+  const [error, setError] = useState(p0.get("error") ?? "");
+  const [state, setState] = useState(reason || error ? "FAILED" : p0.get("state") ?? "");
   const [minDur, setMinDur] = useState(Number(p0.get("min") ?? 0));
   const [sort, setSort] = useState(p0.get("sort") ?? "start");
   const [fp, setFp] = useState(p0.get("fp") ?? "");
@@ -519,7 +506,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
 
 
   // Coalesce successive filter toggles. Text has already settled in the input.
-  const filters = JSON.stringify([user, app, state, minDur, sort, fp, limit, windowState]);
+  const filters = JSON.stringify([user, app, reason, error, state, minDur, sort, fp, limit, windowState]);
   const lastRequest = useRef({ filters, q });
   // Fetch statement stream + histogram in one request
   useEffect(() => {
@@ -527,7 +514,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
     setBusy(true);
     const fetchRows = () => {
       lastRequest.current = { filters, q };
-      searchQueries({ from, to, q, user, app, state, minDurationMs: minDur, sort, fp, limit }, controller.signal)
+      searchQueries({ from, to, q, user, app, reason, error, state, minDurationMs: minDur, sort, fp, limit }, controller.signal)
         .then((r) => {
           if (controller.signal.aborted) return;
           setRes(r);
@@ -546,6 +533,8 @@ export function QueryHistoryPage({ search }: { search: string }) {
       ...(q && { q }),
       ...(user && { user }),
       ...(app && { app }),
+      ...(reason && { reason }),
+      ...(error && { error }),
       ...(state && { state }),
       ...(minDur && { min: String(minDur) }),
       ...(sort !== "start" && { sort }),
@@ -556,7 +545,7 @@ export function QueryHistoryPage({ search }: { search: string }) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [filters, from, to, q, user, app, state, minDur, sort, fp, windowState.presetMs, tick, limit]);
+  }, [filters, from, to, q, user, app, reason, error, state, minDur, sort, fp, windowState.presetMs, tick, limit]);
 
   // keyboard: / to search, j/k to move, Enter to open profile, Esc to close
   const inputRef = useRef<HTMLInputElement>(null);
@@ -597,15 +586,15 @@ export function QueryHistoryPage({ search }: { search: string }) {
     return { p50, p95, totalSpill };
   }, [res]);
 
-  const filtered = Boolean(editing || q || user || app || state || fp || minDur);
+  const filtered = Boolean(editing || q || user || app || state || fp || minDur || reason || error);
   const clear = () => {
-    setQ(""); setReset((n) => n + 1); setEditing(false); setUser(""); setApp(""); setState(""); setFp(""); setMinDur(0); setSel(null);
+    setQ(""); setReset((n) => n + 1); setEditing(false); setUser(""); setApp(""); setReason(""); setError(""); setState(""); setFp(""); setMinDur(0); setSel(null);
   };
   const tabs = [
     ["", "All queries"], ["RUNNING", "Running"], ["FAILED", "Failed"], ["FINISHED", "Succeeded"],
   ];
   const counts = new Map(res?.facets.states);
-  const filterKey = JSON.stringify([q, user, app, state, minDur, sort, fp, windowState]);
+  const filterKey = JSON.stringify([q, user, app, reason, error, state, minDur, sort, fp, windowState]);
   useEffect(() => setSel(null), [filterKey]);
 
   return (
@@ -614,11 +603,11 @@ export function QueryHistoryPage({ search }: { search: string }) {
         <h1>Query history</h1>
         <div className="flex items-center gap-2">
           {lastUpdated && <span className="last-refresh">Updated {clock(lastUpdated)}</span>}
+          {state === "FAILED" && <Link className="control" to={`/failures?${new URLSearchParams({ from: String(from), to: String(to), q, app, user, error, reason, fp, min: String(minDur) })}`}>
+            <Icon name="activity" size={15} />Group failures
+          </Link>}
           <button className="control" title="Refresh queries" aria-label="Refresh queries" disabled={busy || editing} onClick={() => setTick((n) => n + 1)}>
             <Icon name="refresh" size={15} />
-          </button>
-          <button className="control export" title="Export loaded rows with SQL previews" disabled={!res?.hits.length} onClick={() => res && exportRows(res.hits, from)}>
-            <Icon name="download" size={15} />CSV
           </button>
         </div>
       </div>
@@ -645,9 +634,9 @@ export function QueryHistoryPage({ search }: { search: string }) {
       <section className="results card" aria-label="Query results" aria-busy={busy}>
         <div className="result-tabs">
           {tabs.map(([key, name]) => (
-            <button key={key} aria-pressed={key === state} onClick={() => setState(key)}>
+            <button key={key} aria-pressed={key === state} onClick={() => { setState(key); if (key !== "FAILED") { setReason(""); setError(""); } }}>
               {key && <StateDot state={key} />}{name}
-              {res && <span className="tab-count" title="Before text, user and duration filters">
+              {res && <span className="tab-count" title="Before SQL, user, duration and failure filters">
                 {count(key ? counts.get(key) ?? 0 : Array.from(counts.values()).reduce((sum, n) => sum + n, 0))}
               </span>}
             </button>
@@ -677,6 +666,8 @@ export function QueryHistoryPage({ search }: { search: string }) {
             <option value="duration">Longest</option><option value="input">Most read</option>
             <option value="spill">Most spill</option><option value="cpu">Most CPU</option><option value="cost">Highest cost</option>
           </select>
+          {reason && <button className="control" onClick={() => setReason("")}>{reason} ×</button>}
+          {error && <button className="control max-w-52" title={error} onClick={() => setError("")}><span className="truncate">Error · {error}</span> ×</button>}
           {fp && <button className="control" onClick={() => setFp("")}>Same template ×</button>}
           {filtered && <button className="reset" onClick={clear}>Clear filters</button>}
         </div>
@@ -701,9 +692,14 @@ export function QueryHistoryPage({ search }: { search: string }) {
             {telemetry.p50 != null && `Loaded rows · p50 ${ms(telemetry.p50)} · p95 ${ms(telemetry.p95!)}`}
             {telemetry.totalSpill > 0 && ` · ${bytes(telemetry.totalSpill)} spill`}
           </span>
-          <label>Load <select aria-label="Result limit" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-            {[200, 500, 1000, 5000].map((n) => <option key={n}>{n}</option>)}
-          </select></label>
+          <div className="flex items-center gap-3">
+            <label>Load <select aria-label="Result limit" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
+              {[200, 500, 1000, 5000].map((n) => <option key={n}>{n}</option>)}
+            </select></label>
+            <button className="control export" title="Export loaded rows with SQL previews" disabled={busy || editing || !!err || !res?.hits.length} onClick={() => res && exportRows(res.hits, res.from)}>
+              <Icon name="download" size={15} />Export CSV
+            </button>
+          </div>
         </footer>}
       </section>
       {picked.length > 0 && <aside className="compare-dock" aria-label="Selected for comparison">

@@ -7,6 +7,7 @@ of that it adds:
 
 - a searchable history of every SQL statement across all engines, Kyuubi
   engines included, by day and by SQL text;
+- a failure dashboard with trends, grouped errors and links to affected queries
 - automatic diagnosis of each run (skew, spill, GC time, lost executors,
   small files, idle cores, missed broadcast joins, streaming backlog);
 - Structured Streaming runs: rates, batch durations, state and sources;
@@ -317,12 +318,66 @@ With software rendering (llvmpipe), 500,000 synthetic tasks
 Remote text search waits 1.2 seconds after typing stops. Enter submits immediately. Drag on
 the chart to zoom, or pick a fixed window of up to 24 hours. The chart
 counts all matching statements. The latency percentiles and CSV export
-cover the loaded rows, from 200 to 5,000. CSV includes SQL previews. The
-inspector can copy the full SQL.
+cover the loaded rows, from 200 to 5,000. **Export CSV** sits beside the
+row limit in the results footer and includes SQL previews. The inspector
+can copy the full SQL.
+
+Search workers share one result limit per request. They scan long SQL in
+overlapping windows and only keep full result rows for the current leaders.
+The `ember-search` example `search_memory` measures Linux peak RSS. Run
+`cargo run -p ember-search --example search_memory -- /tmp/ember-bench write`
+with a new directory, then repeat with `history`, `text`, `failures` or `long`
+in place of `write` to measure each workload in a fresh process.
 
 Press `/` to search, `j` or `k` to inspect adjacent queries, `Enter` to open
 a profile and `Esc` to close the inspector. Use `Ctrl+K` or `Cmd+K` to
 find engines and pages, and `?` for the shortcut guide.
+
+**Failures** (`g f`) groups all visible indexed SQL statements marked
+`FAILED` by submission time, up to 24 hours. Canceled and incomplete
+statements and individual task retries are excluded. Search by error text
+or SQL, filter by user or engine, and select a chart bar to zoom.
+Select a reason for its latest error, SQL preview and suggested checks.
+**View matching queries** keeps the same time window and filters.
+**Compare with last success** looks up one earlier successful submission
+of the same SQL template across visible engines in the preceding 24 hours.
+Copied links pin the exact interval. Review filters for sensitive search
+terms before sharing a link or summary.
+
+Each statement contributes to one category. Classification checks the
+innermost recorded cause first, using the first 2,000 characters retained
+by Query history. Unrecognized and missing errors have their own groups.
+Failed query time sums known durations, including overlapping runs.
+Grouping uses the existing index and access controls, with one example and
+at most 96 time buckets per category per worker. SQL blocks are only
+decompressed for SQL text searches. The warehouse can stay disabled.
+
+**Recovered queries** lists successful statements with at least one failed
+task attempt. Sort by failed attempts, duration or submission time. A
+successful statement does not prove that every failed partition retried.
+
+**Spark events** reads the selected engine attempt on demand, even for
+non-SQL jobs. Open it from a failure, a query profile or an engine. The
+24-hour window applies to event completion or removal times. Each scan
+streams the attempt's log, so a short window on a long-running engine
+can still take time. It uses the shared replay limit and builds no
+application store. If access checks are enabled and the attempt has no
+indexed ACLs, Ember's permission check can require a normal replay.
+
+A statement trace uses the statement ID, job group or up to 32 SQL
+execution IDs. If Spark omitted that linkage, try **Whole engine**.
+A retry counts as recovered only when a later attempt of the same stage
+and partition launches after the failure and succeeds without speculation.
+Shuffle sources and executors running failed tasks are counted separately.
+Exit code 137 alone cannot establish an out-of-memory error. Ember has
+Spark event evidence only. Driver and executor console output is external.
+
+The scan counts matching events while keeping details for up to 128
+partitions (four most recent failures each), 128 executors and 64 job or
+stage incidents. It tracks up to 4,096 jobs and 4,096 stage links. Messages
+use Spark redaction settings and are shortened for display. A warning flags
+detail limits, skipped records over 1 MiB and parse errors. Missing events
+or links can make counts incomplete. Review copied evidence before sharing.
 
 **Engines** lists runs with severity, cost and findings. Search matches
 names, users, tags and the tables a run touched.
@@ -332,10 +387,31 @@ Each engine opens on **Overview**. Use **Health** for diagnostics, and **Jobs** 
 appear when the log includes those workloads. The other tabs cover
 executors, cost, and the Spark environment.
 
+**Execution plan** opens the longest SQL execution with a retained plan.
+Use the execution selector to switch both the graph and Comet diagnostics.
+Copy the URL to reopen that execution. The operator table supports filtering
+by name, description, table and stage. Plans over 250 nodes or 500 edges
+open in this table, with 40 operators per page. The graph layout loads on demand.
+
+Select a finding to see the underlying operator. Join expansion compares
+output rows with the larger of two measured inputs. **Heaviest path** sums
+one metric along a connected route from input to output. Missing readings
+contribute zero to that sum. Timers can overlap across tasks and operators,
+so use the stage durations to investigate elapsed time. A missing edge
+endpoint or cycle disables graph analysis.
+
+**Stage attempts** lists up to 200 attempts, longest first. Open a stage to
+inspect the five slowest retained successful tasks. Percentiles use the
+sorted duration at zero-based index `floor(p × count)`, with p between 0
+and 1 exclusive. Above 8,192 successes, Ember samples 8,192 evenly spaced
+tasks in task ID order for percentiles and the chart. The chart shows up to
+900 bars. The slowest tasks still come from all retained successes. Stage
+totals include retries.
+
 **SQL compare** uses the first checked statement as a baseline and the
 second as a candidate. Selections survive filter changes. From a profile,
 **Find matching runs** looks up the nearest visible statements with the
-same normalized SQL across engines. Comparisons use the longest execution
+same normalized SQL across engines. Comparisons use the longest execution with a retained plan
 for Comet diagnostics and statement totals for workload metrics.
 Native coverage counts Comet operators divided by native plus JVM operators.
 Transitions appear separately. Timers can overlap, and a JVM operator
@@ -361,13 +437,17 @@ view.
 | `GET /v2/apps/{id}/sql?from=&to=&status=&q=&sort=&limit=` | executions, status counts and duration percentiles for an engine |
 | `GET /v2/apps/{id}/comet` | Comet acceleration and fallback reasons |
 | `GET /v2/apps/{id}/sql/{exec}/graph` | plan graph with per-operator time, spill, shuffle and rows |
-| `GET /v2/apps/{id}/stages/{s}/{a}/skew` | per-task distribution of one stage |
+| `GET /v2/apps/{id}/stages/{s}/{a}/skew` | per-task distribution of one stage. Use `?compact=1` for bounded plot data, percentiles and five slowest tasks |
+| `GET /v2/apps/{id}/sql/{exec}/stages` | stage attempts and retained task statistics for an execution |
 | `GET /v2/tables`, `/v2/tables/{name}/runs` | lineage: which runs read or wrote a table |
 | `GET /v2/pipelines`, `/v2/pipelines/{fp}/trends?days=30` | runs grouped by normalised app name |
 | `GET /v2/diff?base=&target=` | config, totals, join-strategy and stage-time changes |
 | `POST /v2/sql` `{"sql": "..."}` | read-only SQL; tables `jobs`, `stages`, `tasks`, `executors`, `sql_executions`, `sql_plan_nodes`, `environment`, each with `date`, `app_id`, `attempt` columns |
 | `GET /v2/queries?from=&to=&q=&user=&state=&app=&minDurationMs=&fp=&sort=&limit=` | SQL statements submitted in `[from, to)` (epoch ms, at most 24 hours), with text snippets, facets and a histogram of matches |
-| `GET /v2/queries/{app}/{attempt\|_}/{key}[?plan=false]` | one statement with its SQL and the plan of its longest SQL execution. Use `plan=summary` for compact Comet diagnostics or `plan=false` to skip both |
+| `GET /v2/queries?failures=1&from=&to=&error=&q=` | failure summary with counts, trends, latest examples and affected user and engine counts. Use `reason` (exact group) and `error` (case-insensitive substring) on ordinary query searches to retrieve the matching statements |
+| `GET /v2/queries?recovered=1&from=&to=&sort=failedTasks` | successful statements with failed tasks and summary counts across the entire match |
+| `GET /v2/failure-events?app=&attempt=&from=&to=&statement=&executions=` | event evidence for one listed engine attempt. Optional statement and comma-separated execution IDs narrow the scan |
+| `GET /v2/queries/{app}/{attempt\|_}/{key}[?plan=false]` | one statement with its SQL and the longest retained SQL plan. Use `execution={id}` to select a retained execution listed in `planIds`. Use `plan=summary` for compact Comet diagnostics or `plan=false` to skip both |
 | `GET /v2/query-runs/{fingerprint}?around=&limit=` | runs of the same query nearest in time |
 | `GET /metrics` | Prometheus |
 | `GET /healthz`, `/readyz` | liveness; readiness (after the first scan of the log directory) |

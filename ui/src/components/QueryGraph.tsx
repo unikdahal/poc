@@ -1,3 +1,4 @@
+import { heavyPath, measured, tracePlan, type PlanIndex } from "./planAnalysis";
 import { SearchInput } from "./SearchInput";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import ELK from "elkjs/lib/elk.bundled.js";
@@ -8,7 +9,6 @@ import {
   compactBytes,
   compactCount,
   compactMs,
-  computeCriticalPath,
   edgeLabelAnchor,
   extractSubtitle,
   fmtHeatCompact,
@@ -61,7 +61,7 @@ interface NodeEnriched {
 
 const NODE_W = 268;
 const NODE_H = 92;
-const MIN_ZOOM = 0.2;
+const MIN_ZOOM = 0.02;
 const MAX_ZOOM = 2.2;
 const elk = new ELK();
 
@@ -85,12 +85,15 @@ function edgeVolumeLabel(fromNode: PlanNode | undefined): string | null {
 }
 
 export function QueryGraph({
-  graph,
+  graph, index, findings, onLayoutError,
   onStage,
   focusNodeId,
   focusNode,
 }: {
   graph: PlanGraph;
+  index: PlanIndex;
+  findings: { id: number; title: string; detail: string }[];
+  onLayoutError: () => void;
   onStage: (s: string) => void;
   focusNodeId?: number | null;
   focusNode?: { id: number; seq: number } | null;
@@ -105,9 +108,11 @@ export function QueryGraph({
   const [placed, setPlaced] = useState<LayoutResult | null>(null);
   const [selId, setSelId] = useState<number | null>(null);
   const [criticalOnly, setCriticalOnly] = useState(false);
+  const [trace, setTrace] = useState<"inputs" | "outputs" | null>(null);
+  const traced = useMemo(() => trace && selId != null ? tracePlan(index, selId, trace) : null, [index, selId, trace]);
   const [filterMode, setFilterMode] = useState<"all" | "spill" | "transition">("all");
   const [search, setSearch] = useState("");
-  const [searchIdx, setSearchIdx] = useState(0);
+  const [searchIdx, setSearchIdx] = useState(-1);
   const [expanded, setExpanded] = useState(false);
   const [showMinimap, setShowMinimap] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -129,6 +134,12 @@ export function QueryGraph({
 
   const nonClusterNodes = useMemo(() => graph.nodes.filter((n) => !n.isCluster), [graph]);
   const nodeById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph]);
+
+  const clusterSizes = useMemo(() => {
+    const sizes = new Map<number, number>();
+    for (const n of nonClusterNodes) if (n.cluster != null) sizes.set(n.cluster, (sizes.get(n.cluster) ?? 0) + 1);
+    return sizes;
+  }, [nonClusterNodes]);
 
   const totalTimeMs = useMemo(
     () => nonClusterNodes.reduce((s, n) => s + Math.max(0, n.heat.timeMs), 0),
@@ -199,7 +210,8 @@ export function QueryGraph({
       .slice(0, 5);
   }, [nonClusterNodes, by]);
 
-  const critical = useMemo(() => computeCriticalPath(graph, by), [graph, by]);
+  const critical = useMemo(() => heavyPath(index, by), [index, by]);
+  const activePath = traced ?? (criticalOnly && critical.total > 0 ? critical : null);
 
   const searchMatches = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -219,21 +231,27 @@ export function QueryGraph({
 
   // Reset selection when switching queries
   useEffect(() => {
-    setSelId(null);
+    setSelId(null); setTrace(null);
     setFilterMode("all");
     setSearch("");
-    setSearchIdx(0);
+    setSearchIdx(-1);
   }, [graph]);
 
   // ELK layout
   useEffect(() => {
-    const children = graph.nodes.filter((n) => n.isCluster || n.cluster == null);
+    const children = graph.nodes.filter(n => n.isCluster || n.cluster == null);
+    const members = new Map<number, PlanNode[]>();
+    for (const n of graph.nodes) {
+      if (n.cluster == null || n.isCluster) continue;
+      if (!members.has(n.cluster)) members.set(n.cluster, []);
+      members.get(n.cluster)!.push(n);
+    }
     const elkNode = (n: PlanNode): Record<string, unknown> =>
       n.isCluster
         ? {
             id: String(n.id),
             layoutOptions: { "elk.padding": "[top=32,left=14,bottom=14,right=14]" },
-            children: graph.nodes.filter((c) => c.cluster === n.id).map(elkNode),
+            children: (members.get(n.id) ?? []).map(elkNode),
           }
         : { id: String(n.id), width: NODE_W, height: NODE_H };
 
@@ -323,7 +341,7 @@ export function QueryGraph({
         collect(r as never);
         setPlaced({ nodes, clusters, edges, w: Math.max(1, r.width), h: Math.max(1, r.height) });
       })
-      .catch(() => setPlaced(null));
+      .catch(() => { if (live) onLayoutError(); });
 
     return () => {
       live = false;
@@ -342,15 +360,26 @@ export function QueryGraph({
       const sy = (vh - pad * 2) / layout.h;
       const scale = Math.max(MIN_ZOOM, Math.min(1, Math.min(sx, sy)));
       const tx = Math.max(pad, (vw - layout.w * scale) / 2);
-      const ty = Math.max(pad, Math.min(pad, (vh - layout.h * scale) / 2));
+      const ty = Math.max(pad, (vh - layout.h * scale) / 2);
       setView({ tx, ty, scale });
     },
     [placed],
   );
 
-  // Auto-fit when layout finishes
+  // Refit on canvas resize, including inspector toggles and rotation.
   useEffect(() => {
-    if (placed) fitToView(placed);
+    const vp = viewportRef.current;
+    if (!vp || !placed) return;
+    fitToView(placed);
+    let w = vp.clientWidth, h = vp.clientHeight;
+    const observer = new ResizeObserver(() => {
+      if (vp.clientWidth === w && vp.clientHeight === h) return;
+      w = vp.clientWidth;
+      h = vp.clientHeight;
+      fitToView(placed);
+    });
+    observer.observe(vp);
+    return () => observer.disconnect();
   }, [placed, fitToView]);
 
   // Center viewport on a specific node ID
@@ -378,11 +407,12 @@ export function QueryGraph({
   const extFocusSeq = focusNode?.seq ?? 0;
   useEffect(() => {
     if (extFocusId == null) return;
+    setTrace(null); setCriticalOnly(false); setFilterMode("all"); setSearch("");
     setSelId(extFocusId);
     setInspectorOpen(true);
     centerOnNode(extFocusId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [extFocusId, extFocusSeq]);
+  }, [extFocusId, extFocusSeq, placed]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -395,11 +425,11 @@ export function QueryGraph({
         }
         return;
       }
-      if (e.key === "/") {
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         searchRef.current?.focus();
       } else if (e.key === "Escape") {
-        setSelId(null);
+        setSelId(null); setTrace(null);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -475,7 +505,7 @@ export function QueryGraph({
 
   const jumpSearch = (delta: number) => {
     if (searchMatches.length === 0) return;
-    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length;
+    const next = searchIdx < 0 ? (delta < 0 ? searchMatches.length - 1 : 0) : (searchIdx + delta + searchMatches.length) % searchMatches.length;
     setSearchIdx(next);
     selectAndCenter(searchMatches[next]);
   };
@@ -485,14 +515,15 @@ export function QueryGraph({
 
   // Determine whether a node is emphasized or dimmed by active filters
   const isNodeHighlighted = (id: number): boolean => {
+    if (activePath) return activePath.nodeIds.has(id);
     if (search.trim()) return searchMatchSet.has(id);
     if (filterMode === "spill") return (nodeById.get(id)?.heat.spillBytes ?? 0) > 0;
     if (filterMode === "transition") return enriched.get(id)?.meta.isTransition ?? false;
-    if (criticalOnly) return critical.nodeIds.has(id);
+
     return true;
   };
 
-  const hasActiveDimming = Boolean(search.trim()) || filterMode !== "all" || criticalOnly;
+  const hasActiveDimming = Boolean(search.trim()) || filterMode !== "all" || Boolean(activePath);
 
   // Minimap geometry
   const MINI_W = 168;
@@ -515,7 +546,7 @@ export function QueryGraph({
                 key={k}
                 role="radio"
                 aria-checked={by === k}
-                onClick={() => setBy(k)}
+                onClick={() => { setBy(k); setCriticalOnly(false); }}
                 className={`px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
                   by === k ? "bg-steel-0 text-ink shadow-xs" : "text-mist hover:text-ink"
                 }`}
@@ -538,21 +569,23 @@ export function QueryGraph({
 
           {/* Critical path toggle */}
           <button
-            onClick={() => setCriticalOnly((v) => !v)}
+            disabled={!critical.total}
+            aria-pressed={criticalOnly && critical.total > 0}
+            onClick={() => { setTrace(null); setCriticalOnly(v => !v); setFilterMode("all"); setSearch(""); }}
             className={`px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors ${
               criticalOnly
                 ? "border-[var(--color-line-heat)] bg-[var(--color-tint-heat)] text-[var(--color-heat-3)]"
                 : "border-steel-2 bg-steel-0 text-mist hover:text-ink"
             }`}
-            title="Highlight the heaviest bottleneck path through the DAG"
+            title={critical.total ? "Highest sum of recorded values along a data flow path" : "No positive measurement for this metric"}
           >
-            Critical path
+            Heaviest path
           </button>
 
           {/* Spill filter (auto-shown when plan spills) */}
           {planStats.spillNodes > 0 && (
             <button
-              onClick={() => setFilterMode((m) => (m === "spill" ? "all" : "spill"))}
+              onClick={() => { setTrace(null); setCriticalOnly(false); setSearch(""); setFilterMode(m => m === "spill" ? "all" : "spill"); }}
               className={`px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors ${
                 filterMode === "spill"
                   ? "border-[var(--color-line-fail)] bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)]"
@@ -566,7 +599,7 @@ export function QueryGraph({
           {/* Columnar / Comet transition filter (auto-shown when present) */}
           {planStats.transitionCount > 0 && (
             <button
-              onClick={() => setFilterMode((m) => (m === "transition" ? "all" : "transition"))}
+              onClick={() => { setTrace(null); setCriticalOnly(false); setSearch(""); setFilterMode(m => m === "transition" ? "all" : "transition"); }}
               className={`px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors ${
                 filterMode === "transition"
                   ? "border-[var(--color-line-heat)] bg-[var(--color-tint-mark)] text-[var(--color-ink-mark)]"
@@ -587,8 +620,9 @@ export function QueryGraph({
               type="text"
               value={search}
               onCommit={(text) => {
+                setTrace(null); setCriticalOnly(false); setFilterMode("all");
                 setSearch(text);
-                setSearchIdx(0);
+                setSearchIdx(-1);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") jumpSearch(e.shiftKey ? -1 : 1);
@@ -599,7 +633,7 @@ export function QueryGraph({
             {search.trim() && (
               <div className="absolute right-1 flex items-center gap-0.5 text-[11px] text-mist">
                 <span className="num px-1">
-                  {searchMatches.length > 0 ? `${searchIdx + 1}/${searchMatches.length}` : "0"}
+                  {searchMatches.length > 0 ? (searchIdx < 0 ? searchMatches.length : `${searchIdx + 1}/${searchMatches.length}`) : "0"}
                 </span>
                 <button
                   type="button"
@@ -661,6 +695,11 @@ export function QueryGraph({
         </div>
       </div>
 
+      {activePath && <div className="plan-warning">
+        {traced ? `${traced.nodeIds.size} operators including #${selId} · Tracing ${trace}` :
+          `${fmtHeatFull(by, critical.total)} across ${critical.nodeIds.size} operators · Sum of recorded ${HEAT_LABEL[by].toLowerCase()} values along one path.`}
+        <button className="ml-3 underline" onClick={() => { setTrace(null); setCriticalOnly(false); }}>Clear highlight</button>
+      </div>}
       {/* Top Bottlenecks quick-jump bar */}
       {bottlenecks.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
@@ -762,7 +801,7 @@ export function QueryGraph({
               <g transform={`translate(${view.tx},${view.ty}) scale(${view.scale})`}>
                 {/* WholeStageCodegen Clusters */}
                 {placed.clusters.map((c) => {
-                  const childCount = graph.nodes.filter((n) => n.cluster === c.id).length;
+                  const childCount = clusterSizes.get(c.id) ?? 0;
                   return (
                     <g key={c.id} opacity={hasActiveDimming ? 0.65 : 1}>
                       <rect
@@ -795,13 +834,13 @@ export function QueryGraph({
                 {/* Edges with volume scaling & inline row/byte labels */}
                 {placed.edges.map((e) => {
                   const fromNode = nodeById.get(e.from);
-                  const isCrit = critical.edgeIndices.has(e.index);
-                  const dimmed = hasActiveDimming && !(criticalOnly && isCrit);
+                  const isCrit = activePath?.edgeIndices.has(e.index);
+                  const dimmed = hasActiveDimming && !(isCrit);
                   const flowRatio = fromNode
                     ? Math.log10(1 + Math.max(fromNode.heat.rows, fromNode.heat.shuffleBytes > 0 ? 100 : 0)) /
                       Math.max(1, Math.log10(1 + maxEdgeRows))
                     : 0;
-                  const strokeW = isCrit && criticalOnly ? 2.8 : 1.3 + flowRatio * 2.4;
+                  const strokeW = isCrit ? 2.8 : 1.3 + flowRatio * 2.4;
                   const pathD = roundedOrthogonalPath(e.pts, 8);
                   const volLabel = view.scale >= 0.55 ? edgeVolumeLabel(fromNode) : null;
                   const anchor = volLabel ? edgeLabelAnchor(e.pts) : null;
@@ -812,10 +851,10 @@ export function QueryGraph({
                       <path
                         d={pathD}
                         fill="none"
-                        stroke={isCrit && criticalOnly ? "var(--color-heat-2)" : "var(--color-faint)"}
+                        stroke={isCrit ? "var(--color-heat-2)" : "var(--color-faint)"}
                         strokeWidth={strokeW}
-                        strokeOpacity={isCrit && criticalOnly ? 0.95 : 0.65}
-                        markerEnd={isCrit && criticalOnly ? `url(#${arrowHotId})` : `url(#${arrowId})`}
+                        strokeOpacity={isCrit ? 0.95 : 0.65}
+                        markerEnd={isCrit ? `url(#${arrowHotId})` : `url(#${arrowId})`}
                       />
                       {volLabel && anchor && (
                         <g transform={`translate(${anchor[0] - pillW / 2}, ${anchor[1] - 9})`}>
@@ -869,7 +908,7 @@ export function QueryGraph({
                   }
                   if (info.skew != null) {
                     pills.push({
-                      label: `SKEW ${info.skew.toFixed(1)}x`,
+                      label: `SPREAD ${info.skew.toFixed(1)}x`,
                       bg: "#ea580c22",
                       fg: "#ea580c",
                     });
@@ -929,7 +968,7 @@ export function QueryGraph({
                       }}
                       tabIndex={0}
                       role="button"
-                      aria-label={`${p.node.name}: ${fmtHeatFull(by, v)}`}
+                      aria-label={`${p.node.name} · ${measured(p.node, by) ? fmtHeatFull(by, v) : "No measurement"}`}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
@@ -1192,11 +1231,11 @@ export function QueryGraph({
                       )}
                       {selEnriched.skew != null && (
                         <span className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold bg-[var(--color-tint-heat)] text-[var(--color-heat-3)]">
-                          SKEW {selEnriched.skew.toFixed(1)}x
+                          SPREAD {selEnriched.skew.toFixed(1)}x
                         </span>
                       )}
                     </div>
-                    <h3 className="font-semibold text-[15px] leading-snug break-words">{selNode.name}</h3>
+                    <h3 className="font-semibold text-[15px] leading-snug break-words">#{selNode.id} · {selNode.name}</h3>
                     {selNode.table && (
                       <p className="text-[12px] code text-mist mt-0.5 truncate" title={selNode.table}>
                         {tableName(selNode.table)}
@@ -1212,7 +1251,7 @@ export function QueryGraph({
                       Center
                     </button>
                     <button
-                      onClick={() => setSelId(null)}
+                      onClick={() => { setSelId(null); setTrace(null); }}
                       className="px-2 py-1 rounded border border-steel-2 text-[11.5px] text-mist hover:text-ink"
                       title="Back to plan overview (Esc)"
                     >
@@ -1221,10 +1260,32 @@ export function QueryGraph({
                   </div>
                 </div>
 
+                <div className="flex gap-2 flex-wrap">
+                  {(["inputs", "outputs"] as const).map(dir => <button key={dir} className="control" aria-pressed={trace === dir}
+                    disabled={!index[dir].get(selNode.id)?.length}
+                    onClick={() => { setCriticalOnly(false); setSearch(""); setFilterMode("all"); setTrace(trace === dir ? null : dir); fitToView(); }}>
+                    Trace {dir}
+                  </button>)}
+                </div>
+                {findings.filter(f => f.id === selNode.id).map(f =>
+                  <div className="plan-warning" key={f.title}><strong>{f.title}</strong><p>{f.detail}</p></div>)}
+                {(["inputs", "outputs"] as const).map(dir => {
+                  const ids = index[dir].get(selNode.id) ?? [];
+                  return ids.length > 0 && <div key={dir} className="plan-neighbors">
+                    <strong>{dir === "inputs" ? "Inputs" : "Consumers"}</strong>
+                    {ids.map(i => {
+                      const n = nodeById.get(dir === "inputs" ? graph.edges[i].from : graph.edges[i].to)!;
+                      return <button key={i} onClick={() => selectAndCenter(n.id)}>
+                        <span className="truncate">#{n.id} · {n.name}</span>
+                        <span>{measured(n, "rows") ? compactCount(n.heat.rows) + " rows" : "View"} →</span>
+                      </button>;
+                    })}
+                  </div>;
+                })}
                 {/* Stage links */}
                 {selNode.stages.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                    <span className="text-mist">Stages:</span>
+                    <span className="text-mist">Metric peaks</span>
                     {selNode.stages.map((s) => (
                       <button
                         key={s}
@@ -1240,39 +1301,39 @@ export function QueryGraph({
                 {/* 2x2 KPI tiles */}
                 <div className="grid grid-cols-2 gap-2">
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
-                    <div className="text-[11px] text-mist">Operator time</div>
+                    <div className="text-[11px] text-mist">Recorded timing</div>
                     <div className="num text-[15px] font-semibold mt-0.5">
-                      {selNode.heat.timeMs > 0 ? ms(selNode.heat.timeMs) : "–"}
+                      {measured(selNode, "timeMs") ? ms(selNode.heat.timeMs) : "–"}
                     </div>
                     {selEnriched.timeShare >= 0.01 && (
                       <div className="text-[11px] text-[var(--color-heat-3)] num font-medium">
-                        {Math.round(selEnriched.timeShare * 100)}% of plan time
+                        {Math.round(selEnriched.timeShare * 100)}% of recorded timing
                       </div>
                     )}
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
                     <div className="text-[11px] text-mist">Rows out</div>
                     <div className="num text-[15px] font-semibold mt-0.5">
-                      {selNode.heat.rows > 0 ? compactCount(selNode.heat.rows) : "–"}
+                      {measured(selNode, "rows") ? compactCount(selNode.heat.rows) : "–"}
                     </div>
                     {selNode.heat.rows > 0 && (
                       <div className="text-[11px] text-mist num">{count(selNode.heat.rows)}</div>
                     )}
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
-                    <div className="text-[11px] text-mist">Shuffle</div>
+                    <div className="text-[11px] text-mist">Shuffle write</div>
                     <div className="num text-[15px] font-semibold mt-0.5">
-                      {selNode.heat.shuffleBytes > 0 ? bytes(selNode.heat.shuffleBytes) : "–"}
+                      {measured(selNode, "shuffleBytes") ? bytes(selNode.heat.shuffleBytes) : "–"}
                     </div>
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
-                    <div className="text-[11px] text-mist">Disk spill</div>
+                    <div className="text-[11px] text-mist">Spill</div>
                     <div
                       className={`num text-[15px] font-semibold mt-0.5 ${
                         selNode.heat.spillBytes > 0 ? "text-fail" : ""
                       }`}
                     >
-                      {selNode.heat.spillBytes > 0 ? bytes(selNode.heat.spillBytes) : "none"}
+                      {measured(selNode, "spillBytes") ? bytes(selNode.heat.spillBytes) : "–"}
                     </div>
                   </div>
                 </div>
@@ -1286,11 +1347,11 @@ export function QueryGraph({
                     <p className="text-[12.5px] text-mist">No SQL metrics recorded for this operator.</p>
                   ) : (
                     <div className="divide-y divide-steel-2 border border-steel-2 rounded-md overflow-hidden">
-                      {selNode.metrics.map((m) => {
+                      {selNode.metrics.map((m, i) => {
                         const parsed = parseMetricDistribution(m.value);
                         const skewed = parsed.skewRatio != null && parsed.skewRatio >= 3;
                         return (
-                          <div key={m.name} className="px-3 py-2 bg-steel-0 text-[12.5px]">
+                          <div key={m.id ?? i} className="px-3 py-2 bg-steel-0 text-[12.5px]">
                             <div className="flex items-baseline justify-between gap-2">
                               <span className="text-mist truncate" title={m.name}>
                                 {m.name}
@@ -1307,7 +1368,7 @@ export function QueryGraph({
                                 </span>
                                 {skewed && (
                                   <span className="px-1.5 py-0.2 rounded bg-[var(--color-tint-heat)] text-[var(--color-heat-3)] font-semibold">
-                                    {parsed.skewRatio!.toFixed(1)}x skew
+                                    {parsed.skewRatio!.toFixed(1)}x max / median
                                   </span>
                                 )}
                               </div>
@@ -1353,7 +1414,7 @@ export function QueryGraph({
                 <div>
                   <h3 className="font-semibold text-[14.5px]">Plan overview</h3>
                   <p className="text-[12px] text-mist mt-0.5">
-                    Click any operator in the DAG to inspect its task skew and metrics.
+                    Select an operator to trace its inputs and inspect recorded metrics.
                   </p>
                 </div>
 
@@ -1366,20 +1427,20 @@ export function QueryGraph({
                     </div>
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
-                    <div className="text-[11px] text-mist">Operator time</div>
+                    <div className="text-[11px] text-mist">Recorded timing</div>
                     <div className="num text-[15px] font-semibold">
                       {totalTimeMs > 0 ? ms(totalTimeMs) : "–"}
                     </div>
                     {planStats.skewCount > 0 && (
                       <div className="text-[11px] text-[var(--color-heat-3)]">
-                        {planStats.skewCount} skewed op{planStats.skewCount > 1 ? "s" : ""}
+                        {planStats.skewCount} high-spread op{planStats.skewCount > 1 ? "s" : ""}
                       </div>
                     )}
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
-                    <div className="text-[11px] text-mist">Total shuffle</div>
+                    <div className="text-[11px] text-mist">Shuffle writes</div>
                     <div className="num text-[15px] font-semibold">
-                      {planStats.totalShuffle > 0 ? bytes(planStats.totalShuffle) : "none"}
+                      {nonClusterNodes.some(n => measured(n, "shuffleBytes")) ? bytes(planStats.totalShuffle) : "–"}
                     </div>
                   </div>
                   <div className="rounded-md bg-steel-1 border border-steel-2 px-3 py-2">
@@ -1389,7 +1450,7 @@ export function QueryGraph({
                         planStats.totalSpill > 0 ? "text-fail" : ""
                       }`}
                     >
-                      {planStats.totalSpill > 0 ? bytes(planStats.totalSpill) : "none"}
+                      {nonClusterNodes.some(n => measured(n, "spillBytes")) ? bytes(planStats.totalSpill) : "–"}
                     </div>
                   </div>
                 </div>

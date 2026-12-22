@@ -98,44 +98,22 @@ fn dot_node(n: &PlanNode, metrics: &HashMap<i64, String>) -> String {
     }
 }
 
-struct Builder {
+struct Builder<'a> {
     next_id: i64,
     nodes: Vec<PlanNode>,
     edges: Vec<(i64, i64)>,
-    /// (plan identity key, node id)
-    exchanges: Vec<(String, i64)>,
+    // Borrow the original subtrees. Serializing each nested exchange into
+    // a string key duplicates every descendant for every ancestor.
+    exchanges: Vec<(&'a SparkPlanInfo, i64)>,
 }
 
-/// SparkPlanInfo equality is structural (case class).
-fn plan_key(p: &SparkPlanInfo) -> String {
-    fn rec(p: &SparkPlanInfo, out: &mut String) {
-        out.push_str(&p.node_name);
-        out.push('\u{1}');
-        out.push_str(&p.simple_string);
-        out.push('\u{1}');
-        for m in &p.metrics {
-            out.push_str(&format!("{}:{}:{};", m.name, m.accumulator_id, m.metric_type));
-        }
-        out.push('[');
-        for c in &p.children {
-            rec(c, out);
-            out.push(',');
-        }
-        out.push(']');
-    }
-    let mut s = String::new();
-    rec(p, &mut s);
-    s
-}
-
-impl Builder {
+impl<'a> Builder<'a> {
     fn exchange(&self, p: &SparkPlanInfo) -> Option<i64> {
-        let k = plan_key(p);
-        self.exchanges.iter().find(|(kk, _)| *kk == k).map(|x| x.1)
+        self.exchanges.iter().find(|(plan, _)| *plan == p).map(|x| x.1)
     }
 
     /// `subgraph` is the index in `self.nodes` of the WholeStageCodegen cluster.
-    fn build(&mut self, p: &SparkPlanInfo, parent: Option<i64>, subgraph: Option<usize>) {
+    fn build(&mut self, p: &'a SparkPlanInfo, parent: Option<i64>, subgraph: Option<usize>) {
         let name = p.node_name.as_str();
         if name.starts_with("WholeStageCodegen") {
             let id = self.next_id;
@@ -218,7 +196,7 @@ impl Builder {
             Some(i) => self.nodes[i].cluster.as_mut().unwrap().push(node),
         }
         if name.contains("Exchange") || name == "Subquery" {
-            self.exchanges.push((plan_key(p), id));
+            self.exchanges.push((p, id));
         }
         if let Some(par) = parent {
             self.edges.push((id, par));
@@ -355,17 +333,19 @@ struct LiveStageMetrics {
     num_tasks: i32,
     accum_types: SharedTypes,
     task_indices: HashMap<i64, i32>,
-    completed: HashSet32,
+    // One current contributor per partition. The first success freezes
+    // that slot, so a speculative loser cannot change its value or owner.
+    contributors: HashMap<i32, TaskSample>,
     /// accum id -> values per task index (insertion order of ids kept)
     task_metrics: Vec<(i64, Vec<i64>)>,
     task_metrics_idx: HashMap<i64, usize>,
-    /// accum id -> (max value, task id)
-    max_values: Vec<(i64, i64, i64)>,
-    max_idx: HashMap<i64, usize>,
 }
 
-#[derive(Default, Clone)]
-struct HashSet32(std::collections::HashSet<i32>);
+#[derive(Clone, Copy)]
+struct TaskSample {
+    task_id: i64,
+    successful: bool,
+}
 
 impl LiveStageMetrics {
     fn new(stage_id: i32, attempt_id: i32, num_tasks: i32, accum_types: SharedTypes) -> Self {
@@ -375,11 +355,9 @@ impl LiveStageMetrics {
             num_tasks,
             accum_types,
             task_indices: HashMap::new(),
-            completed: HashSet32::default(),
+            contributors: HashMap::new(),
             task_metrics: vec![],
             task_metrics_idx: HashMap::new(),
-            max_values: vec![],
-            max_idx: HashMap::new(),
         }
     }
 
@@ -390,15 +368,27 @@ impl LiveStageMetrics {
                 None => return,
             }
         } else {
-            self.task_indices.insert(task_id, event_idx);
+            // TaskEnd already carries its index. Only live tasks need
+            // reverse lookups for subsequent heartbeat updates.
+            self.task_indices.remove(&task_id);
             event_idx
         };
-        if self.completed.0.contains(&task_idx) {
-            return;
+        if task_idx < 0 || task_idx >= self.num_tasks { return; }
+        if let Some(prev) = self.contributors.get(&task_idx) {
+            if prev.successful { return; }
+            if prev.task_id != task_id {
+                // A replacement may omit some of the failed attempt's
+                // accumulators. Never carry them into its final totals.
+                for (_, values) in &mut self.task_metrics {
+                    values[task_idx as usize] = 0;
+                }
+            }
         }
+        self.contributors.insert(task_idx, TaskSample { task_id, successful: finished });
+        let types = self.accum_types.lock().unwrap();
         for acc in accums {
             let Some(update) = &acc.update else { continue };
-            let Some(mtype) = self.accum_types.lock().unwrap().get(&acc.id).cloned() else { continue };
+            if !types.contains_key(&acc.id) { continue; }
             let value = update.as_long().unwrap_or(0);
             let slot = match self.task_metrics_idx.get(&acc.id) {
                 Some(i) => *i,
@@ -408,49 +398,33 @@ impl LiveStageMetrics {
                     self.task_metrics.len() - 1
                 }
             };
-            if let Some(v) = self.task_metrics[slot].1.get_mut(task_idx as usize) {
-                *v = value;
-            }
-            if mtype != "sum" {
-                match self.max_idx.get(&acc.id) {
-                    None => {
-                        self.max_values.push((acc.id, value, task_id));
-                        self.max_idx.insert(acc.id, self.max_values.len() - 1);
-                    }
-                    Some(i) => {
-                        let e = &mut self.max_values[*i];
-                        if value > e.1 {
-                            e.1 = value;
-                            e.2 = task_id;
-                        }
-                    }
-                }
-            }
-        }
-        if finished {
-            self.completed.0.insert(task_idx);
+            self.task_metrics[slot].1[task_idx as usize] = value;
         }
     }
 }
 
 /// `MetricUtils.stringValue`
 pub fn metric_string_value(metric_type: &str, values: &[i64], max_metrics: &[i64]) -> String {
+    format_metric(metric_type, values.iter().copied(), max_metrics)
+}
+
+fn format_metric(metric_type: &str, values: impl Iterator<Item = i64>, max_metrics: &[i64]) -> String {
+    if metric_type == "sum" {
+        return group_thousands(values.fold(0i64, i64::wrapping_add));
+    }
     let task_info = if max_metrics.is_empty() {
         "(driver)".to_string()
     } else {
         format!("(stage {}.{}: task {})", max_metrics[1], max_metrics[2], max_metrics[3])
     };
     const SUFFIX: &str = "(min, med, max (stageId: taskId))";
-    if metric_type == "sum" {
-        return group_thousands(values.iter().fold(0i64, |a, b| a.wrapping_add(*b)));
-    }
     if metric_type == "average" {
-        let mut valid: Vec<i64> = values.iter().copied().filter(|v| *v > 0).collect();
+        let mut valid: Vec<i64> = values.filter(|v| *v > 0).collect();
         let f = |v: i64| number_format_decimal(v as f64 / 10.0);
         if valid.len() <= 1 {
             return f(valid.first().copied().unwrap_or(0));
         }
-        valid.sort();
+        valid.sort_unstable();
         return format!(
             "{SUFFIX}:\n({}, {}, {} {task_info})",
             f(valid[0]),
@@ -464,11 +438,11 @@ pub fn metric_string_value(metric_type: &str, values: &[i64], max_metrics: &[i64
         "nsTiming" => Box::new(|d: i64| ms_duration_to_string(d / 1_000_000)),
         _ => return "N/A".to_string(),
     };
-    let mut valid: Vec<i64> = values.iter().copied().filter(|v| *v >= 0).collect();
+    let mut valid: Vec<i64> = values.filter(|v| *v >= 0).collect();
     if valid.len() <= 1 {
         return fmt(valid.first().copied().unwrap_or(0));
     }
-    valid.sort();
+    valid.sort_unstable();
     let sum = valid.iter().fold(0i64, |a, b| a.wrapping_add(*b));
     format!(
         "total {SUFFIX}\n{} ({}, {}, {} {task_info})",
@@ -553,7 +527,7 @@ impl SqlListener {
                 e.details = d.details.clone();
                 e.physical_plan_description = d.physical_plan_description.clone();
                 e.modified_configs = d.modified_configs.clone();
-                e.add_metrics(&d.metrics.clone());
+                e.add_metrics(&d.metrics);
                 e.submission_time = d.submission_time;
                 e.completion_time = d.completion_time;
                 e.jobs = d.jobs.clone();
@@ -575,7 +549,9 @@ impl SqlListener {
         }
         if has_types {
             for (sid, ntasks) in stages {
-                self.stage_metrics.insert(*sid, LiveStageMetrics::new(*sid, 0, *ntasks, types.clone()));
+                // A second job can list an already completed shuffle. A new
+                // attempt is identified by StageSubmitted, not by JobStart.
+                self.stage_metrics.entry(*sid).or_insert_with(|| LiveStageMetrics::new(*sid, 0, *ntasks, types.clone()));
             }
         }
         self.update(store, exec_id, true);
@@ -691,12 +667,6 @@ impl SqlListener {
             self.remove_stale_metrics(id);
             self.live.get_mut(&id).unwrap().end_events += 1;
             self.update(store, id, true);
-        } else {
-            // already written and removed by `update`; Spark's async block still
-            // operates on the detached object and writes it again.
-            if let Some(d) = store.sql_executions.get(&id).cloned() {
-                let _ = d;
-            }
         }
     }
 
@@ -712,60 +682,49 @@ impl SqlListener {
         if let Some(v) = &e.metrics_values {
             return (v.clone(), e.metric_totals.clone().unwrap_or_default());
         }
-        let accum_ids: std::collections::HashSet<i64> = e.metrics.iter().map(|m| m.accumulator_id).collect();
-        // last metric definition per accumulator wins (Map construction)
-        let mut agg_type: HashMap<i64, String> = HashMap::new();
-        for m in &e.metrics {
-            agg_type.insert(m.accumulator_id, m.metric_type.clone());
-        }
+        // The last definition of each accumulator wins, including AQE updates.
+        let agg_type: HashMap<_, _> = e.metrics.iter().map(|m| (m.accumulator_id, m.metric_type.as_str())).collect();
         // exec.stages is a Scala immutable Set: iterate in its order
         let order = crate::compat::scala_order::immutable_order(&e.stage_order);
         let live_stages: Vec<&LiveStageMetrics> =
             order.into_iter().filter_map(|i| self.stage_metrics.get(&e.stage_order[i])).collect();
-        let mut all: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut all: HashMap<i64, Vec<&[i64]>> = HashMap::new();
         let mut maxes: HashMap<i64, [i64; 4]> = HashMap::new();
         for sm in &live_stages {
             for (aid, vals) in &sm.task_metrics {
-                if accum_ids.contains(aid) {
-                    all.entry(*aid).or_default().extend_from_slice(vals);
-                }
-            }
-        }
-        for sm in &live_stages {
-            for (aid, value, task_id) in &sm.max_values {
-                if !accum_ids.contains(aid) {
-                    continue;
-                }
-                let entry = maxes.entry(*aid).or_insert([*value, sm.stage_id as i64, sm.attempt_id as i64, *task_id]);
-                if *value > entry[0] {
-                    *entry = [*value, sm.stage_id as i64, sm.attempt_id as i64, *task_id];
+                let Some(&kind) = agg_type.get(aid) else { continue };
+                all.entry(*aid).or_default().push(vals);
+                if kind == "sum" { continue; }
+                // Choose the peak from the same final slots as the totals.
+                // A larger transient value may have belonged to a failed task.
+                let mut peak = maxes.get(aid).map_or(i64::MIN, |m| m[0]);
+                for (idx, &value) in vals.iter().enumerate() {
+                    if value > peak && let Some(sample) = sm.contributors.get(&(idx as i32)) {
+                        maxes.insert(*aid, [value, sm.stage_id as i64, sm.attempt_id as i64, sample.task_id]);
+                        peak = value;
+                    }
                 }
             }
         }
         for (aid, value) in &e.driver_accum_updates {
-            if !accum_ids.contains(aid) {
+            if !agg_type.contains_key(aid) {
                 continue;
             }
-            match all.get_mut(aid) {
-                Some(prev) => {
-                    if let Some(m) = maxes.get(aid)
-                        && *value > m[0] {
-                            maxes.remove(aid);
-                        }
-                    prev.push(*value);
-                }
-                None => {
-                    all.insert(*aid, vec![*value]);
-                }
+            if maxes.get(aid).is_some_and(|m| *value > m[0]) {
+                maxes.remove(aid);
             }
+            all.entry(*aid).or_default().push(std::slice::from_ref(value));
         }
         let mut out = HashMap::new();
         let mut totals = HashMap::new();
-        for (aid, values) in all {
-            totals.insert(aid, values.iter().filter(|v| **v >= 0).fold(0i64, |a, b| a.wrapping_add(*b)));
-            let t = agg_type.get(&aid).cloned().unwrap_or_else(|| "sum".into());
-            let max = maxes.get(&aid).map(|m| m.to_vec()).unwrap_or_default();
-            let s = if t.starts_with("v2Custom_") { "N/A".to_string() } else { metric_string_value(&t, &values, &max) };
+        // Stream sums directly from the stage arrays. Only one distribution
+        // at a time needs scratch space for median selection.
+        for (aid, chunks) in all {
+            let values = chunks.iter().flat_map(|chunk| chunk.iter().copied());
+            totals.insert(aid, values.clone().filter(|v| *v >= 0).fold(0i64, i64::wrapping_add));
+            let t = agg_type[&aid];
+            let max = maxes.get(&aid).map_or(&[][..], |m| m.as_slice());
+            let s = if t.starts_with("v2Custom_") { "N/A".to_string() } else { format_metric(t, values, max) };
             out.insert(aid, s);
         }
         (out, totals)
@@ -880,4 +839,57 @@ fn printable_nodes(g: &SparkPlanGraph, values: &HashMap<i64, String>) -> Vec<Val
     nodes.sort_by_key(|x| x.0);
     nodes.reverse();
     nodes.into_iter().map(|x| x.1).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::AccValue;
+
+    #[test]
+    fn reused_exchange_stays_shared_without_merging_distinct_accumulators() {
+        let node = |name: &str, children| SparkPlanInfo {
+            node_name: name.into(), simple_string: name.into(), children, metrics: vec![],
+        };
+        let mut exchange = node("Exchange", vec![node("Scan", vec![])]);
+        exchange.metrics.push(SqlPlanMetric { accumulator_id: 10, name: "duration".into(), metric_type: "timing".into() });
+        let mut other = exchange.clone();
+        other.metrics[0].accumulator_id = 11;
+        let plan = node("Union", vec![
+            exchange.clone(), node("ReusedExchange", vec![exchange]), node("ShuffleQueryStage", vec![other]),
+        ]);
+        let graph = SparkPlanGraph::build(&plan);
+        assert_eq!(graph.edges.iter().filter(|&&e| e == (1, 0)).count(), 2);
+        assert_eq!(graph.nodes.iter().filter(|n| n.name == "Exchange").count(), 2);
+    }
+
+    #[test]
+    fn a_shared_stage_keeps_its_metrics_until_resubmission() {
+        let mut listener = SqlListener::new(100);
+        let mut store = AppStore::default();
+        let plan = SparkPlanInfo {
+            node_name: "Sort".into(), simple_string: "sort".into(), children: vec![],
+            metrics: vec![SqlPlanMetric { accumulator_id: 10, name: "duration".into(), metric_type: "timing".into() }],
+        };
+        listener.on_execution_start(&mut store, 1, None, "", "", "", &plan, 0, &[]);
+        let update = |v| AccumulableInfo {
+            id: 10, name: None, update: Some(AccValue::Long(v)), value: None,
+            internal: true, count_failed_values: false, metadata: None,
+        };
+        listener.on_job_start(&mut store, 10, &[8], &[(8,2)], Some(1));
+        listener.on_task_end(8, 0, 89, 0, &[update(1100)], false);
+        listener.on_task_end(8, 0, 90, 0, &[update(120)], true);
+        listener.on_task_end(8, 0, 95, 0, &[update(900)], false);
+        listener.on_task_end(8, 0, 91, 1, &[update(70)], true);
+        listener.on_job_start(&mut store, 11, &[8], &[(8,2)], Some(1));
+        let (strings, totals) = listener.aggregate_metrics(1);
+        assert_eq!(totals[&10], 190);
+        assert!(strings[&10].contains("stage 8.0: task 90"));
+        listener.on_stage_submitted(8, 1);
+        listener.on_task_end(8, 0, 92, 1, &[update(999)], true);
+        listener.on_task_end(8, 1, 93, 1, &[update(28)], true);
+        let (strings, totals) = listener.aggregate_metrics(1);
+        assert_eq!(totals[&10], 28);
+        assert!(strings[&10].contains("stage 8.1: task 93"));
+    }
 }

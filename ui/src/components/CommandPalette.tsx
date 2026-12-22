@@ -54,6 +54,7 @@ export function CommandPalette({
       { id: "nav-engines", group: "Navigation", title: "Engines & Runs", subtitle: "All Spark applications, costs, and findings", badge: "g e", run: go("/engines") },
       { id: "nav-tables", group: "Navigation", title: "Tables", subtitle: "Lakehouse lineage and table run history", badge: "g t", run: go("/tables") },
       { id: "nav-compare", group: "Navigation", title: "SQL compare", subtitle: "Compare statements and Comet coverage", badge: "g c", run: go("/compare") },
+      { id: "nav-failures", group: "Navigation", title: "Failures", subtitle: "Investigate failed queries by reason", badge: "g f", run: go("/failures") },
       { id: "nav-sql", group: "Navigation", title: "SQL Analytics Console", subtitle: "Query the Parquet warehouse with DataFusion", badge: "g s", run: go("/query") },
 
     ];

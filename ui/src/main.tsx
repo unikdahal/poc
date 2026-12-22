@@ -11,6 +11,9 @@ import { QueryHistoryPage } from "./pages/QueryHistory";
 
 import { Empty, Link, Loading } from "./components/ui";
 
+const EventsPage = lazy(() => import("./pages/SparkEvents"));
+const RecoveredPage = lazy(() => import("./pages/Recovered"));
+const FailuresPage = lazy(() => import("./pages/Failures"));
 const RunsPage = lazy(() => import("./pages/Runs").then((m) => ({ default: m.RunsPage })));
 const AppPage = lazy(() => import("./pages/App").then((m) => ({ default: m.AppPage })));
 const TablesPage = lazy(() => import("./pages/Lakehouse").then((m) => ({ default: m.TablesPage })));
@@ -23,6 +26,9 @@ function Routes() {
   const { path, search } = useLocation();
   let page;
   if (path === "/" || path === "/index.html") page = <QueryHistoryPage search={search} />;
+  else if (path === "/failures/events") page = <EventsPage key={search} search={search} />;
+  else if (path === "/failures/recovered") page = <RecoveredPage key={search} search={search} />;
+  else if (path === "/failures") page = <FailuresPage key={search} search={search} />;
   else if (path.startsWith("/queries/")) page = <QueryProfilePage key={path} path={path} />;
   else if (path.startsWith("/engines")) page = <RunsPage />;
   else if (path.startsWith("/history/")) page = <AppPage key={path.split("/").slice(0, 4).join("/")} path={path} />;

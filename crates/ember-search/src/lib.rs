@@ -15,6 +15,8 @@
 //! only when its Bloom filter holds every trigram of the search text, and
 //! then matched as a case-insensitive substring with whitespace collapsed.
 
+mod failures;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -174,6 +176,27 @@ fn fold(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     out.extend(folded_bytes(input).map(|(_, b)| b));
     out
+}
+
+// Keep a bounded folded window even for multi-megabyte generated SQL.
+// Carry the last needle.len()-1 bytes so matches can cross any boundary.
+fn find_sql(text: &[u8], finder: &memchr::memmem::Finder<'_>, buf: &mut Vec<u8>) -> Option<usize> {
+    let len = finder.needle().len();
+    if len > text.len() { return None; }
+    let step = (16 * 1024).max(len);
+    let mut bytes = folded_bytes(text).map(|(_, b)| b);
+    let mut base = 0;
+    buf.clear();
+    loop {
+        let offset = buf.len();
+        buf.extend(bytes.by_ref().take(step));
+        if let Some(pos) = finder.find(buf) { return Some(base + pos); }
+        if buf.len() - offset < step { return None; }
+        let skip = buf.len() - (len - 1);
+        buf.copy_within(skip.., 0);
+        buf.truncate(len - 1);
+        base += skip;
+    }
 }
 
 fn matched_snippet(text: &[u8], pos: usize, len: usize) -> Snippet {
@@ -396,6 +419,14 @@ pub struct Search {
     pub text: Option<String>,
     pub user: Option<String>,
     pub state: Option<String>,
+    /// Aggregate failed statements without collecting result rows.
+    #[serde(default)]
+    pub failures: bool,
+    /// Successful statements that survived at least one failed task attempt.
+    #[serde(default)]
+    pub recovered: bool,
+    pub reason: Option<String>,
+    pub error: Option<String>,
     pub app: Option<String>,
     pub min_duration_ms: Option<i64>,
     /// only runs of one query (same text apart from literals)
@@ -444,6 +475,19 @@ pub struct SearchResult {
     pub facets: Facets,
     /// matching statements per bucket of `bin_ms` from `from`
     pub histogram: Histogram,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failures: Option<failures::FailureSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<RecoverySummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySummary {
+    pub failed_tasks: i64,
+    pub engines: usize,
+    pub users: usize,
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -757,11 +801,8 @@ impl QueryStore {
 
     fn parts_for(&self, from: i64, to: i64) -> Vec<PathBuf> {
         let mut days: BTreeSet<String> = BTreeSet::new();
-        let mut t = from - from.rem_euclid(86_400_000);
-        while t <= to {
-            days.insert(day_of(t));
-            t += 86_400_000;
-        }
+        days.insert(day_of(from));
+        days.insert(day_of(to - 1));
         days.into_iter().flat_map(|day| self.day_files(&day)).collect()
     }
 
@@ -776,15 +817,18 @@ impl QueryStore {
     pub fn search_visible(&self, q: &Search, visible: &Visible<'_>) -> anyhow::Result<SearchResult> {
         let t0 = Instant::now();
         anyhow::ensure!(q.to > q.from, "the time range is empty");
-        anyhow::ensure!(q.to - q.from <= MAX_RANGE_MS, "the time range is limited to 24 hours");
+        anyhow::ensure!(q.to.saturating_sub(q.from) <= MAX_RANGE_MS, "the time range is limited to 24 hours");
         let needle = q.text.as_deref().map(|q| fold(q.trim().as_bytes())).filter(|n| !n.is_empty());
         let user = q.user.as_deref().map(|u| u.to_ascii_lowercase());
         let state = q.state.as_deref().map(|s| s.to_ascii_uppercase());
         let app = q.app.as_deref().map(|s| s.to_ascii_lowercase());
         let sort = q.sort.clone().unwrap_or_else(|| "start".into());
-        let limit = q.limit.unwrap_or(200).min(5000);
+        let limit = if q.failures { 0 } else { q.limit.unwrap_or(200).min(5000) };
+        let error = q.error.as_deref().map(str::to_lowercase);
+        let only_failures = q.failures || q.reason.is_some() || error.is_some();
         let fp = q.fingerprint.as_deref().filter(|f| !f.is_empty());
-        let bin_ms = q.bin_ms.unwrap_or(DEFAULT_BIN_MS).max((q.to - q.from + 1999) / 2000).max(1);
+        let max_bins = if q.failures { 96 } else { 2000 };
+        let bin_ms = q.bin_ms.unwrap_or(DEFAULT_BIN_MS).clamp((q.to - q.from + max_bins - 1) / max_bins, MAX_RANGE_MS);
         let bins = ((q.to - q.from + bin_ms - 1) / bin_ms) as usize;
         let parts = self.parts_for(q.from, q.to);
         // Rank includes stable part and row tie breakers even when a
@@ -792,6 +836,7 @@ impl QueryStore {
         type Rank = (Reverse<i64>, usize, usize);
         let key_of = |r: &Row| -> i64 {
             match sort.as_str() {
+                "failedTasks" => r.failed_tasks,
                 "duration" => r.duration_ms.unwrap_or(-1),
                 "cpu" => r.cpu_time_ms,
                 "input" => r.input_bytes,
@@ -803,7 +848,6 @@ impl QueryStore {
         };
         #[derive(Default)]
         struct Acc {
-            hits: BTreeMap<Rank, Hit>,
             matched: usize,
             in_range: usize,
             scanned: usize,
@@ -814,8 +858,15 @@ impl QueryStore {
             engines: HashMap<String, usize>,
             ok: Vec<u32>,
             failed: Vec<u32>,
+            groups: failures::Groups,
+            failed_tasks: i64,
         }
+        // One result budget for the whole query. Workers rank indices locally,
+        // then merge one part at a time. No lock during I/O or text matching.
+        let winners = Mutex::new(BTreeMap::<Rank, Box<Hit>>::new());
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8).min(parts.len());
+        let mut partial = false;
+        let error = error.as_deref();
         let results: Vec<anyhow::Result<Acc>> = std::thread::scope(|sc| {
             // Amortize handoffs for small engines. Large parts are handed off immediately,
             // with no queue of decoded parts sitting behind the workers.
@@ -823,6 +874,7 @@ impl QueryStore {
             let rx = Arc::new(Mutex::new(rx));
             let hs: Vec<_> = (0..threads).map(|_| {
                 let rx = rx.clone();
+                let winners = &winners;
                 let (parts, needle, user, state, app, key_of) = (&parts, &needle, &user, &state, &app, &key_of);
                 sc.spawn(move || -> anyhow::Result<Acc> {
                     let mut acc = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
@@ -839,7 +891,10 @@ impl QueryStore {
                         let mut engine_count = 0;
                         let mut block = None;
                         let mut raw = None;
-                        let mut cutoff = if acc.hits.len() == limit { acc.hits.keys().next_back().copied() } else { None };
+                        let mut cutoff = if limit == 0 { None } else {
+                            let best = winners.lock();
+                            (best.len() == limit).then(|| *best.last_key_value().unwrap().0)
+                        };
                         for (ri, r) in meta.rows.iter().enumerate() {
                             let x = &r.row;
                             if x.submitted < q.from || x.submitted >= q.to {
@@ -849,14 +904,29 @@ impl QueryStore {
                             if !engine_match {
                                 continue;
                             }
-                            engine_count += 1;
                             let who = x.user.as_deref().unwrap_or(&x.spark_user);
-                            *users.entry(who).or_default() += 1;
-                            *states.entry(&x.state).or_default() += 1;
+                            if q.recovered && (x.state != "FINISHED" || x.failed_tasks == 0) {
+                                continue;
+                            }
+                            if !q.failures && !q.recovered {
+                                engine_count += 1;
+                                *users.entry(who).or_default() += 1;
+                                *states.entry(&x.state).or_default() += 1;
+                            }
+                            if only_failures && x.state != "FAILED" {
+                                continue;
+                            }
                             if user.as_ref().is_some_and(|u| !who.eq_ignore_ascii_case(u))
                                 || state.as_ref().is_some_and(|st| &x.state != st)
                                 || q.min_duration_ms.is_some_and(|m| x.duration_ms.unwrap_or(0) < m)
                                 || fp.is_some_and(|f| x.fingerprint != f) {
+                                continue;
+                            }
+                            if error.is_some_and(|e| !x.error.as_deref().unwrap_or_default().to_lowercase().contains(e)) {
+                                continue;
+                            }
+                            let reason = q.reason.as_ref().map(|_| failures::classify(x.error.as_deref()));
+                            if reason.is_some() && reason != q.reason.as_deref() {
                                 continue;
                             }
                             // Rows are stored in block order. Decode only the
@@ -877,9 +947,7 @@ impl QueryStore {
                                 }
                                 let Some(data) = &raw else { continue };
                                 let text = &data[r.off as usize..(r.off + r.len) as usize];
-                                folded.clear();
-                                folded.extend(folded_bytes(text).map(|(_, b)| b));
-                                let Some(pos) = finder.find(&folded) else { continue };
+                                let Some(pos) = find_sql(text, finder, &mut folded) else { continue };
                                 Some((text, pos, n.len()))
                             } else {
                                 None
@@ -890,6 +958,16 @@ impl QueryStore {
                                 acc.failed[bin] += 1;
                             } else {
                                 acc.ok[bin] += 1;
+                            }
+                            if q.failures || q.recovered {
+                                engine_count += 1;
+                                *users.entry(who).or_default() += 1;
+                                acc.failed_tasks = acc.failed_tasks.saturating_add(x.failed_tasks);
+                            }
+                            if q.failures {
+                                let key = reason.unwrap_or_else(|| failures::classify(x.error.as_deref()));
+                                failures::Group::record(&mut acc.groups, key, x, bin, bins);
+                                continue;
                             }
                             let rank = (Reverse(key_of(x)), pi, ri);
                             if limit == 0 || cutoff.is_some_and(|worst| rank >= worst) {
@@ -915,14 +993,15 @@ impl QueryStore {
                             candidates.select_nth_unstable_by_key(limit, |h| h.0);
                             candidates.truncate(limit);
                         }
-                        for (rank, snippet) in candidates.drain(..) {
-                            if acc.hits.len() == limit {
-                                if acc.hits.keys().next_back().is_some_and(|worst| rank >= *worst) {
-                                    continue;
+                        if !candidates.is_empty() {
+                            let mut best = winners.lock();
+                            for (rank, snippet) in candidates.drain(..) {
+                                if best.len() == limit {
+                                    if rank >= *best.last_key_value().unwrap().0 { continue; }
+                                    best.pop_last();
                                 }
-                                acc.hits.pop_last();
+                                best.insert(rank, Box::new(Hit { row: hydrate(&meta, &meta.rows[rank.2]), snippet }));
                             }
-                            acc.hits.insert(rank, Hit { row: hydrate(&meta, &meta.rows[rank.2]), snippet });
                         }
                     }
                     Ok(acc)
@@ -935,6 +1014,7 @@ impl QueryStore {
                 let meta = match self.meta(path) {
                     Ok(meta) => meta,
                     Err(e) => {
+                        partial = true;
                         tracing::warn!("skipping unreadable part {}: {e}", path.display());
                         continue;
                     }
@@ -958,19 +1038,26 @@ impl QueryStore {
             drop(tx);
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("search thread panicked")))).collect()
         });
-        let mut all = vec![];
         let (mut matched, mut in_range, mut scanned, mut skipped, mut bytes) = (0, 0, 0, 0, 0);
         let mut users: HashMap<String, usize> = HashMap::new();
         let mut states: HashMap<String, usize> = HashMap::new();
         let mut engines: HashMap<String, usize> = HashMap::new();
         let mut histogram = Histogram { bin_ms, ok: vec![0; bins], failed: vec![0; bins] };
+        let mut groups = failures::Groups::new();
+        let mut failed_tasks = 0i64;
         for r in results {
             let a = r?;
+            failed_tasks = failed_tasks.saturating_add(a.failed_tasks);
+            for (key, group) in a.groups {
+                match groups.entry(key) {
+                    std::collections::btree_map::Entry::Vacant(e) => { e.insert(group); }
+                    std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().merge(group),
+                }
+            }
             for i in 0..bins {
                 histogram.ok[i] += a.ok[i];
                 histogram.failed[i] += a.failed[i];
             }
-            all.extend(a.hits);
             matched += a.matched;
             in_range += a.in_range;
             scanned += a.scanned;
@@ -986,12 +1073,16 @@ impl QueryStore {
                 *engines.entry(k).or_default() += v;
             }
         }
-        all.sort_unstable_by_key(|h| h.0);
-        let hits = all.into_iter().take(limit).map(|(_, hit)| hit).collect();
+        let hits = winners.into_inner().into_values().map(|hit| *hit).collect();
         let top = |m: HashMap<String, usize>| {
             let mut v: Vec<(String, usize)> = m.into_iter().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            v.truncate(50);
+            let order = |a: &(String, usize), b: &(String, usize)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if v.len() > 50 {
+                v.select_nth_unstable_by(50, order);
+                v.truncate(50);
+                v.shrink_to_fit();
+            }
+            v.sort_unstable_by(order);
             v
         };
         Ok(SearchResult {
@@ -1005,6 +1096,10 @@ impl QueryStore {
             blocks_skipped: skipped,
             bytes_scanned: bytes,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            recovered: q.recovered.then_some(RecoverySummary { failed_tasks, engines: engines.len(), users: users.len(), partial }),
+            failures: q.failures.then(|| failures::FailureSummary {
+                users: users.len(), engines: engines.len(), groups, partial,
+            }),
             facets: Facets { users: top(users), states: top(states), engines: top(engines) },
             histogram,
         })
@@ -1125,9 +1220,12 @@ fn snippet(text: &[u8], start: usize, end: usize) -> Snippet {
     let mut a = 0;
     if start > SHOW_FROM_START {
         a = start - LEAD;
-        while a > 0 && !is_ws(text[a - 1]) {
+        // A generated literal can span the entire SQL block. Preserve a
+        // short UTF-8-safe prefix when there is no nearby word boundary.
+        while start - a < SHOW_FROM_START && !is_ws(text[a - 1]) {
             a -= 1;
         }
+        while a < start && (text[a] & 0xC0) == 0x80 { a += 1; }
     }
     let mut b = (end + 110).min(text.len());
     while b < text.len() && b > end && !is_ws(text[b]) {
@@ -1140,7 +1238,7 @@ fn snippet(text: &[u8], start: usize, end: usize) -> Snippet {
         b += 1;
     }
     // collapse whitespace, tracking where the match lands
-    let mut out = Vec::with_capacity(b - a + 8);
+    let mut out = Vec::with_capacity((b - a).min(256) + 8);
     if a > 0 {
         out.extend_from_slice("…".as_bytes());
     }
@@ -1300,11 +1398,112 @@ mod tests {
     }
 
     #[test]
+    fn failures_count_every_visible_statement_across_midnight() {
+        let dir = std::env::temp_dir().join(format!("emq-failures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qs = QueryStore::new(&dir).unwrap();
+        let t = 1_796_860_800_000 - 2500;
+        let mut eng = Engine { app_id: "a".into(), attempt_id: None, name: "x".into(), spark_user: "etl".into(), usd_per_core_ms: 0.0, acls: Default::default() };
+        let mut rows: Vec<_> = (0..5010).map(|i| {
+            let mut row = st(&i.to_string(), t + i, "SELECT x FROM orders", "asha");
+            row.state = "FAILED".into();
+            row.error = Some(format!("Stage failure\nCaused by: java.lang.OutOfMemoryError: Java heap space {i}"));
+            row
+        }).collect();
+        rows[0].error = None;
+        rows[1].error = Some("unknown".into());
+        rows[2].state = "CANCELED".into();
+        rows[3].state = "FINISHED".into();
+        rows[3].failed_tasks = 17;
+        rows[2].failed_tasks = 99;
+        rows[4].error = Some("AnalysisException: [UNRESOLVED_COLUMN.WITH_SUGGESTION] x".into());
+        rows[4].user = None;
+        rows[4].finished = None;
+        qs.write_engine(&eng, &rows).unwrap();
+        eng.app_id = "private".into();
+        qs.write_engine(&eng, &rows[..10]).unwrap();
+        let base = Search { failures: true, from: t, to: t + 5009, limit: Some(1), bin_ms: Some(1), ..Default::default() };
+        let recovered = qs.search_visible(&Search { failures: false, recovered: true, ..base.clone() }, &|app, _, _| app == "a").unwrap();
+        assert_eq!(recovered.matched, 1);
+        assert_eq!(recovered.hits[0].row.key, "3");
+        assert_eq!(recovered.recovered.unwrap().failed_tasks, 17);
+        let r = qs.search_visible(&base, &|app, _, _| app == "a").unwrap();
+        assert!(r.hits.is_empty());
+        assert_eq!((r.matched, r.blocks_scanned), (5007, 0));
+        let f = r.failures.unwrap();
+        assert_eq!((f.users, f.engines, f.partial), (2, 1, false));
+        assert_eq!(f.groups.len(), 4);
+        assert_eq!(f.groups["Unresolved column"].timed, 0);
+        assert_eq!(f.groups["No recorded error"].count, 1);
+        assert_eq!(f.groups["Other errors"].count, 1);
+        let oom = &f.groups["Out of memory"];
+        assert_eq!((oom.count, oom.duration_ms, oom.latest.submitted), (5004, 5004000, t + 5008));
+        assert_eq!(oom.bins.iter().sum::<usize>(), 5004);
+        assert!(oom.bins.len() <= 96);
+        let filtered = Search {
+            app: Some("private".into()), user: Some("ASHA".into()), text: Some("from ORDERS".into()),
+            error: Some("HEAP".into()), reason: Some("Out of memory".into()), ..base.clone()
+        };
+        let summary = qs.search(&filtered).unwrap();
+        assert_eq!(summary.matched, 5);
+        let history = qs.search(&Search { failures: false, ..filtered }).unwrap();
+        assert_eq!((history.matched, history.hits.len()), (5, 1));
+        assert!(history.failures.is_none());
+        assert!(qs.search(&Search { to: t + MAX_RANGE_MS + 1, ..base }).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fold_collapses_and_maps() {
         let (m, f): (Vec<_>, Vec<_>) = folded_bytes(b"SELECT  a\n\tFROM T").unzip();
         assert_eq!(f, b"select a from t");
         assert_eq!(m[7], 8); // 'a'
         assert_eq!(m[9], 11); // 'f'
+    }
+
+    #[test]
+    fn global_result_budget_keeps_tied_hits_stable_across_parts() {
+        let dir = std::env::temp_dir().join(format!("emq-ranking-{}", std::process::id()));
+        let qs = QueryStore::new(&dir).unwrap().with_cache_bytes(1024);
+        for i in 0..70 {
+            let eng = Engine { app_id: format!("engine-{i:02}"), attempt_id: None, name: "demo".into(),
+                spark_user: "etl".into(), usd_per_core_ms: 0.0, acls: Default::default() };
+            let rows = (0..30).map(|k| st(&k.to_string(), k + 1, "SELECT  value", "dev")).collect::<Vec<_>>();
+            qs.write_engine(&eng, &rows).unwrap();
+        }
+        let base = Search { from: 1, to: 31, text: Some("select VALUE".into()), ..Default::default() };
+        let all = qs.search(&Search { limit: Some(5000), ..base.clone() }).unwrap();
+        assert_eq!(all.hits.len(), 2100);
+        for limit in [0, 1, 7, 100, 501] {
+            let r = qs.search(&Search { limit: Some(limit), ..base.clone() }).unwrap();
+            assert_eq!(r.matched, 2100);
+            assert_eq!(r.hits.len(), limit);
+            assert_eq!(r.histogram.ok, all.histogram.ok);
+            for (a, b) in r.hits.iter().zip(&all.hits) {
+                assert_eq!((&a.row.app_id, &a.row.key, &a.snippet), (&b.row.app_id, &b.row.key, &b.snippet));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folded_windows_keep_matches_and_bound_long_literal_previews() {
+        for (prefix, term) in [(16_382, "CAT  dog"), (32_768, "X"), (80_011, "☕茶"), (40_000, "a")] {
+            let sql = format!("{}{term} from t", "ñ".repeat(prefix / 2));
+            let needle = fold(term.as_bytes());
+            let finder = memchr::memmem::Finder::new(&needle);
+            let mut buf = Vec::new();
+            let pos = find_sql(sql.as_bytes(), &finder, &mut buf).unwrap();
+            assert_eq!(Some(pos), finder.find(&fold(sql.as_bytes())));
+            let preview = matched_snippet(sql.as_bytes(), pos, needle.len());
+            assert!(preview.before.len() <= 83);
+            assert_eq!(preview.hit, term.replace("  ", " "));
+        }
+        let long = format!("{}end", "b".repeat(30000));
+        let sql = format!("{}{}", "b".repeat(79000), long);
+        assert_eq!(find_sql(sql.as_bytes(), &memchr::memmem::Finder::new(long.as_bytes()), &mut Vec::new()), Some(79000));
+        let spaced = format!("one{}two", " ".repeat(1000000));
+        assert_eq!(matched_snippet(spaced.as_bytes(), 0, 7).hit, "one two");
     }
 
     #[test]

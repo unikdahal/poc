@@ -1,4 +1,5 @@
 import type { PlanGraph, CometReport } from "./api";
+import { MAX_WINDOW_MS } from "./components/TimeWindowPicker";
 import { withBase } from "./router";
 
 // Statement search: the /v2/queries API.
@@ -49,6 +50,7 @@ export interface QueryDetail extends QueryRow {
   sql: string;
   /** the plan of the statement's longest SQL execution, when the engine's log is still there */
   plan: PlanGraph | null;
+  planIds?: number[];
   planNote: string | null;
   /** set by the development sample only */
   sample?: boolean;
@@ -72,7 +74,22 @@ export interface QuerySearch {
   sample?: boolean;
 }
 
+export interface FailureGroup {
+  count: number;
+  durationMs: number;
+  timed: number;
+  bins: number[];
+  first: number;
+  latest: Pick<QueryRow, "key" | "appId" | "attemptId" | "submitted" | "finished" | "failedTasks" | "jobCount" | "executionIds" | "sqlHead" | "error" | "fingerprint"> & { user: string };
+}
+
+export interface FailureSearch extends QuerySearch {
+  failures: { groups: Record<string, FailureGroup>; users: number; engines: number; partial: boolean };
+}
+
 export interface QueryParams {
+  reason?: string;
+  error?: string;
   from: number;
   to: number;
   q: string;
@@ -92,7 +109,7 @@ export interface QueryParams {
 /** Statement search is not offered here (older server, indexing off, server down). */
 export class SearchUnavailable extends Error {}
 
-async function call<T>(url: string, signal?: AbortSignal): Promise<T> {
+export async function call<T>(url: string, signal?: AbortSignal): Promise<T> {
   let r: Response;
   try {
     r = await fetch(withBase(url), { signal });
@@ -116,10 +133,12 @@ async function devSample<T>(e: unknown, use: (s: typeof import("./sample")) => T
   throw e;
 }
 
-export async function searchQueries(p: QueryParams, signal?: AbortSignal): Promise<QuerySearch> {
+function queryString(p: QueryParams) {
   const qs = new URLSearchParams({ from: String(p.from), to: String(p.to) });
   qs.set("binMs", String(Math.ceil((p.to - p.from) / 96)));
   if (p.q.trim()) qs.set("q", p.q);
+  if (p.reason) qs.set("reason", p.reason);
+  if (p.error?.trim()) qs.set("error", p.error);
   if (p.user) qs.set("user", p.user);
   if (p.state) qs.set("state", p.state);
   if (p.app) qs.set("app", p.app);
@@ -127,9 +146,25 @@ export async function searchQueries(p: QueryParams, signal?: AbortSignal): Promi
   if (p.fp) qs.set("fp", p.fp);
   if (p.sort && p.sort !== "start") qs.set("sort", p.sort);
   if (p.limit != null) qs.set("limit", String(p.limit));
+  return qs;
+}
+
+export async function searchFailures(p: QueryParams, signal: AbortSignal): Promise<FailureSearch> {
+  const qs = queryString(p);
+  qs.set("failures", "1");
+  qs.set("limit", "0");
+  qs.set("binMs", String(Math.max(60_000, Math.ceil((p.to - p.from) / 48))));
+  const data = await call<FailureSearch>(`/v2/queries?${qs}`, signal);
+  if (!data.failures) throw new SearchUnavailable("This server does not support failure grouping.");
+  return data;
+}
+
+export async function searchQueries(p: QueryParams, signal?: AbortSignal): Promise<QuerySearch> {
+  const qs = queryString(p);
   try {
     return await call<QuerySearch>(`/v2/queries?${qs}`, signal);
   } catch (e) {
+    if (p.reason || p.error) throw e;
     return devSample(e, (s) => s.searchSample(p));
   }
 }
@@ -141,9 +176,12 @@ export function statementPath(r: Pick<QueryRow, "appId" | "attemptId" | "key">) 
 }
 
 /** One statement with its full SQL; `plan` also loads the plan (slower the first time). */
-export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean | "summary", signal?: AbortSignal): Promise<QueryDetail> {
+export async function getStatement(r: Pick<QueryRow, "appId" | "attemptId" | "key">, plan: boolean | "summary", signal?: AbortSignal, execution?: number): Promise<QueryDetail> {
   try {
-    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${plan === true ? "" : `?plan=${plan}`}`, signal);
+    const params = new URLSearchParams();
+    if (plan !== true) params.set("plan", String(plan));
+    if (execution != null) params.set("execution", String(execution));
+    return await call<QueryDetail>(`/v2/queries/${statementPath(r)}${params.size ? "?" + params : ""}`, signal);
   } catch (e) {
     const d = await devSample(e, (s) => s.sampleStatement(r.key, r.appId));
     if (!d) throw new Error("No such statement in the sample data.");
@@ -158,4 +196,33 @@ export async function getRuns(fp: string, around: number, limit = 60, signal?: A
   } catch (e) {
     return devSample(e, (s) => s.sampleRuns(fp, around, limit));
   }
+}
+
+export interface RecoverySearch extends QuerySearch {
+  recovered: { engines: number; users: number; failedTasks: number; partial: boolean };
+}
+
+export async function searchRecovered(p: QueryParams, signal: AbortSignal) {
+  const qs = queryString(p);
+  qs.set("recovered", "1");
+  const data = await call<RecoverySearch>(`/v2/queries?${qs}`, signal);
+  if (!data.recovered) throw new SearchUnavailable("This server does not support recovery search.");
+  return data;
+}
+
+export function engineEvents(id: string, attempt: string | null, end: number) {
+  const to = Math.max(end + 1, 60_000);
+  const p = new URLSearchParams({ app: id, from: String(Math.max(0, to - MAX_WINDOW_MS)), to: String(to) });
+  if (attempt) p.set("attempt", attempt);
+  return `/failures/events?${p}`;
+}
+
+export function eventPath(row: Pick<QueryRow, "appId" | "attemptId" | "submitted" | "finished" | "executionIds" | "key">) {
+  const to = Math.max(row.submitted + 60_000, (row.finished ?? Date.now()) + 1);
+  const p = new URLSearchParams({
+    app: row.appId, statement: row.key, from: String(Math.max(row.submitted, to - MAX_WINDOW_MS)), to: String(to),
+  });
+  if (row.attemptId) p.set("attempt", row.attemptId);
+  if (row.executionIds.length) p.set("executions", row.executionIds.slice(0, 32).join(","));
+  return `/failures/events?${p}`;
 }

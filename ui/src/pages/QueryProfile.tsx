@@ -3,13 +3,13 @@ import { NativeSection } from "../components/NativeCoverage";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { appBase } from "../api";
 import { bytes, count, ms, tableName, usd } from "../format";
-import { getRuns, getStatement, statementPath, type QueryDetail, type QueryRow } from "../queries";
+import { eventPath, getRuns, getStatement, statementPath, type QueryDetail, type QueryRow } from "../queries";
 import { navigate } from "../router";
 import { CopyButton, Link } from "../components/ui";
 import { SqlHighlight } from "../components/SqlHighlight";
 import { ErrorBox, StateDot } from "./QueryHistory";
 
-const QueryGraph = lazy(() => import("../components/QueryGraph").then((m) => ({ default: m.QueryGraph })));
+const PlanExplorer = lazy(() => import("../components/PlanExplorer").then((m) => ({ default: m.PlanExplorer })));
 
 function parseRoute(path: string) {
   const [, , app, att, key] = path.split("/").map(decodeURIComponent);
@@ -29,10 +29,10 @@ function buildMarkdownSummary(q: QueryDetail, ranked: { n: { name: string; heat:
   }
   if (ranked.length > 0) {
     lines.push(
-      `- **Top hotspots**: ${ranked
+      `- **Operator timer shares** ${ranked
         .slice(0, 3)
         .map(({ n, share }) => `${n.name} (${Math.round(share * 100)}%, ${ms(n.heat.timeMs)}${n.heat.spillBytes ? `, spill ${bytes(n.heat.spillBytes)}` : ""})`)
-        .join(" → ")}`,
+        .join(", ")}`,
     );
   }
   if (q.comet) {
@@ -66,14 +66,30 @@ export function QueryProfilePage({ path }: { path: string }) {
   const [lookup, setLookup] = useState(false);
   const [lookupMessage, setLookupMessage] = useState("");
   const [similar, setSimilar] = useState<QueryRow[]>([]);
+  const [execution, setExecution] = useState<number | undefined>(() => {
+    const id = new URLSearchParams(location.search).get("execution");
+    return id && /^\d+$/.test(id) && Number.isSafeInteger(+id) ? +id : undefined;
+  });
+  const [pending, setPending] = useState(false);
   const [focusNode, setFocusNode] = useState<{ id: number; seq: number } | null>(null);
   useEffect(() => {
     const c = new AbortController();
-    getStatement(ref, true, c.signal)
-      .then((d) => { if (!c.signal.aborted) setQ(d); })
-      .catch((e) => { if (!c.signal.aborted) setErr(String(e?.message ?? e)); });
+    setPending(true);
+    setErr(null);
+    getStatement(ref, true, c.signal, execution)
+      .then(d => {
+        if (c.signal.aborted) return;
+        const url = new URL(location.href);
+        if (execution != null) url.searchParams.set("execution", String(execution));
+        else url.searchParams.delete("execution");
+        history.replaceState(null, "", url);
+        setFocusNode(null);
+        setQ(d);
+      })
+      .catch((e) => { if (!c.signal.aborted) setErr(String(e?.message ?? e)); })
+      .finally(() => { if (!c.signal.aborted) setPending(false); });
     return () => c.abort();
-  }, [path]);
+  }, [path, execution]);
 
   useEffect(() => {
     if (!lookup || !q) return;
@@ -100,11 +116,12 @@ export function QueryProfilePage({ path }: { path: string }) {
 
   const markdownSummary = useMemo(() => (q ? buildMarkdownSummary(q, ranked) : ""), [q, ranked]);
 
-  if (err)
+  if (err && !q)
     return (
       <div className="px-8 py-10 max-w-xl">
         <h1 className="text-[16px] font-medium mb-1">This statement can't be shown</h1>
         <p className="text-mist">{err}</p>
+        {execution != null && <button className="control mr-2" onClick={() => setExecution(undefined)}>Open default plan</button>}
         <Link to="/" className="text-cool hover:underline">
           Back to query history
         </Link>
@@ -127,7 +144,7 @@ export function QueryProfilePage({ path }: { path: string }) {
   const shareUrl = typeof window !== "undefined" ? window.location.href : path;
 
   return (
-    <div className="px-8 py-6 max-w-[1440px]">
+    <div className="sm:px-6 py-6 max-w-[1440px] mx-auto">
       <div className="text-[13px] text-mist mb-3 flex items-center gap-2">
         <Link to="/" className="hover:text-ink">
           Query history
@@ -161,6 +178,7 @@ export function QueryProfilePage({ path }: { path: string }) {
           >
             24h runs
           </button>
+          {!sample && (q.state === "FAILED" || q.failedTasks > 0) && <Link className="control" to={eventPath(q)}>Trace Spark events</Link>}
           <button className="control" onClick={() => { selectStatements([statementPath(q)]); navigate("/"); }}>Use as baseline</button>
           <CopyButton text={q.sql} label="Copy SQL" copiedLabel="Copied SQL" className="px-2.5 py-1.5 text-[12px]" />
           <CopyButton text={markdownSummary} label="Copy Markdown" copiedLabel="Copied summary" className="px-2.5 py-1.5 text-[12px]" />
@@ -239,11 +257,11 @@ export function QueryProfilePage({ path }: { path: string }) {
 
       <div className="space-y-6 mb-8">
         {ranked.length > 0 && (
-          <section aria-label="Where the time went">
+          <section aria-label="Operator timing">
             <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2.5">
               <div>
-                <h2 className="text-[15px] font-semibold inline">Where the time went</h2>
-                <span className="text-[12.5px] text-mist ml-2">Click an operator to jump to it in the plan</span>
+                <h2 className="text-[15px] font-semibold inline">Operator timing</h2>
+                <span className="text-[12.5px] text-mist ml-2">Share of recorded operator timers · Select to locate in the plan</span>
               </div>
             </div>
             <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -251,7 +269,10 @@ export function QueryProfilePage({ path }: { path: string }) {
                 <li key={n.id}>
                   <button
                     type="button"
-                    onClick={() => setFocusNode((prev) => ({ id: n.id, seq: (prev?.seq ?? 0) + 1 }))}
+                    onClick={() => {
+                      setFocusNode(prev => ({ id: n.id, seq: (prev?.seq ?? 0) + 1 }));
+                      document.getElementById("execution-plan")?.scrollIntoView({ block: "start" });
+                    }}
                     className={`w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
                       focusNode?.id === n.id
                         ? "border-cool bg-[var(--color-tint-cool)]/40"
@@ -276,20 +297,32 @@ export function QueryProfilePage({ path }: { path: string }) {
             </ol>
             {ranked[0]?.n.name === "SortMergeJoin" && (
               <div className="mt-3 text-[13px] border-l-2 border-[#e3762d] pl-3">
-                <div className="font-medium">Most time is in a sort-merge join</div>
+                <div className="font-medium">The largest recorded timer belongs to a sort-merge join</div>
                 <p className="text-mist mt-0.5">
-                  If one side is small enough to fit under <span className="code text-[12px]">spark.sql.autoBroadcastJoinThreshold</span>, a broadcast join skips the shuffle and the
-                  sort. Check the rows each side's scan produced in the plan.
+                  Check join keys for duplicates. If the join type permits broadcasting, compare the smaller side’s estimated bytes with
+                  <span className="code text-[12px] break-all"> spark.sql.autoBroadcastJoinThreshold</span> and available executor memory.
                 </p>
               </div>
             )}
           </section>
         )}
         <section id="execution-plan" aria-label="Query plan">
-          <h2 className="text-[15px] font-semibold mb-3">Execution plan</h2>
+          <div className="flex items-center gap-3 flex-wrap mb-3">
+            <h2 className="text-[17px] font-semibold">Execution plan</h2>
+            {q.plan && <span className="text-xs text-mist">
+              SQL {q.plan.executionId} · {q.plan.jobs.length} {q.plan.jobs.length === 1 ? "job" : "jobs"}
+              {q.plan.completionTime != null && ` · ${ms(q.plan.completionTime - q.plan.submissionTime)}`}
+            </span>}
+            {pending && <span role="status">Loading execution…</span>}
+            {q.planIds && q.planIds.length > 1 && <select className="control ml-auto" aria-label="SQL execution" disabled={pending}
+              value={q.plan?.executionId} onChange={e => setExecution(Number(e.target.value))}>
+              {q.planIds.map(id => <option key={id} value={id}>Execution {id}</option>)}
+            </select>}
+          </div>
+          {err && <p role="alert">{err} <button className="underline" onClick={() => setExecution(undefined)}>Reload default</button></p>}
           {q.plan ? (
             <Suspense fallback={<div className="text-mist">Loading the plan…</div>}>
-              <QueryGraph
+              <PlanExplorer key={q.plan.executionId} engine={sample ? null : appBase(q.appId, q.attemptId)}
                 graph={q.plan}
                 focusNode={focusNode}
                 onStage={(s) => navigate(`/history/${appBase(q.appId, q.attemptId)}/stages/?stage=${s}`)}

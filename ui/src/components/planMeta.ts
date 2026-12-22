@@ -1,4 +1,4 @@
-import type { PlanGraph, PlanNode } from "../api";
+import type { PlanNode } from "../api";
 import { bytes, ms, tableName } from "../format";
 
 export type HeatBy = "timeMs" | "spillBytes" | "shuffleBytes" | "rows";
@@ -283,7 +283,9 @@ export function parseMetricDistribution(raw: string | null): ParsedMetric {
   const valLine = lines[lines.length - 1] ?? raw.trim();
 
   // Pattern: "<total> (<min>, <med>, <max> (<stage ...>))" or "(<min>, <med>, <max>)"
-  const distMatch = valLine.match(
+  // Spark separates tuple components with comma-space and also emits
+  // thousands separators in formatted numbers.
+  const distMatch = valLine.replace(/(\d),(?=\d{3}\b)/g, "$1").match(
     /^(?:([^(]+?)\s*)?\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*,\s*([^()]+?)(?:\s*\(([^)]+)\))?\s*\)$/,
   );
   if (distMatch) {
@@ -295,7 +297,7 @@ export function parseMetricDistribution(raw: string | null): ParsedMetric {
     const pMed = parseNumericUnit(med);
     const pMax = parseNumericUnit(max);
     let skewRatio: number | null = null;
-    if (pMed && pMax && pMed.unit === pMax.unit && pMed.value > 0 && pMax.value > pMed.value) {
+    if (maxLocation?.startsWith("stage ") && pMed && pMax && pMed.unit === pMax.unit && pMed.value > 0 && pMax.value > pMed.value) {
       skewRatio = pMax.value / pMed.value;
     }
     return {
@@ -321,100 +323,21 @@ export function parseMetricDistribution(raw: string | null): ParsedMetric {
 }
 
 /** Return the worst task skew ratio (max/med >= 3) across a node's metrics, if any. */
-export function nodeSkewRatio(node: PlanNode): number | null {
-  let worst: number | null = null;
+export function nodeSkew(node: PlanNode) {
+  let worst: { ratio: number; name: string; max: string | null; median: string | null; location: string | null } | null = null;
   for (const m of node.metrics) {
     const p = parseMetricDistribution(m.value);
     if (p.skewRatio != null && p.skewRatio >= 3) {
-      if (worst == null || p.skewRatio > worst) worst = p.skewRatio;
+      if (!worst || p.skewRatio > worst.ratio) {
+        worst = { ratio: p.skewRatio, name: m.name, max: p.max, median: p.med, location: p.maxLocation };
+      }
     }
   }
   return worst;
 }
 
-/**
- * Compute the heaviest path through the DAG by `heat[by]` (tie-breaking on `timeMs`).
- * Returns sets of node IDs and edge indices on the critical path.
- */
-export function computeCriticalPath(
-  graph: PlanGraph,
-  by: HeatBy,
-): { nodeIds: Set<number>; edgeIndices: Set<number> } {
-  const byId = new Map<number, PlanNode>();
-  for (const n of graph.nodes) byId.set(n.id, n);
-
-  const outgoing = new Map<number, { to: number; edgeIdx: number }[]>();
-  const indeg = new Map<number, number>();
-  for (const n of graph.nodes) {
-    if (!n.isCluster) indeg.set(n.id, 0);
-  }
-  graph.edges.forEach((e, idx) => {
-    const list = outgoing.get(e.from) ?? [];
-    list.push({ to: e.to, edgeIdx: idx });
-    outgoing.set(e.from, list);
-    indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
-  });
-
-  const weight = (id: number) => {
-    const n = byId.get(id);
-    if (!n || n.isCluster) return 0;
-    const primary = n.heat[by];
-    return primary > 0 ? primary * 1000 + n.heat.timeMs * 0.001 : n.heat.timeMs * 0.001 + 1e-6;
-  };
-
-  // Kahn's topological sort
-  const queue: number[] = [];
-  for (const [id, d] of indeg.entries()) {
-    if (d === 0) queue.push(id);
-  }
-  const order: number[] = [];
-  while (queue.length > 0) {
-    const u = queue.shift()!;
-    order.push(u);
-    for (const { to } of outgoing.get(u) ?? []) {
-      const nd = (indeg.get(to) ?? 1) - 1;
-      indeg.set(to, nd);
-      if (nd === 0) queue.push(to);
-    }
-  }
-
-  const best = new Map<number, number>();
-  const prev = new Map<number, { from: number; edgeIdx: number }>();
-  for (const u of order) {
-    const cur = best.get(u) ?? weight(u);
-    if (!best.has(u)) best.set(u, cur);
-    for (const { to, edgeIdx } of outgoing.get(u) ?? []) {
-      const cand = cur + weight(to);
-      if (cand > (best.get(to) ?? -1)) {
-        best.set(to, cand);
-        prev.set(to, { from: u, edgeIdx });
-      }
-    }
-  }
-
-  let endNode: number | null = null;
-  let endScore = -1;
-  for (const [id, score] of best.entries()) {
-    if (score > endScore) {
-      endScore = score;
-      endNode = id;
-    }
-  }
-
-  const nodeIds = new Set<number>();
-  const edgeIndices = new Set<number>();
-  let cur = endNode;
-  const guard = new Set<number>();
-  while (cur != null && !guard.has(cur)) {
-    guard.add(cur);
-    nodeIds.add(cur);
-    const p = prev.get(cur);
-    if (!p) break;
-    edgeIndices.add(p.edgeIdx);
-    cur = p.from;
-  }
-
-  return { nodeIds, edgeIndices };
+export function nodeSkewRatio(node: PlanNode) {
+  return nodeSkew(node)?.ratio ?? null;
 }
 
 /** Build a smooth rounded-corner SVG path from orthogonal polyline points. */

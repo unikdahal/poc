@@ -149,7 +149,8 @@ export interface PlanNode {
   desc: string;
   cluster: number | null;
   isCluster: boolean;
-  metrics: { name: string; type: string; value: string | null; total: number | null }[];
+  metrics: { id?: number; name: string; type: string; value: string | null; total: number | null }[];
+  measured?: Record<"timeMs" | "rows" | "shuffleBytes" | "spillBytes", boolean>;
   heat: { timeMs: number; spillBytes: number; shuffleBytes: number; rows: number };
   stages: string[];
   table: string | null;
@@ -301,8 +302,12 @@ export const api = {
   streaming: (id: string, a?: string | null) => get<{ queries: StreamingQuery[] }>(`/v2/apps/${appBase(id, a)}/streaming`),
   comet: (id: string, a?: string | null) => get<CometReport>(`/v2/apps/${appBase(id, a)}/comet`),
   stageTasks: (id: string, a: string | null | undefined, s: number, sa: number) =>
-    get<{ tasks: { taskId: number; index: number; executorId: string; durationMs: number; shuffleReadBytes: number | null; inputBytes: number | null; spillBytes: number | null; gcMs: number | null }[] }>(
-      `/v2/apps/${appBase(id, a)}/stages/${s}/${sa}/skew`,
+    get<{
+      retained: number; sample: number; durations: number[];
+      p50: number | null; p95: number | null; p99: number | null;
+      slowest: { taskId: number; index: number; executorId: string; durationMs: number; shuffleReadBytes: number | null; inputBytes: number | null; spillBytes: number | null; gcMs: number | null }[];
+    }>(
+      `/v2/apps/${appBase(id, a)}/stages/${s}/${sa}/skew?compact=1`,
     ),
   timeline: async (id: string, a?: string | null) => {
     const key = withBase(`/v2/apps/${appBase(id, a)}/timeline/tasks`);

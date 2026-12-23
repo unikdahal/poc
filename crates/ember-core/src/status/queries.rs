@@ -489,9 +489,15 @@ fn finalize(v: Vec<Statement>, ended: bool) -> Vec<Statement> {
 /// own, with the same text and no user. It is folded into the statement with
 /// the same text that ran around the same time, or, for a command that ran
 /// no job at all, into the command's own execution.
+///
+/// A command has one result, and a failed one has none. Without that limit
+/// a client repeating the same short or failing query every few seconds had
+/// all its runs folded into one long statement.
 fn fold_result_executions(v: &mut Vec<Statement>) {
     const SLACK_MS: i64 = 5_000;
     let is_orphan = |s: &Statement| s.source == "execution" && s.job_ids.is_empty() && s.statement_id.is_none() && s.user.is_none();
+    let failed: Vec<bool> = v.iter().map(|s| s.state == "FAILED").collect();
+    let mut has_result = vec![false; v.len()];
     let mut owners: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, s) in v.iter().enumerate() {
         if !is_orphan(s) && !s.sql.trim().is_empty() {
@@ -500,7 +506,7 @@ fn fold_result_executions(v: &mut Vec<Statement>) {
     }
     let mut drop = vec![false; v.len()];
     for g in 0..v.len() {
-        if !is_orphan(&v[g]) {
+        if !is_orphan(&v[g]) || failed[g] {
             continue;
         }
         let t = v[g].submitted;
@@ -508,9 +514,10 @@ fn fold_result_executions(v: &mut Vec<Statement>) {
         let near = cands
             .iter()
             .copied()
-            .filter(|&c| t >= v[c].submitted - SLACK_MS && t <= v[c].finished.unwrap_or(i64::MAX).saturating_add(SLACK_MS))
+            .filter(|&c| !failed[c] && !has_result[c] && t >= v[c].submitted - SLACK_MS && t <= v[c].finished.unwrap_or(i64::MAX).saturating_add(SLACK_MS))
             .min_by_key(|&c| (t - v[c].finished.unwrap_or(v[c].submitted)).abs());
         if let Some(c) = near {
+            has_result[c] = true;
             let (ids, read, written, fin) = (v[g].execution_ids.clone(), v[g].tables_read.clone(), v[g].tables_written.clone(), v[g].finished);
             let o = &mut v[c];
             for e in ids {
@@ -534,8 +541,9 @@ fn fold_result_executions(v: &mut Vec<Statement>) {
     for g in orphans {
         let text = v[g].sql.trim().to_string();
         match last.get(&text).copied() {
-            Some(c) if v[g].submitted <= v[c].finished.unwrap_or(v[c].submitted).saturating_add(SLACK_MS) => {
+            Some(c) if !failed[g] && !failed[c] && !has_result[c] && v[g].submitted <= v[c].finished.unwrap_or(v[c].submitted).saturating_add(SLACK_MS) => {
                 let (ids, fin) = (v[g].execution_ids.clone(), v[g].finished);
+                has_result[c] = true;
                 let o = &mut v[c];
                 o.execution_ids.extend(ids);
                 if let (Some(a), Some(b)) = (o.finished, fin) {
@@ -623,14 +631,23 @@ pub fn normalize(sql: &str) -> String {
         i += 1;
     }
     // IN (?, ?, ?) -> IN (?)
-    let mut s = out.trim().to_string();
-    while let Some(p) = s.find("?, ?") {
-        s.replace_range(p..p + 4, "?");
+    collapse(&collapse(out.trim(), ", ?"), ",?")
+}
+
+/// `?` followed by any number of `sep` becomes one `?`, in one pass: a
+/// generated IN list can hold 100,000 literals.
+fn collapse(s: &str, sep: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(p) = rest.find('?') {
+        out.push_str(&rest[..=p]);
+        rest = &rest[p + 1..];
+        while let Some(r) = rest.strip_prefix(sep) {
+            rest = r;
+        }
     }
-    while let Some(p) = s.find("?,?") {
-        s.replace_range(p..p + 3, "?");
-    }
-    s
+    out.push_str(rest);
+    out
 }
 
 pub fn fingerprint(sql: &str) -> String {
@@ -786,6 +803,26 @@ mod tests {
         assert_eq!(v[1].execution_ids, vec![6, 7]);
     }
 
+    /// The same text run again and again, a second apart, is as many
+    /// statements: commands pair up with their results, failures stay single.
+    #[test]
+    fn repeated_statements_are_not_chained_into_one() {
+        let failed = |id: i64, t: i64| format!(r#"{{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd","executionId":{id},"time":{t},"errorMessage":"[TABLE_OR_VIEW_NOT_FOUND]"}}"#);
+        let mut lines = vec![];
+        for i in 0..6 {
+            lines.push(exec_start(i, 1000 * i, "SELECT * FROM missing"));
+            lines.push(failed(i, 1000 * i + 5));
+        }
+        for i in 10..16 {
+            lines.push(exec_start(i, 100_000 + 1000 * i, "SET x = 1"));
+            lines.push(exec_end(i, 100_005 + 1000 * i));
+        }
+        let v = feed(&lines);
+        assert_eq!(v.iter().filter(|s| s.sql.contains("missing")).count(), 6);
+        let set: Vec<_> = v.iter().filter(|s| s.sql.starts_with("SET")).map(|s| s.execution_ids.clone()).collect();
+        assert_eq!(set, vec![vec![10, 11], vec![12, 13], vec![14, 15]]);
+    }
+
     #[test]
     fn cancelled_and_non_sql_job_groups() {
         let sql = "SELECT * FROM big";
@@ -812,6 +849,12 @@ mod tests {
             fingerprint("select *  from t\nwhere id = 7 and name = 'yy'")
         );
         assert_eq!(normalize("a IN (1, 2, 3)"), "a in (?)");
+        assert_eq!(normalize("a IN (1,2, 3,4)  AND b IN (5 , 6)"), "a in (?) and b in (? , ?)");
+        // a generated list: linear, not one shift of the text per literal
+        let list = (0..200_000).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let t = std::time::Instant::now();
+        assert_eq!(normalize(&format!("SELECT 1 WHERE id IN ({list})")), "select ? where id in (?)");
+        assert!(t.elapsed().as_secs() < 5);
         assert_ne!(fingerprint("select a from t1"), fingerprint("select a from t2"));
         assert_eq!(normalize("select col1 from t"), "select col1 from t");
     }

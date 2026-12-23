@@ -5,9 +5,10 @@
 //! UTC day of the statements' submission time. Statements are kept for their
 //! own retention period (`ember.queries.retentionDays`), independent of the
 //! event logs: history stays searchable after Spark's cleaner removes a log. A part holds the statements'
-//! metadata (small, read whole) and their SQL text in zstd blocks of about
-//! 2 MiB, each with a 256 Kibit Bloom filter of the trigrams of its folded
-//! text (lower case, whitespace runs collapsed).
+//! columns to search by (small, kept in memory), the rows themselves, and their
+//! SQL text in zstd blocks of about 2 MiB, each with a 256 Kibit Bloom filter
+//! of the trigrams of its folded text (lower case, whitespace runs collapsed):
+//! see `part`.
 //!
 //! A search is limited to a time range of at most 24 hours, so it opens the
 //! parts of at most two days. Metadata filters (time, user, state, engine,
@@ -16,10 +17,10 @@
 //! then matched as a case-insensitive substring with whitespace collapsed.
 
 mod failures;
+mod part;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +28,7 @@ use std::time::Instant;
 use ember_core::acl::AppAcls;
 use ember_core::status::queries::{Statement, fingerprint};
 use parking_lot::Mutex;
+use part::{Part, Replaced, fp_bits, key_hash};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RANGE_MS: i64 = 24 * 3_600_000;
@@ -36,11 +38,6 @@ const BLOCK_BYTES: usize = 2 << 20;
 const PART_ROWS: usize = 4096;
 const PART_SQL_BYTES: usize = 16 << 20;
 const BLOOM_BITS: usize = 1 << 18;
-const MAGIC: &[u8; 4] = b"EMQ4";
-/// The previous format: the same layout without the engine's ACLs. Still
-/// read; its statements are shown to history admins and to viewers of an
-/// engine whose log is still listed, until the engine is indexed again.
-const MAGIC_V3: &[u8; 4] = b"EMQ3";
 /// Characters of SQL kept with each statement's metadata for list views
 /// (two lines of a list row); the full text stays in the compressed blocks.
 const HEAD_CHARS: usize = 200;
@@ -100,48 +97,6 @@ pub struct Row {
     /// Only populated for a single-statement lookup, after locating its part.
     #[serde(skip)]
     pub profile: Option<String>,
-    #[serde(skip)]
-    block: u32,
-    #[serde(skip)]
-    off: u32,
-    #[serde(skip)]
-    len: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Block {
-    off: u64,
-    clen: u64,
-    raw: u64,
-    bloom: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PartMeta {
-    rows: Vec<RowDisk>,
-    blocks: Vec<Block>,
-    /// the engine's ACLs (a part holds one engine); `None` in EMQ3 parts
-    #[serde(default)]
-    acls: Option<AppAcls>,
-    #[serde(default)]
-    profiles: BTreeMap<u32, String>,
-    #[serde(skip)]
-    data_start: u64,
-    #[serde(skip)]
-    shared_acls: Option<Arc<AppAcls>>,
-    #[serde(skip)]
-    file_stamp: Option<(std::time::SystemTime, u64)>,
-    #[serde(skip)]
-    heap_bytes: usize,
-}
-
-/// On-disk row: `Row` plus its text location.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RowDisk {
-    row: Row,
-    block: u32,
-    off: u32,
-    len: u32,
 }
 
 /// The engine a set of statements came from.
@@ -197,6 +152,13 @@ fn find_sql(text: &[u8], finder: &memchr::memmem::Finder<'_>, buf: &mut Vec<u8>)
         buf.truncate(len - 1);
         base += skip;
     }
+}
+
+/// The longest run of the needle without a space. Whitespace apart, a text
+/// holding the needle holds this word, so lower-cased text can be searched
+/// for it without collapsing any whitespace first.
+fn longest_word(needle: &[u8]) -> &[u8] {
+    needle.split(|b| *b == b' ').max_by_key(|w| w.len()).unwrap_or_default()
 }
 
 fn matched_snippet(text: &[u8], pos: usize, len: usize) -> Snippet {
@@ -317,13 +279,13 @@ struct MetaCache {
 }
 
 struct Cached {
-    meta: Arc<PartMeta>,
+    meta: Arc<Part>,
     bytes: usize,
     used: u64,
 }
 
 impl MetaCache {
-    fn get(&mut self, p: &Path) -> Option<Arc<PartMeta>> {
+    fn get(&mut self, p: &Path) -> Option<Arc<Part>> {
         self.clock += 1;
         let c = self.parts.get_mut(p)?;
         let path = self.lru.remove(&c.used)?;
@@ -345,7 +307,7 @@ impl MetaCache {
     }
 
     /// Adds a part and evicts the least recently used ones beyond the budget.
-    fn put(&mut self, p: PathBuf, revision: u64, meta: Arc<PartMeta>) {
+    fn put(&mut self, p: PathBuf, revision: u64, meta: Arc<Part>) {
         if self.revision != revision {
             return;
         }
@@ -364,27 +326,6 @@ impl MetaCache {
                 self.bytes -= c.bytes;
             }
         }
-    }
-}
-
-impl PartMeta {
-    /// Rough heap size: strings, vectors and the Bloom filters.
-    fn approx_bytes(&self) -> usize {
-        let row = |r: &Row| {
-            std::mem::size_of::<RowDisk>()
-                + r.key.len()
-                + r.app_id.len()
-                + r.engine_name.len()
-                + r.sql_head.len()
-                + r.error.as_ref().map_or(0, String::len)
-                + r.statement_id.as_ref().map_or(0, String::len)
-                + r.user.as_ref().map_or(0, String::len)
-                + r.tables_read.iter().chain(&r.tables_written).chain(&r.joins).map(|t| t.len() + 24).sum::<usize>()
-                + r.execution_ids.len() * 8
-                + 64
-        };
-        self.profiles.values().map(|v| v.len() + 64).sum::<usize>()
-            + self.rows.iter().map(|r| row(&r.row)).sum::<usize>() + self.blocks.iter().map(|b| b.bloom.len() * 8 + 64).sum::<usize>()
     }
 }
 
@@ -605,7 +546,7 @@ impl QueryStore {
                 // names would reorder equal-ranked hits across part boundaries.
                 let name = if seq == 0 && remaining.is_empty() { format!("{base}.emq") } else { format!("{base}+p{seq:08}.emq") };
                 let path = dir.join(name);
-                write_rows(&path, chunk.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), profile)?;
+                part::write(&path, chunk.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), profile)?;
                 self.committed(&path)?;
                 obsolete.remove(&path);
                 self.trim()?;
@@ -706,20 +647,22 @@ impl QueryStore {
             let meta = self.meta(p)?;
             // the newest batch has the engine's current ACLs
             if meta.acls.is_some() {
-                acls = meta.acls.clone();
+                acls = meta.acls.as_deref().cloned();
             }
+            let ids: Vec<u32> = (0..meta.len() as u32).collect();
             let mut current = None;
             let mut raw = Vec::new();
-            for r in &meta.rows {
-                if current != Some(r.block) {
-                    raw = Self::read_block(p, &meta, &meta.blocks[r.block as usize])?;
-                    current = Some(r.block);
+            for (i, row) in meta.rows(p, &ids)?.into_iter().enumerate() {
+                let block = meta.cols.block[i];
+                if current != Some(block) {
+                    raw = meta.sql_block(p, block)?;
+                    current = Some(block);
                 }
-                rows.push((r.row.clone(), String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).into_owned()));
+                rows.push((row, String::from_utf8_lossy(meta.sql(&raw, i)).into_owned()));
             }
         }
         rows.sort_by_key(|(r, _)| r.submitted);
-        write_rows(to, rows, acls, &|_| None)?;
+        part::write(to, rows, acls, &|_| None)?;
         self.committed(to)?;
         for p in parts {
             if p != to {
@@ -755,7 +698,7 @@ impl QueryStore {
         self.files.lock().days.get(day).map(|parts| parts.keys().map(|n| dir.join(n)).collect()).unwrap_or_default()
     }
 
-    fn meta(&self, p: &Path) -> anyhow::Result<Arc<PartMeta>> {
+    fn meta(&self, p: &Path) -> anyhow::Result<Arc<Part>> {
         // All replacements go through the single writer. Hot metadata
         // searches need no stat calls, even with thousands of small files.
         let revision = {
@@ -765,20 +708,7 @@ impl QueryStore {
             }
             cache.revision
         };
-        let mut f = std::fs::File::open(p)?;
-        let md = f.metadata()?;
-        let mut hdr = [0u8; 12];
-        f.read_exact(&mut hdr)?;
-        anyhow::ensure!(&hdr[0..4] == MAGIC || &hdr[0..4] == MAGIC_V3, "not a statement part (or an older format): {}", p.display());
-        let mlen = u64::from_le_bytes(hdr[4..12].try_into()?) as usize;
-        anyhow::ensure!(mlen as u64 <= md.len().saturating_sub(12), "truncated statement metadata");
-        let z = zstd::Decoder::new(f.take(mlen as u64))?;
-        let mut meta: PartMeta = rmp_serde::from_read(std::io::BufReader::new(z))?;
-        meta.data_start = 12 + mlen as u64;
-        meta.shared_acls = meta.acls.clone().map(Arc::new);
-        meta.file_stamp = Some((md.modified()?, md.len()));
-        meta.heap_bytes = meta.approx_bytes();
-        let meta = Arc::new(meta);
+        let meta = Arc::new(Part::read(p)?);
         self.cache.lock().put(p.to_path_buf(), revision, meta.clone());
         Ok(meta)
     }
@@ -786,17 +716,6 @@ impl QueryStore {
     /// Bytes of part metadata held in memory now.
     pub fn cached_bytes(&self) -> usize {
         self.cache.lock().bytes
-    }
-
-    fn read_block(p: &Path, meta: &PartMeta, b: &Block) -> anyhow::Result<Vec<u8>> {
-        use std::io::Seek;
-        let mut f = std::fs::File::open(p)?;
-        let md = f.metadata()?;
-        anyhow::ensure!(meta.file_stamp == Some((md.modified()?, md.len())), "statement part changed during read");
-        f.seek(std::io::SeekFrom::Start(meta.data_start + b.off))?;
-        let mut c = vec![0u8; b.clen as usize];
-        f.read_exact(&mut c)?;
-        Ok(zstd::bulk::decompress(&c, b.raw as usize)?)
     }
 
     fn parts_for(&self, from: i64, to: i64) -> Vec<PathBuf> {
@@ -811,22 +730,27 @@ impl QueryStore {
         self.search_visible(q, &|_, _, _| true)
     }
 
-    /// `search` over the engines `visible(app_id, attempt_id)` lets through
-    /// (access control): the others' statements are not counted either.
-    /// `search` limited to the engines `visible` lets through.
+    /// `search` limited to the engines `visible(app_id, attempt_id, acls)`
+    /// lets through (access control): the others' statements are not counted
+    /// either.
     pub fn search_visible(&self, q: &Search, visible: &Visible<'_>) -> anyhow::Result<SearchResult> {
-        let t0 = Instant::now();
         anyhow::ensure!(q.to > q.from, "the time range is empty");
         anyhow::ensure!(q.to.saturating_sub(q.from) <= MAX_RANGE_MS, "the time range is limited to 24 hours");
+        let t0 = Instant::now();
+        let mut r = self.retry(|| self.search_parts(q, visible))?;
+        r.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(r)
+    }
+
+    fn search_parts(&self, q: &Search, visible: &Visible<'_>) -> anyhow::Result<SearchResult> {
         let needle = q.text.as_deref().map(|q| fold(q.trim().as_bytes())).filter(|n| !n.is_empty());
-        let user = q.user.as_deref().map(|u| u.to_ascii_lowercase());
         let state = q.state.as_deref().map(|s| s.to_ascii_uppercase());
         let app = q.app.as_deref().map(|s| s.to_ascii_lowercase());
-        let sort = q.sort.clone().unwrap_or_else(|| "start".into());
         let limit = if q.failures { 0 } else { q.limit.unwrap_or(200).min(5000) };
         let error = q.error.as_deref().map(str::to_lowercase);
         let only_failures = q.failures || q.reason.is_some() || error.is_some();
-        let fp = q.fingerprint.as_deref().filter(|f| !f.is_empty());
+        // a fingerprint that is not one matches nothing
+        let fp = q.fingerprint.as_deref().filter(|f| !f.is_empty()).map(fp_bits);
         let max_bins = if q.failures { 96 } else { 2000 };
         let bin_ms = q.bin_ms.unwrap_or(DEFAULT_BIN_MS).clamp((q.to - q.from + max_bins - 1) / max_bins, MAX_RANGE_MS);
         let bins = ((q.to - q.from + bin_ms - 1) / bin_ms) as usize;
@@ -834,17 +758,15 @@ impl QueryStore {
         // Rank includes stable part and row tie breakers even when a
         // worker prunes a batch before the global merge.
         type Rank = (Reverse<i64>, usize, usize);
-        let key_of = |r: &Row| -> i64 {
-            match sort.as_str() {
-                "failedTasks" => r.failed_tasks,
-                "duration" => r.duration_ms.unwrap_or(-1),
-                "cpu" => r.cpu_time_ms,
-                "input" => r.input_bytes,
-                "spill" => r.spill_bytes,
-                "cost" => (r.cost_usd * 1e9) as i64,
-                "oldest" => -r.submitted,
-                _ => r.submitted,
-            }
+        let sort: fn(&part::Columns, usize) -> i64 = match q.sort.as_deref().unwrap_or("start") {
+            "failedTasks" => |c, i| c.failed_tasks[i],
+            "duration" => |c, i| c.duration[i],
+            "cpu" => |c, i| c.cpu[i],
+            "input" => |c, i| c.input[i],
+            "spill" => |c, i| c.spill[i],
+            "cost" => |c, i| c.cost[i],
+            "oldest" => |c, i| -c.submitted[i],
+            _ => |c, i| c.submitted[i],
         };
         #[derive(Default)]
         struct Acc {
@@ -858,118 +780,136 @@ impl QueryStore {
             engines: HashMap<String, usize>,
             ok: Vec<u32>,
             failed: Vec<u32>,
-            groups: failures::Groups,
+            groups: failures::Tallies,
+            /// parts a group's latest statement is in
+            examples: HashMap<usize, Arc<Part>>,
             failed_tasks: i64,
         }
         // One result budget for the whole query. Workers rank indices locally,
-        // then merge one part at a time. No lock during I/O or text matching.
-        let winners = Mutex::new(BTreeMap::<Rank, Box<Hit>>::new());
+        // then merge one part at a time. No lock during I/O or text matching,
+        // and no row is read before the winners are known.
+        let winners = Mutex::new(BTreeMap::<Rank, (Arc<Part>, Option<Snippet>)>::new());
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).min(8).min(parts.len());
         let mut partial = false;
         let error = error.as_deref();
         let results: Vec<anyhow::Result<Acc>> = std::thread::scope(|sc| {
             // Amortize handoffs for small engines. Large parts are handed off immediately,
             // with no queue of decoded parts sitting behind the workers.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, Arc<PartMeta>)>>(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, Arc<Part>)>>(0);
             let rx = Arc::new(Mutex::new(rx));
             let hs: Vec<_> = (0..threads).map(|_| {
                 let rx = rx.clone();
                 let winners = &winners;
-                let (parts, needle, user, state, app, key_of) = (&parts, &needle, &user, &state, &app, &key_of);
+                let (parts, needle, state, app) = (&parts, &needle, &state, &app);
                 sc.spawn(move || -> anyhow::Result<Acc> {
                     let mut acc = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
                     let finder = needle.as_ref().map(memchr::memmem::Finder::new);
+                    let word = needle.as_ref().map(|n| memchr::memmem::Finder::new(longest_word(n)));
+                    // Statements are stored oldest first. Meeting the best ones
+                    // first leaves the rest below the cutoff.
+                    let backwards = !matches!(q.sort.as_deref(), Some("oldest"));
                     let mut folded = Vec::new();
                     let mut candidates: Vec<(Rank, Option<Snippet>)> = Vec::new();
                     let batches = std::iter::from_fn(|| rx.lock().recv().ok());
-                    for (pi, meta) in batches.flatten() {
-                        let Some(first) = meta.rows.first() else { continue };
-                        let engine = &first.row.app_id;
-                        let engine_match = app.as_ref().is_none_or(|a| engine.to_ascii_lowercase().contains(a));
-                        let mut users = HashMap::<&str, usize>::new();
-                        let mut states = HashMap::<&str, usize>::new();
+                    for (pi, part) in batches.flatten() {
+                        let c = &part.cols;
+                        let range = |i: usize| c.submitted[i] >= q.from && c.submitted[i] < q.to;
+                        let engine_match = app.as_ref().is_none_or(|a| part.app_id.to_ascii_lowercase().contains(a));
+                        if !engine_match {
+                            acc.in_range += (0..part.len()).filter(|i| range(*i)).count();
+                            continue;
+                        }
+                        // each filter on a name is decided once per distinct name
+                        let user_ok: Vec<bool> = c.users.iter().map(|u| q.user.as_ref().is_none_or(|w| u.eq_ignore_ascii_case(w))).collect();
+                        let state_ok: Vec<bool> = c.states.iter().map(|s| state.as_ref().is_none_or(|w| s == w)).collect();
+                        let is = |name: &str| c.states.iter().position(|s| s == name).map(|i| i as u16);
+                        let (failed_state, finished_state) = (is("FAILED"), is("FINISHED"));
+                        let errors = if only_failures && failed_state.is_some() { part.errors(&parts[pi])? } else { Default::default() };
+                        let mut users = vec![0usize; c.users.len()];
+                        let mut states = vec![0usize; c.states.len()];
                         let mut engine_count = 0;
                         let mut block = None;
                         let mut raw = None;
+                        let mut example = false;
                         let mut cutoff = if limit == 0 { None } else {
                             let best = winners.lock();
                             (best.len() == limit).then(|| *best.last_key_value().unwrap().0)
                         };
-                        for (ri, r) in meta.rows.iter().enumerate() {
-                            let x = &r.row;
-                            if x.submitted < q.from || x.submitted >= q.to {
+                        for i in 0..part.len() {
+                            let ri = if backwards { part.len() - 1 - i } else { i };
+                            if !range(ri) {
                                 continue;
                             }
                             acc.in_range += 1;
-                            if !engine_match {
-                                continue;
-                            }
-                            let who = x.user.as_deref().unwrap_or(&x.spark_user);
-                            if q.recovered && (x.state != "FINISHED" || x.failed_tasks == 0) {
+                            let (who, st) = (c.who[ri] as usize, c.state[ri]);
+                            let failed = Some(st) == failed_state;
+                            if q.recovered && (Some(st) != finished_state || c.failed_tasks[ri] == 0) {
                                 continue;
                             }
                             if !q.failures && !q.recovered {
                                 engine_count += 1;
-                                *users.entry(who).or_default() += 1;
-                                *states.entry(&x.state).or_default() += 1;
+                                users[who] += 1;
+                                states[st as usize] += 1;
                             }
-                            if only_failures && x.state != "FAILED" {
+                            if (only_failures && !failed)
+                                || !user_ok[who]
+                                || !state_ok[st as usize]
+                                || q.min_duration_ms.is_some_and(|m| c.duration[ri].max(0) < m)
+                                || fp.is_some_and(|f| f != Some(c.fingerprint[ri])) {
                                 continue;
                             }
-                            if user.as_ref().is_some_and(|u| !who.eq_ignore_ascii_case(u))
-                                || state.as_ref().is_some_and(|st| &x.state != st)
-                                || q.min_duration_ms.is_some_and(|m| x.duration_ms.unwrap_or(0) < m)
-                                || fp.is_some_and(|f| x.fingerprint != f) {
+                            let message = errors.get(&(ri as u32)).map(String::as_str);
+                            if error.is_some_and(|e| !message.unwrap_or_default().to_lowercase().contains(e)) {
                                 continue;
                             }
-                            if error.is_some_and(|e| !x.error.as_deref().unwrap_or_default().to_lowercase().contains(e)) {
-                                continue;
-                            }
-                            let reason = q.reason.as_ref().map(|_| failures::classify(x.error.as_deref()));
+                            let reason = q.reason.as_ref().map(|_| failures::classify(message));
                             if reason.is_some() && reason != q.reason.as_deref() {
                                 continue;
                             }
                             // Rows are stored in block order. Decode only the
                             // first time a row in this block passes metadata.
-                            let passage = if let (Some(n), Some(finder)) = (needle, &finder) {
-                                if block != Some(r.block) {
-                                    block = Some(r.block);
+                            let passage = if let (Some(n), Some(finder), Some(word)) = (needle, &finder, &word) {
+                                let at = c.block[ri];
+                                if block != Some(at) {
+                                    block = Some(at);
                                     raw = None;
-                                    let b = &meta.blocks[r.block as usize];
+                                    let Some(b) = part.blocks.get(at as usize) else { continue };
                                     if n.len() >= 3 && !bloom_may_contain(&b.bloom, n) {
                                         acc.skipped += 1;
                                     } else {
-                                        let data = Self::read_block(&parts[pi], &meta, b)?;
+                                        let data = part.sql_block(&parts[pi], at)?;
                                         acc.bytes += data.len() as u64;
                                         acc.scanned += 1;
-                                        raw = Some(data);
+                                        raw = Some((data.to_ascii_lowercase(), data));
                                     }
                                 }
-                                let Some(data) = &raw else { continue };
-                                let text = &data[r.off as usize..(r.off + r.len) as usize];
+                                let Some((lower, data)) = &raw else { continue };
+                                if word.find(part.sql(lower, ri)).is_none() { continue; }
+                                let text = part.sql(data, ri);
                                 let Some(pos) = find_sql(text, finder, &mut folded) else { continue };
                                 Some((text, pos, n.len()))
                             } else {
                                 None
                             };
                             acc.matched += 1;
-                            let bin = ((x.submitted - q.from) / bin_ms) as usize;
-                            if x.state == "FAILED" {
+                            let bin = ((c.submitted[ri] - q.from) / bin_ms) as usize;
+                            if failed {
                                 acc.failed[bin] += 1;
                             } else {
                                 acc.ok[bin] += 1;
                             }
                             if q.failures || q.recovered {
                                 engine_count += 1;
-                                *users.entry(who).or_default() += 1;
-                                acc.failed_tasks = acc.failed_tasks.saturating_add(x.failed_tasks);
+                                users[who] += 1;
+                                acc.failed_tasks = acc.failed_tasks.saturating_add(c.failed_tasks[ri]);
                             }
                             if q.failures {
-                                let key = reason.unwrap_or_else(|| failures::classify(x.error.as_deref()));
-                                failures::Group::record(&mut acc.groups, key, x, bin, bins);
+                                let key = reason.unwrap_or_else(|| failures::classify(message));
+                                failures::Tally::record(&mut acc.groups, key, c.submitted[ri], c.duration[ri], (pi, ri as u32), bin, bins);
+                                example = true;
                                 continue;
                             }
-                            let rank = (Reverse(key_of(x)), pi, ri);
+                            let rank = (Reverse(sort(c, ri)), pi, ri);
                             if limit == 0 || cutoff.is_some_and(|worst| rank >= worst) {
                                 continue;
                             }
@@ -981,13 +921,21 @@ impl QueryStore {
                             }
                         }
                         if engine_count > 0 {
-                            *acc.engines.entry(engine.clone()).or_default() += engine_count;
+                            *acc.engines.entry(part.app_id.clone()).or_default() += engine_count;
                         }
-                        for (k, v) in users {
-                            *acc.users.entry(k.to_owned()).or_default() += v;
+                        for (names, counts, all) in [(&c.users, users, &mut acc.users), (&c.states, states, &mut acc.states)] {
+                            for (name, n) in names.iter().zip(counts).filter(|(_, n)| *n > 0) {
+                                match all.get_mut(name) {
+                                    Some(x) => *x += n,
+                                    None => { all.insert(name.clone(), n); }
+                                }
+                            }
                         }
-                        for (k, v) in states {
-                            *acc.states.entry(k.to_owned()).or_default() += v;
+                        if example {
+                            // only while one of its statements is still a latest one
+                            acc.examples.insert(pi, part.clone());
+                            let groups = &acc.groups;
+                            acc.examples.retain(|p, _| groups.values().any(|g| g.latest().iter().any(|(q, _)| q == p)));
                         }
                         if candidates.len() > limit {
                             candidates.select_nth_unstable_by_key(limit, |h| h.0);
@@ -1000,7 +948,7 @@ impl QueryStore {
                                     if rank >= *best.last_key_value().unwrap().0 { continue; }
                                     best.pop_last();
                                 }
-                                best.insert(rank, Box::new(Hit { row: hydrate(&meta, &meta.rows[rank.2]), snippet }));
+                                best.insert(rank, (part.clone(), snippet));
                             }
                         }
                     }
@@ -1011,20 +959,19 @@ impl QueryStore {
             let mut batch = Vec::new();
             let mut bytes = 0;
             for (pi, path) in parts.iter().enumerate() {
-                let meta = match self.meta(path) {
-                    Ok(meta) => meta,
+                let part = match self.meta(path) {
+                    Ok(part) => part,
                     Err(e) => {
                         partial = true;
                         tracing::warn!("skipping unreadable part {}: {e}", path.display());
                         continue;
                     }
                 };
-                let Some(r) = meta.rows.first() else { continue };
-                if !visible(&r.row.app_id, r.row.attempt_id.as_deref(), meta.acls.as_ref()) {
+                if part.len() == 0 || !visible(&part.app_id, part.attempt_id.as_deref(), part.acls.as_deref()) {
                     continue;
                 }
-                bytes += meta.heap_bytes;
-                batch.push((pi, meta));
+                bytes += part.heap_bytes;
+                batch.push((pi, part));
                 if batch.len() >= 32 || bytes >= 256 * 1024 {
                     if tx.send(std::mem::take(&mut batch)).is_err() {
                         break;
@@ -1038,42 +985,46 @@ impl QueryStore {
             drop(tx);
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("search thread panicked")))).collect()
         });
-        let (mut matched, mut in_range, mut scanned, mut skipped, mut bytes) = (0, 0, 0, 0, 0);
-        let mut users: HashMap<String, usize> = HashMap::new();
-        let mut states: HashMap<String, usize> = HashMap::new();
-        let mut engines: HashMap<String, usize> = HashMap::new();
-        let mut histogram = Histogram { bin_ms, ok: vec![0; bins], failed: vec![0; bins] };
-        let mut groups = failures::Groups::new();
-        let mut failed_tasks = 0i64;
+        let mut all = Acc { ok: vec![0; bins], failed: vec![0; bins], ..Default::default() };
         for r in results {
             let a = r?;
-            failed_tasks = failed_tasks.saturating_add(a.failed_tasks);
+            all.failed_tasks = all.failed_tasks.saturating_add(a.failed_tasks);
             for (key, group) in a.groups {
-                match groups.entry(key) {
+                match all.groups.entry(key) {
                     std::collections::btree_map::Entry::Vacant(e) => { e.insert(group); }
                     std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().merge(group),
                 }
             }
+            all.examples.extend(a.examples);
             for i in 0..bins {
-                histogram.ok[i] += a.ok[i];
-                histogram.failed[i] += a.failed[i];
+                all.ok[i] += a.ok[i];
+                all.failed[i] += a.failed[i];
             }
-            matched += a.matched;
-            in_range += a.in_range;
-            scanned += a.scanned;
-            skipped += a.skipped;
-            bytes += a.bytes;
-            for (k, v) in a.users {
-                *users.entry(k).or_default() += v;
-            }
-            for (k, v) in a.states {
-                *states.entry(k).or_default() += v;
-            }
-            for (k, v) in a.engines {
-                *engines.entry(k).or_default() += v;
+            all.matched += a.matched;
+            all.in_range += a.in_range;
+            all.scanned += a.scanned;
+            all.skipped += a.skipped;
+            all.bytes += a.bytes;
+            for (from, to) in [(a.users, &mut all.users), (a.states, &mut all.states), (a.engines, &mut all.engines)] {
+                for (k, v) in from {
+                    *to.entry(k).or_default() += v;
+                }
             }
         }
-        let hits = winners.into_inner().into_values().map(|hit| *hit).collect();
+        // read the rows to return, each part's together
+        let winners = winners.into_inner();
+        let mut used = std::mem::take(&mut all.examples);
+        used.extend(winners.iter().map(|((_, pi, _), (part, _))| (*pi, part.clone())));
+        let slot: HashMap<usize, usize> = used.keys().enumerate().map(|(i, pi)| (*pi, i)).collect();
+        let used: Vec<(PathBuf, Arc<Part>)> = used.into_iter().map(|(pi, part)| (parts[pi].clone(), part)).collect();
+        let latest = all.groups.values().flat_map(|g| g.latest()).map(|(pi, ri)| (slot[pi], *ri));
+        let mut rows = read_rows(winners.keys().map(|(_, pi, ri)| (slot[pi], *ri as u32)).chain(latest), &used)?;
+        let hits = winners.into_iter()
+            .filter_map(|((_, pi, ri), (_, snippet))| Some(Hit { row: rows.remove(&(slot[&pi], ri as u32))?, snippet })).collect();
+        let groups = all.groups.into_iter().filter_map(|(k, g)| {
+            let latest: Vec<Row> = g.latest().iter().filter_map(|(pi, ri)| rows.get(&(slot[pi], *ri)).cloned()).collect();
+            Some((k, g.finish(latest)?))
+        }).collect();
         let top = |m: HashMap<String, usize>| {
             let mut v: Vec<(String, usize)> = m.into_iter().collect();
             let order = |a: &(String, usize), b: &(String, usize)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
@@ -1085,28 +1036,46 @@ impl QueryStore {
             v.sort_unstable_by(order);
             v
         };
+        let (users, engines) = (all.users.len(), all.engines.len());
         Ok(SearchResult {
             from: q.from,
             to: q.to,
             hits,
-            matched,
-            in_range,
+            matched: all.matched,
+            in_range: all.in_range,
             parts: parts.len(),
-            blocks_scanned: scanned,
-            blocks_skipped: skipped,
-            bytes_scanned: bytes,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            recovered: q.recovered.then_some(RecoverySummary { failed_tasks, engines: engines.len(), users: users.len(), partial }),
-            failures: q.failures.then_some(failures::FailureSummary {
-                users: users.len(), engines: engines.len(), groups, partial,
-            }),
-            facets: Facets { users: top(users), states: top(states), engines: top(engines) },
-            histogram,
+            blocks_scanned: all.scanned,
+            blocks_skipped: all.skipped,
+            bytes_scanned: all.bytes,
+            elapsed_ms: 0.0,
+            recovered: q.recovered.then_some(RecoverySummary { failed_tasks: all.failed_tasks, engines, users, partial }),
+            failures: q.failures.then_some(failures::FailureSummary { users, engines, groups, partial }),
+            facets: Facets { users: top(all.users), states: top(all.states), engines: top(all.engines) },
+            histogram: Histogram { bin_ms, ok: all.ok, failed: all.failed },
         })
+    }
+
+    /// Runs `f` again when a part it was reading got replaced: a running
+    /// engine's open statements are rewritten and its batches merged while
+    /// people search. The last try keeps writers out.
+    fn retry<T>(&self, f: impl Fn() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        for _ in 0..3 {
+            match f() {
+                Err(e) if e.is::<Replaced>() => std::thread::sleep(std::time::Duration::from_millis(2)),
+                r => return r,
+            }
+        }
+        let _guard = self.writer.lock();
+        f()
     }
 
     /// One statement with its full SQL text.
     pub fn get(&self, app_id: &str, attempt: Option<&str>, key: &str) -> anyhow::Result<Option<(Row, String)>> {
+        self.retry(|| self.find(app_id, attempt, key))
+    }
+
+    fn find(&self, app_id: &str, attempt: Option<&str>, key: &str) -> anyhow::Result<Option<(Row, String)>> {
+        let hash = key_hash(key);
         let base = engine_base(app_id, attempt);
         for d in self.days()?.into_iter().rev() {
             // a statement moving from the open set to a closed batch may be in
@@ -1116,11 +1085,14 @@ impl QueryStore {
             for p in files {
                 let meta = self.meta(&p)?;
                 // file names are sanitized ids, which can collide: match the real id
-                if let Some((i, r)) = meta.rows.iter().enumerate().find(|(_, r)| r.row.key == key && r.row.app_id == app_id && r.row.attempt_id.as_deref() == attempt) {
-                    let raw = Self::read_block(&p, &meta, &meta.blocks[r.block as usize])?;
-                    let text = String::from_utf8_lossy(&raw[r.off as usize..(r.off + r.len) as usize]).to_string();
-                    let mut row = hydrate(&meta, r);
-                    row.profile = meta.profiles.get(&(i as u32)).cloned();
+                if meta.app_id != app_id || meta.attempt_id.as_deref() != attempt {
+                    continue;
+                }
+                for (i, _) in meta.cols.key.iter().enumerate().filter(|(_, h)| **h == hash) {
+                    let Some(mut row) = meta.rows(&p, &[i as u32])?.pop().filter(|r| r.key == key) else { continue };
+                    let raw = meta.sql_block(&p, meta.cols.block[i])?;
+                    let text = String::from_utf8_lossy(meta.sql(&raw, i)).into_owned();
+                    row.profile = meta.profile(&p, i as u32)?;
                     return Ok(Some((row, text)));
                 }
             }
@@ -1135,9 +1107,11 @@ impl QueryStore {
     }
 
     pub fn runs_visible(&self, fp: &str, around: i64, limit: usize, visible: &Visible<'_>) -> anyhow::Result<Vec<Row>> {
-        if limit == 0 {
-            return Ok(vec![]);
-        }
+        self.retry(|| self.nearest_runs(fp, around, limit, visible))
+    }
+
+    fn nearest_runs(&self, fp: &str, around: i64, limit: usize, visible: &Visible<'_>) -> anyhow::Result<Vec<Row>> {
+        let Some(fp) = fp_bits(fp).filter(|_| limit > 0) else { return Ok(vec![]) };
         // Distance to the nearest instant in each UTC day. Include both
         // sides of midnight even when the first day alone fills the heap.
         let mut days: Vec<_> = self.days()?.into_iter().map(|day| {
@@ -1150,48 +1124,37 @@ impl QueryStore {
             (distance, day)
         }).collect();
         days.sort_unstable();
-        let mut best = BTreeMap::<(u64, usize), Row>::new();
-        let mut seq = 0;
+        // (distance, part, row); rows are read once the closest are known
+        let mut best = BTreeSet::<(u64, usize, u32)>::new();
+        let mut parts: Vec<(PathBuf, Arc<Part>)> = vec![];
         for (distance, day) in days {
-            if best.len() == limit && distance >= best.last_key_value().unwrap().0.0 {
+            if best.len() == limit && distance >= best.last().unwrap().0 {
                 break;
             }
             for path in self.day_files(&day) {
                 let Ok(m) = self.meta(&path) else { continue };
-                let Some(first) = m.rows.first() else { continue };
-                if !visible(&first.row.app_id, first.row.attempt_id.as_deref(), m.acls.as_ref()) {
+                if m.len() == 0 || !visible(&m.app_id, m.attempt_id.as_deref(), m.acls.as_deref()) {
                     continue;
                 }
-                // Select indices first so an ascending stream of closer
-                // matches never causes a deep Row clone per match.
-                let mut local = BTreeSet::new();
-                for (i, r) in m.rows.iter().enumerate() {
-                    if r.row.fingerprint != fp {
-                        continue;
-                    }
-                    let distance = r.row.submitted.abs_diff(around);
-                    if best.len() == limit && distance >= best.last_key_value().unwrap().0.0 {
-                        continue;
-                    }
-                    local.insert((distance, i));
-                    if local.len() > limit {
-                        local.pop_last();
-                    }
-                }
-                for (distance, i) in local {
+                let mut used = false;
+                for (i, _) in m.cols.fingerprint.iter().enumerate().filter(|(_, f)| **f == fp) {
+                    let hit = (m.cols.submitted[i].abs_diff(around), parts.len(), i as u32);
                     if best.len() == limit {
-                        if distance >= best.last_key_value().unwrap().0.0 {
-                            break;
+                        if hit >= *best.last().unwrap() {
+                            continue;
                         }
                         best.pop_last();
                     }
-                    best.insert((distance, seq), hydrate(&m, &m.rows[i]));
-                    seq += 1;
+                    best.insert(hit);
+                    used = true;
+                }
+                if used {
+                    parts.push((path, m));
                 }
             }
         }
-        let mut out: Vec<_> = best.into_values().collect();
-        out.sort_by_key(|r| r.submitted);
+        let mut out: Vec<Row> = read_rows(best.iter().map(|(_, p, r)| (*p, *r)), &parts)?.into_values().collect();
+        out.sort_by(|a, b| a.submitted.cmp(&b.submitted).then_with(|| a.key.cmp(&b.key)));
         Ok(out)
     }
 
@@ -1201,13 +1164,20 @@ impl QueryStore {
     }
 }
 
-fn hydrate(meta: &PartMeta, r: &RowDisk) -> Row {
-    let mut x = r.row.clone();
-    x.acls = meta.shared_acls.clone();
-    x.block = r.block;
-    x.off = r.off;
-    x.len = r.len;
-    x
+/// Rows by (index in `parts`, row), each block of rows read once.
+fn read_rows(ids: impl Iterator<Item = (usize, u32)>, parts: &[(PathBuf, Arc<Part>)]) -> anyhow::Result<HashMap<(usize, u32), Row>> {
+    let mut by_part = BTreeMap::<usize, Vec<u32>>::new();
+    for (p, r) in ids {
+        by_part.entry(p).or_default().push(r);
+    }
+    let mut out = HashMap::new();
+    for (p, mut ids) in by_part {
+        ids.sort_unstable();
+        ids.dedup();
+        let (path, part) = &parts[p];
+        out.extend(ids.iter().map(|r| (p, *r)).zip(part.rows(path, &ids)?));
+    }
+    Ok(out)
 }
 
 /// About 160 characters around a match, whitespace collapsed. Short
@@ -1321,63 +1291,11 @@ fn row_of(engine: &Engine, s: &Statement) -> Row {
         sql_head: head(&s.sql),
         acls: None,
         profile: None,
-        block: 0,
-        off: 0,
-        len: 0,
     }
 }
 
 fn write_part(path: &Path, engine: &Engine, ss: &[&Statement]) -> anyhow::Result<()> {
-    write_rows(path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), &|_| None)
-}
-
-/// Writes a part: metadata for every row, then the SQL in zstd blocks of
-/// about `BLOCK_BYTES`, each with a Bloom filter of its trigrams.
-fn write_rows<S: AsRef<str>>(path: &Path, items: impl IntoIterator<Item = (Row, S)>, acls: Option<AppAcls>, profile: &dyn Fn(&[i64]) -> Option<String>) -> anyhow::Result<()> {
-    let mut rows = vec![];
-    let mut blocks: Vec<Block> = vec![];
-    let mut data: Vec<u8> = vec![];
-    let mut cur: Vec<u8> = vec![];
-    let flush = |cur: &mut Vec<u8>, blocks: &mut Vec<Block>, data: &mut Vec<u8>| -> anyhow::Result<()> {
-        if cur.is_empty() {
-            return Ok(());
-        }
-        let folded = fold(cur);
-        let c = zstd::bulk::compress(cur, 3)?;
-        blocks.push(Block { off: data.len() as u64, clen: c.len() as u64, raw: cur.len() as u64, bloom: bloom_of(&folded) });
-        data.extend_from_slice(&c);
-        cur.clear();
-        Ok(())
-    };
-    let mut profiles = BTreeMap::new();
-    for (row, sql) in items {
-        if let Some(value) = profile(&row.execution_ids) {
-            profiles.insert(rows.len() as u32, value);
-        }
-        let sql = sql.as_ref();
-        if !cur.is_empty() && cur.len() + sql.len() > BLOCK_BYTES {
-            flush(&mut cur, &mut blocks, &mut data)?;
-        }
-        let off = cur.len() as u32;
-        cur.extend_from_slice(sql.as_bytes());
-        rows.push(RowDisk { row, block: blocks.len() as u32, off, len: sql.len() as u32 });
-    }
-    flush(&mut cur, &mut blocks, &mut data)?;
-    // block offsets are relative to the data section, which follows the header
-    let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
-    rmp_serde::encode::write(&mut encoder, &PartMeta { rows, blocks, acls, profiles, data_start: 0, shared_acls: None, file_stamp: None, heap_bytes: 0 })?;
-    let encoded = encoder.finish()?;
-    let tmp = path.with_extension("emq.tmp");
-    {
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        f.write_all(MAGIC)?;
-        f.write_all(&(encoded.len() as u64).to_le_bytes())?;
-        f.write_all(&encoded)?;
-        f.write_all(&data)?;
-        f.flush()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    part::write(path, ss.iter().map(|s| (row_of(engine, s), s.sql.as_str())), Some(engine.acls.clone()), &|_| None)
 }
 
 #[cfg(test)]
@@ -1552,17 +1470,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Parts of the previous formats answer every kind of search as new ones
+    /// do.
     #[test]
-    fn reads_parts_written_before_acls() {
-        // EMQ3 metadata: rows and blocks only
+    fn reads_parts_with_whole_rows_in_the_index() {
         #[derive(Serialize)]
         struct V3 {
-            rows: Vec<RowDisk>,
-            blocks: Vec<Block>,
+            rows: Vec<part::OldRow>,
+            blocks: Vec<part::Block>,
         }
         let bytes = rmp_serde::to_vec(&V3 { rows: vec![], blocks: vec![] }).unwrap();
-        let m: PartMeta = rmp_serde::from_slice(&bytes).unwrap();
+        let m: part::OldPart = rmp_serde::from_slice(&bytes).unwrap();
         assert!(m.acls.is_none());
+
+        let dir = std::env::temp_dir().join(format!("emq-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = 1_796_900_000_000i64;
+        let eng = Engine { app_id: "spark".into(), attempt_id: Some("1".into()), name: "db".into(), spark_user: "etl".into(), usd_per_core_ms: 1.0, acls: Default::default() };
+        let ss: Vec<_> = (0..300).map(|i| {
+            let mut s = st(&format!("k{i}"), t + i, &format!("SELECT c{} FROM t{i}", i % 3), if i % 2 == 0 { "asha" } else { "meera" });
+            if i % 7 == 0 {
+                s.state = "FAILED".into();
+                s.error = Some(format!("java.lang.OutOfMemoryError {i}"));
+            }
+            s.failed_tasks = i % 5;
+            s.run_time_ms = i * 3;
+            s
+        }).collect();
+        let new = QueryStore::new(dir.join("new")).unwrap();
+        new.write_profiled(&eng, &ss, &|_| Some("saved".into())).unwrap();
+        let day = dir.join("old").join(day_of(t));
+        std::fs::create_dir_all(&day).unwrap();
+        let rows: Vec<_> = ss.iter().map(|s| (row_of(&eng, s), s.sql.as_str())).collect();
+        part::write_old(&day.join("spark__1.emq"), &rows, Some(AppAcls::default()), (0..300).map(|i| (i, "saved".to_string())).collect());
+        let old = QueryStore::new(dir.join("old")).unwrap();
+        let base = Search { from: t, to: t + 1000, limit: Some(20), ..Default::default() };
+        for q in [
+            base.clone(),
+            Search { text: Some("from T2".into()), ..base.clone() },
+            Search { user: Some("ASHA".into()), sort: Some("cost".into()), ..base.clone() },
+            Search { sort: Some("failedTasks".into()), recovered: true, ..base.clone() },
+            Search { failures: true, ..base.clone() },
+            Search { error: Some("MemoryError 4".into()), reason: Some("Out of memory".into()), ..base.clone() },
+            Search { fingerprint: Some(fingerprint("select c1 from t7")), min_duration_ms: Some(5), ..base.clone() },
+        ] {
+            let json = |s: &QueryStore| {
+                let mut v = serde_json::to_value(s.search(&q).unwrap()).unwrap();
+                v["elapsedMs"] = 0.into();
+                v
+            };
+            let (a, b) = (json(&old), json(&new));
+            assert!(a["matched"].as_u64().unwrap() > 0, "{q:?}");
+            assert_eq!(a, b);
+        }
+        for s in [&old, &new] {
+            let (row, sql) = s.get("spark", Some("1"), "k150").unwrap().unwrap();
+            assert_eq!((row.profile.as_deref(), sql.as_str()), (Some("saved"), "SELECT c0 FROM t150"));
+            assert_eq!(s.runs(&row.fingerprint, t + 150, 3).unwrap().len(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A running engine rewrites its files all the time: a search that meets
+    /// a replaced one starts over instead of failing.
+    #[test]
+    fn searches_survive_parts_being_replaced() {
+        let dir = std::env::temp_dir().join(format!("emq-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let qs = QueryStore::new(&dir).unwrap();
+        let eng = Engine { app_id: "live".into(), attempt_id: None, name: "db".into(), spark_user: "etl".into(), usd_per_core_ms: 0.0, acls: Default::default() };
+        let t = 1_796_900_000_000i64;
+        let rows = |n: i64| (0..400 + n).map(|i| st(&format!("{i}"), t + i, "SELECT 1 FROM big", "asha")).collect::<Vec<_>>();
+        qs.write_open(&eng, &rows(0)).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..150 {
+                    qs.write_open(&eng, &rows(i % 9)).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let r = qs.search(&Search { from: t, to: t + 1000, text: Some("from big".into()), limit: Some(500), ..Default::default() }).unwrap();
+                assert!(r.matched >= 400 && r.hits.len() == r.matched, "{} {}", r.matched, r.hits.len());
+                assert!(qs.get("live", None, "399").unwrap().is_some());
+            }
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1666,7 +1660,7 @@ mod tests {
     fn cache_stays_within_its_budget() {
         let dir = std::env::temp_dir().join(format!("emq-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let qs = QueryStore::new(&dir).unwrap().with_cache_bytes(1_500_000); // about two of these parts
+        let qs = QueryStore::new(&dir).unwrap().with_cache_bytes(250_000); // about two of these parts
         let t = 1_796_900_000_000i64;
         for e in 0..6 {
             let eng = Engine { app_id: format!("spark-{e}"), attempt_id: None, name: "x".into(), spark_user: "livy".into(), usd_per_core_ms: 0.0, acls: Default::default() };
@@ -1677,9 +1671,9 @@ mod tests {
         // every search sees all parts, whatever the cache holds
         for _ in 0..3 {
             assert_eq!(qs.search(&all).unwrap().in_range, 6000);
-            assert!(qs.cached_bytes() <= 1_500_000, "{}", qs.cached_bytes());
+            assert!(qs.cached_bytes() <= 250_000, "{}", qs.cached_bytes());
         }
-        // some parts stayed cached, the rest were evicted (all six are ~4 MB)
+        // some parts stayed cached, the rest were evicted (all six are ~600 KB)
         let n = qs.cache.lock().parts.len();
         assert!((1..6).contains(&n), "{n} parts cached");
         let _ = std::fs::remove_dir_all(&dir);

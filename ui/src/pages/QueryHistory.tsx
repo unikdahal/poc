@@ -2,7 +2,8 @@ import { comparisonPath, selectStatements, toggleStatement, useSelection } from 
 import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getStatement, SearchUnavailable, searchQueries, statementPath, type QueryDetail, type QueryRow, type QuerySearch } from "../queries";
-import { bytes, count, errorParts, ms, tableName, usd } from "../format";
+import { api } from "../api";
+import { bytes, count, errorParts, ms, tableName, usd, when } from "../format";
 import { navigate } from "../router";
 import { Icon } from "../components/Icon";
 import { CopyButton, Link } from "../components/ui";
@@ -449,6 +450,20 @@ function ResultGrid({ rows, selected, onSelect, compact, onEngine }: {
   );
 }
 
+/** Nothing ran in this window: the day of the newest engine before it. */
+function LatestActivity({ before, onOpen }: { before: number; onOpen: (to: number) => void }) {
+  const [end, setEnd] = useState<number | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.runs("", "", null, null, 1).then((r) => {
+      const last = r[0] && (r[0].startTime + Math.max(0, r[0].duration ?? 0));
+      if (live && last && last < before) setEnd(last);
+    }, () => {});
+    return () => { live = false; };
+  }, []);
+  return end == null ? null : <button className="control primary" onClick={() => onOpen(end + 60_000)}>Go to the latest activity · {when(end)}</button>;
+}
+
 function exportRows(rows: QueryRow[], from: number) {
   const fields = ["submitted_iso", "state", "app_id", "user", "duration_ms", "input_bytes", "shuffle_read_bytes", "spill_bytes", "tasks", "failed_tasks", "cost_usd", "sql_preview"];
   const quote = (v: unknown) => {
@@ -682,7 +697,13 @@ export function QueryHistoryPage({ search }: { search: string }) {
             {busy || !res ? <span role="status">Searching statements…</span> : <>
               <Icon name="search" size={24} /><h2>No matching queries</h2>
               <p>{filtered ? "Try removing a filter or changing the time range." : "Try a previous time window or browse the engines."}</p>
-              {filtered ? <button className="control" onClick={clear}>Clear filters</button> : <Link className="control" to="/engines">Browse engines <Icon name="arrow" size={14} /></Link>}
+              <div className="flex gap-2">
+                {!filtered && <LatestActivity before={res.from} onOpen={(to) => {
+                  setSel(null);
+                  setWindowState({ from: to - 86_400_000, to, presetMs: null });
+                }} />}
+                {filtered ? <button className="control" onClick={clear}>Clear filters</button> : <Link className="control" to="/engines">Browse engines <Icon name="arrow" size={14} /></Link>}
+              </div>
             </>}
           </div>
         )}

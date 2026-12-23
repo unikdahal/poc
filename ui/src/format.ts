@@ -17,12 +17,14 @@ export function ms(x: number | null | undefined): string {
   if (a < 1000) return `${Math.round(x)} ms`;
   if (a < 60_000) return `${(x / 1000).toFixed(a < 10_000 ? 1 : 0)} s`;
   if (a < 3_600_000) {
-    const m = Math.floor(a / 60_000);
-    const s = Math.round((a % 60_000) / 1000);
+    const total = Math.round(a / 1000);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
     return `${x < 0 ? "-" : ""}${m} min ${s} s`;
   }
-  const h = Math.floor(a / 3_600_000);
-  const m = Math.round((a % 3_600_000) / 60_000);
+  const total = Math.round(a / 60_000);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   return `${x < 0 ? "-" : ""}${h} h ${m} min`;
 }
 
@@ -62,7 +64,8 @@ const RAMP: [number, number, number][] = [
 ];
 
 export function heatRgb(t: number): [number, number, number] {
-  const x = Math.min(1, Math.max(0, t)) * (RAMP.length - 1);
+  // a skipped stage has no times, so its share of the longest is NaN
+  const x = Math.min(1, Math.max(0, t || 0)) * (RAMP.length - 1);
   const i = Math.min(RAMP.length - 2, Math.floor(x));
   const f = x - i;
   const a = RAMP[i];
@@ -76,8 +79,8 @@ export function heat(t: number): string {
 }
 
 export const severityColor: Record<string, string> = {
-  CRITICAL: "#ea7426",
-  WARN: "#a8326a",
+  CRITICAL: "#d63c2f",
+  WARN: "#ea8a1f",
   INFO: "#79a8d9",
   NONE: "#33405a",
 };
@@ -114,6 +117,14 @@ export function errorParts(msg: string): { summary: string; detail: string | nul
   }
   summary = summary.trim() || msg.trim();
   return { summary, detail: msg.trim() === summary ? null : msg.trim() };
+}
+
+/** An engine's name for people: Kyuubi and Thrift Server engines carry their
+ *  main class unless somebody named them. */
+export function engineName(name: string): string {
+  if (/^org\.apache\.kyuubi\.engine\.spark\.SparkSQLEngine$/.test(name)) return "Kyuubi SQL engine";
+  if (/HiveThriftServer2$/.test(name)) return "Spark Thrift Server";
+  return name;
 }
 
 /** Table names without Spark's default catalog prefix. */

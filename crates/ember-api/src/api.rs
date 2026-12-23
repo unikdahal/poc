@@ -161,7 +161,7 @@ fn p_date(q: &Query, k: &str, default: &str) -> Result<i64, ApiError> {
 
 pub fn parse_simple_date(v: &str) -> Option<i64> {
     // yyyy-MM-dd'T'HH:mm:ss.SSSz  (z: GMT, UTC, PST, +0800 ...)
-    if v.len() > 23 {
+    if v.len() > 23 && v.is_char_boundary(23) {
         let (dt, zone) = v.split_at(23);
         if let Ok(nd) = chrono::NaiveDateTime::parse_from_str(dt, "%Y-%m-%dT%H:%M:%S%.3f") {
             let off = match zone {
@@ -192,7 +192,7 @@ fn parse_offset(z: &str) -> Option<i32> {
         _ => return None,
     };
     let rest = rest.replace(':', "");
-    if rest.len() != 4 {
+    if rest.len() != 4 || !rest.is_ascii() {
         return None;
     }
     let h: i32 = rest[..2].parse().ok()?;
@@ -260,19 +260,17 @@ fn app_list(provider: &Arc<HistoryProvider>, q: &Query) -> ApiResult {
     let include_running = statuses.is_empty() || statuses.iter().any(|s| s == "RUNNING");
     let now = crate::util::now_ms();
     let apps: Vec<Value> = provider
-        .listing()
-        .into_iter()
-        .filter(|app| {
-            let any_running = app.attempts.is_empty() || !app.attempts[0].completed;
+        .listing_where(limit, |app| {
+            let any_running = app.attempts.first().is_none_or(|a| !a.info.completed);
             ((!any_running && include_completed) || (any_running && include_running))
-                && app.attempts.iter().any(|a| {
+                && app.attempts.iter().map(|a| &a.info).any(|a| {
                     let start_ok = a.start_time >= min_date && a.start_time <= max_date;
                     let end_running = any_running && max_end > now;
                     let end_completed = !any_running && a.end_time >= min_end && a.end_time <= max_end;
                     start_ok && (end_running || end_completed)
                 })
         })
-        .take(limit)
+        .iter()
         .map(|a| a.to_json())
         .collect();
     Ok(json_response(&Value::Array(apps)))

@@ -1,7 +1,7 @@
 import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, appBase, type RunRow } from "../api";
-import { bytes, count, heat, ms, usd, when } from "../format";
+import { bytes, count, engineName, heat, ms, usd, when } from "../format";
 import { useLoad } from "../hooks";
 import { navigate, withBase } from "../router";
 import { CopyButton, Empty, ErrorNote, Loading, SeverityMark, Stat } from "../components/ui";
@@ -50,23 +50,33 @@ function RunsPerDay({ days, range, onPick }: { days: { day: number; runs: number
 
 const num = (v: string | null) => (v != null && v !== "" && !isNaN(+v) ? +v : null);
 
-function writeUrl(q: string, r: Range) {
+const PAGE = 500;
+
+function writeUrl(q: string, r: Range, severity: string, status: StatusFilter) {
   const u = new URLSearchParams(location.search);
   const set = (k: string, v: string | null) => (v ? u.set(k, v) : u.delete(k));
   set("q", q || null);
   set("from", r.from != null ? String(r.from) : null);
   set("to", r.to != null ? String(r.to) : null);
+  set("severity", severity || null);
+  set("status", status === "all" ? null : status);
   const qs = u.toString();
   history.replaceState(null, "", location.pathname + (qs ? `?${qs}` : ""));
 }
 
 type SortKey = "startTime" | "duration" | "costUsd" | "findings" | "name" | "inputBytes";
-type StatusFilter = "all" | "running" | "failed" | "flagged";
+type StatusFilter = "all" | "running" | "abrupt" | "flagged";
+const STATUS: StatusFilter[] = ["all", "running", "abrupt", "flagged"];
 
 export function RunsPage() {
   const [q, setQ] = useState(() => new URLSearchParams(location.search).get("q") ?? "");
-  const [severity, setSeverity] = useState("");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [severity, setSeverity] = useState(() => new URLSearchParams(location.search).get("severity") ?? "");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(() => {
+    const s = new URLSearchParams(location.search).get("status") as StatusFilter;
+    return STATUS.includes(s) ? s : "all";
+  });
+  const [limit, setLimit] = useState(PAGE);
+  const [selected, setSelected] = useState<string | null>(null);
   const [range, setRange] = useState<Range>(() => {
     const u = new URLSearchParams(location.search);
     return { from: num(u.get("from")), to: num(u.get("to")) };
@@ -74,49 +84,38 @@ export function RunsPage() {
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "startTime", desc: true });
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const runs = useLoad(() => api.runs(q, severity, range.from, range.to), [q, severity, range.from, range.to]);
+  const runs = useLoad(() => api.runs(q, severity, range.from, range.to, limit), [q, severity, range.from, range.to, limit]);
   const days = useLoad(api.runDays, []);
   const marks = useMemo(() => new Set((days.data ?? []).map((d) => d.day)), [days.data]);
-  useEffect(() => writeUrl(q, range), [q, range]);
-
-  // `/` focuses search
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "/") {
-        e.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useEffect(() => writeUrl(q, range, severity, statusFilter), [q, range, severity, statusFilter]);
+  useEffect(() => { setLimit(PAGE); setSelected(null); }, [q, severity, range]);
 
   const allRows = runs.data ?? [];
 
   const counts = useMemo(() => {
     let running = 0;
-    let failed = 0;
+    let abrupt = 0;
+    let failedTasks = 0;
     let flagged = 0;
     let totalCost = 0;
     let totalInput = 0;
     let totalShuffle = 0;
     for (const r of allRows) {
       if (!r.completed && !r.incomplete) running++;
-      if ((r.completed && r.status === "FAILED") || r.incomplete) failed++;
+      if (r.incomplete) abrupt++;
+      if (r.failedTasks) failedTasks++;
       if (r.severity === "CRITICAL" || r.severity === "WARN") flagged++;
       totalCost += r.costUsd ?? 0;
       totalInput += r.inputBytes ?? 0;
       totalShuffle += r.shuffleBytes ?? 0;
     }
-    return { running, failed, flagged, totalCost, totalInput, totalShuffle };
+    return { running, abrupt, failedTasks, flagged, totalCost, totalInput, totalShuffle };
   }, [allRows]);
 
   const rows = useMemo(() => {
     const filtered = allRows.filter((r) => {
       if (statusFilter === "running") return !r.completed && !r.incomplete;
-      if (statusFilter === "failed") return (r.completed && r.status === "FAILED") || Boolean(r.incomplete);
+      if (statusFilter === "abrupt") return Boolean(r.incomplete);
       if (statusFilter === "flagged") return r.severity === "CRITICAL" || r.severity === "WARN";
       return true;
     });
@@ -130,7 +129,32 @@ export function RunsPage() {
     return filtered;
   }, [allRows, statusFilter, sort]);
 
-  const maxDur = useMemo(() => Math.max(1, ...rows.map((r) => r.duration ?? 0)), [rows]);
+  const maxDur = useMemo(() => rows.reduce((m, r) => Math.max(m, r.duration ?? 0), 1), [rows]);
+  // the server stops at `limit`: say so instead of passing it off as the total
+  const more = allRows.length >= limit;
+
+  // keyboard: / to search, j/k to move, Enter to open
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('[aria-modal="true"]') || (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        searchRef.current?.focus();
+      } else if ((e.key === "j" || e.key === "k") && rows.length) {
+        e.preventDefault();
+        const at = rows.findIndex((r) => rowKey(r) === selected);
+        const next = rows[Math.min(rows.length - 1, Math.max(0, at + (e.key === "j" ? 1 : -1)))];
+        setSelected(rowKey(next));
+        document.getElementById(`engine-${rowKey(next)}`)?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && selected && !(el && /^(BUTTON|A|SUMMARY)$/.test(el.tagName))) {
+        const r = rows.find((r) => rowKey(r) === selected);
+        if (r) navigate(`/history/${appBase(r.id, r.attemptId)}/overview/`);
+      } else if (e.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rows, selected]);
 
   const th = (key: SortKey, label: string, right = false) => (
     <th className={right ? "r" : ""} aria-sort={sort.key === key ? (sort.desc ? "descending" : "ascending") : "none"}>
@@ -182,16 +206,16 @@ export function RunsPage() {
       {/* KPI Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
         <Stat
-          label="Engines"
+          label={more ? "Newest engines" : "Engines"}
           value={count(allRows.length)}
-          sub={counts.running > 0 ? `${counts.running} running` : "all completed"}
+          sub={counts.running > 0 ? `${counts.running} running` : "none running"}
           tone={counts.running > 0 ? "ok" : "default"}
         />
         <Stat
-          label="Flagged / Failed"
-          value={count(counts.flagged + counts.failed)}
-          sub={`${count(counts.flagged)} with findings · ${count(counts.failed)} failed`}
-          tone={counts.failed > 0 ? "fail" : counts.flagged > 0 ? "warn" : "default"}
+          label="With findings"
+          value={count(counts.flagged)}
+          sub={`${count(counts.failedTasks)} had failed tasks · ${count(counts.abrupt)} ended abruptly`}
+          tone={counts.flagged > 0 ? "warn" : "default"}
         />
         <Stat
           label="Data processed"
@@ -214,7 +238,7 @@ export function RunsPage() {
             [
               ["all", `All (${allRows.length})`],
               ["running", `Running (${counts.running})`],
-              ["failed", `Failed (${counts.failed})`],
+              ["abrupt", `Ended abruptly (${counts.abrupt})`],
               ["flagged", `With findings (${counts.flagged})`],
             ] as [StatusFilter, string][]
           ).map(([id, label]) => (
@@ -262,15 +286,15 @@ export function RunsPage() {
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
-                <RunLine
-                  key={`${r.id}/${r.attemptId ?? ""}`}
-                  r={r}
-                  maxDur={maxDur}
-                />
-              ))}
+              {rows.map((r) => <RunLine key={rowKey(r)} r={r} maxDur={maxDur} selected={rowKey(r) === selected} />)}
             </tbody>
           </table>
+          {more && (
+            <div className="more-rows">
+              <span>These are the newest {count(allRows.length)} that match. The figures above cover only them.</span>
+              <button className="control" disabled={runs.loading} onClick={() => setLimit((n) => n * 2)}>{runs.loading ? "Loading…" : "Load more"}</button>
+            </div>
+          )}
         </div>
       )}
 
@@ -278,21 +302,18 @@ export function RunsPage() {
   );
 }
 
-function RunLine({
-  r,
-  maxDur,
-}: {
-  r: RunRow;
-  maxDur: number;
-}) {
+const rowKey = (r: RunRow) => `${r.id}/${r.attemptId ?? ""}`;
+
+function RunLine({ r, maxDur, selected }: { r: RunRow; maxDur: number; selected: boolean }) {
   const base = appBase(r.id, r.attemptId);
   const to = `/history/${base}/overview/`;
   const isRunning = !r.completed && !r.incomplete;
-  const isFailed = r.completed && r.status === "FAILED";
   const durPct = Math.max(4, Math.min(100, ((r.duration ?? 0) / maxDur) * 100));
 
   return (
     <tr
+      id={`engine-${rowKey(r)}`}
+      aria-selected={selected}
       className="cursor-pointer"
       onClick={(e) => (e.metaKey || e.ctrlKey ? window.open(withBase(to)) : navigate(to))}
     >
@@ -304,19 +325,15 @@ function RunLine({
           <a
             href={withBase(to)}
             onClick={(e) => e.preventDefault()}
+            title={r.name}
             className="font-medium hover:underline decoration-steel-3 underline-offset-4 truncate"
           >
-            {r.name}
+            {engineName(r.name)}
           </a>
           {isRunning && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-[var(--color-tint-cool)] text-run text-[10.5px] font-semibold shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />
               LIVE
-            </span>
-          )}
-          {isFailed && (
-            <span className="px-1.5 py-0.2 rounded-full bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)] text-[10.5px] font-semibold shrink-0">
-              FAILED
             </span>
           )}
           {r.incomplete && (

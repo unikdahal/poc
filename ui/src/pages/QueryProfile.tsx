@@ -59,6 +59,43 @@ function downloadJson(filename: string, data: unknown) {
   URL.revokeObjectURL(url);
 }
 
+type Ranked = { n: { id: number; name: string; heat: { timeMs: number; spillBytes: number } }; share: number };
+
+/** What the numbers say, in a sentence each, only when they say something. */
+function Notes({ q, operators, onNode }: { q: QueryDetail; operators: Ranked[]; onNode: (id: number) => void }) {
+  const notes: { key: string; tone: string; head: string; body: string; node?: number }[] = [];
+  const first = operators[0];
+  if (first && first.share >= 0.3) {
+    notes.push({ key: "op", tone: "var(--color-heat-2)", head: `${first.n.name} holds ${Math.round(first.share * 100)}% of operator time`,
+      body: `${ms(first.n.heat.timeMs)} summed over its tasks. Start with this operator.`, node: first.n.id });
+  }
+  if (q.spillBytes > 0) {
+    const n = operators.filter((o) => o.n.heat.spillBytes > 0).sort((a, b) => b.n.heat.spillBytes - a.n.heat.spillBytes)[0];
+    notes.push({ key: "spill", tone: "var(--color-fail)", head: `${bytes(q.spillBytes)} spilled to disk`,
+      body: "Its partitions did not fit in execution memory. More shuffle partitions make each one smaller.", node: n?.n.id });
+  }
+  if (q.failedTasks > 0) {
+    notes.push({ key: "tasks", tone: "var(--color-fail)", head: `${count(q.failedTasks)} of ${count(q.tasks)} tasks failed`,
+      body: q.state === "FINISHED" ? "The query recovered by retrying them. Trace Spark events shows why they failed." : "Trace Spark events shows the first failure of each partition." });
+  }
+  if (q.durationMs != null && q.durationMs >= 5000 && q.tasks > 0 && q.runTimeMs < q.durationMs * 0.5) {
+    notes.push({ key: "wait", tone: "var(--color-run)", head: "Mostly not running tasks",
+      body: `Tasks ran for ${ms(q.runTimeMs)} in total over ${ms(q.durationMs)}. The rest is planning, driver work, or waiting for cores.` });
+  }
+  if (!notes.length) return null;
+  return (
+    <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 mb-6" aria-label="What stands out">
+      {notes.map((n) => (
+        <li key={n.key} className="card px-4 py-3 text-[13px]" style={{ borderTop: `3px solid ${n.tone}` }}>
+          <div className="font-semibold">{n.head}</div>
+          <p className="text-mist mt-0.5">{n.body}</p>
+          {n.node != null && <button className="text-cool font-medium hover:underline mt-1" onClick={() => onNode(n.node!)}>Show in plan</button>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function QueryProfilePage({ path }: { path: string }) {
   const ref = parseRoute(path);
   const [q, setQ] = useState<QueryDetail | null>(null);
@@ -144,7 +181,7 @@ export function QueryProfilePage({ path }: { path: string }) {
   const shareUrl = typeof window !== "undefined" ? window.location.href : path;
 
   return (
-    <div className="sm:px-6 py-6 max-w-[1440px] mx-auto">
+    <div className="max-w-[1440px] mx-auto">
       <div className="text-[13px] text-mist mb-3 flex items-center gap-2">
         <Link to="/" className="hover:text-ink">
           Query history
@@ -196,6 +233,8 @@ export function QueryProfilePage({ path }: { path: string }) {
         </div>
       </header>
 
+      {q.error && <ErrorBox message={q.error} title="Why it failed" className="mb-5" />}
+
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6 mb-6">
         <section aria-label="SQL">
           <pre className="text-[12.5px] leading-[1.6] bg-steel-0 border border-steel-2 rounded-xl p-4 whitespace-pre-wrap break-words h-full max-h-[260px] overflow-auto shadow-xs"><SqlHighlight sql={q.sql} /></pre>
@@ -231,29 +270,10 @@ export function QueryProfilePage({ path }: { path: string }) {
         </section>
       </div>
 
-      {q.fingerprint && <section className="card p-4 mb-5 text-[13px]">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="font-semibold">Same normalized SQL</h2>
-          {!lookup && <button className="control" onClick={() => setLookup(true)}>Find matching runs</button>}
-          {lookupMessage && <span className="text-mist">{lookupMessage}</span>}
-          {similar.some((r) => statementPath(r) !== statementPath(q)) &&
-            <select className="control min-w-0 max-w-full" aria-label="Compare with another run" defaultValue="" onChange={(e) => {
-              if (e.target.value) navigate(comparisonPath(e.target.value, statementPath(q)));
-            }}>
-              <option disabled value="">Choose a baseline…</option>
-              {similar.filter((r) => statementPath(r) !== statementPath(q)).reverse().map((r) =>
-                <option key={statementPath(r)} value={statementPath(r)}>{new Date(r.submitted).toLocaleString()} · {ms(r.durationMs)} · {r.appId} · {r.key}</option>)}
-            </select>}
-        </div>
-      </section>}
-      {q.comet && <NativeSection data={q.comet} focus={(operator) => {
-        const node = q.plan?.nodes.filter((n) => n.name === operator && !n.isCluster).sort((a, b) => b.heat.timeMs - a.heat.timeMs)[0];
-        if (node) {
-          setFocusNode((prev) => ({ id: node.id, seq: (prev?.seq ?? 0) + 1 }));
-          document.getElementById("execution-plan")?.scrollIntoView({ block: "start" });
-        }
-      }} />}
-      {q.error && <ErrorBox message={q.error} title="Why it failed" className="mb-6" />}
+      <Notes q={q} operators={ranked} onNode={(id) => {
+        setFocusNode((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
+        document.getElementById("execution-plan")?.scrollIntoView({ block: "start" });
+      }} />
 
       <div className="space-y-6 mb-8">
         {ranked.length > 0 && (
@@ -334,6 +354,28 @@ export function QueryProfilePage({ path }: { path: string }) {
         </section>
       </div>
 
+      {q.comet?.detected && <NativeSection data={q.comet} focus={(operator) => {
+        const node = q.plan?.nodes.filter((n) => n.name === operator && !n.isCluster).sort((a, b) => b.heat.timeMs - a.heat.timeMs)[0];
+        if (node) {
+          setFocusNode((prev) => ({ id: node.id, seq: (prev?.seq ?? 0) + 1 }));
+          document.getElementById("execution-plan")?.scrollIntoView({ block: "start" });
+        }
+      }} />}
+      {q.fingerprint && <section className="card p-4 mb-5 text-[13px]">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="font-semibold">Same normalized SQL</h2>
+          {!lookup && <button className="control" onClick={() => setLookup(true)}>Find matching runs</button>}
+          {lookupMessage && <span className="text-mist">{lookupMessage}</span>}
+          {similar.some((r) => statementPath(r) !== statementPath(q)) &&
+            <select className="control min-w-0 max-w-full" aria-label="Compare with another run" defaultValue="" onChange={(e) => {
+              if (e.target.value) navigate(comparisonPath(e.target.value, statementPath(q)));
+            }}>
+              <option disabled value="">Choose a baseline…</option>
+              {similar.filter((r) => statementPath(r) !== statementPath(q)).reverse().map((r) =>
+                <option key={statementPath(r)} value={statementPath(r)}>{new Date(r.submitted).toLocaleString()} · {ms(r.durationMs)} · {r.appId} · {r.key}</option>)}
+            </select>}
+        </div>
+      </section>}
       {similar.length > 1 && (
         <section aria-label="Matching runs of this query" className="card p-4">
           <h2 className="text-[15px] font-semibold mb-1">Matching runs of this query</h2>

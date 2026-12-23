@@ -4,6 +4,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { api, appBase } from "../api";
 import { bytes, count, ms } from "../format";
 import { useLoad } from "../hooks";
+import { JobsGantt, type GanttJob } from "../components/JobsGantt";
 import { CopyButton, Empty, ErrorNote, Loading } from "../components/ui";
 
 export const sparkDate = (s?: string | null) => (s ? Date.parse(s.replace("GMT", "Z")) : NaN);
@@ -113,19 +114,6 @@ export function Progress({ done, failed = 0, running = 0, skipped = 0, total }: 
 
 // ------------------------------------------------------------------ charts
 
-function lanes<T>(items: { start: number; end: number; v: T }[]) {
-  const sorted = [...items].sort((a, b) => a.start - b.start);
-  const ends: number[] = [];
-  return sorted.map((it) => {
-    let lane = ends.findIndex((e) => e <= it.start);
-    if (lane < 0) {
-      lane = ends.length;
-      ends.push(it.end);
-    } else ends[lane] = it.end;
-    return { ...it, lane };
-  });
-}
-
 function TimeAxis({ t0, t1 }: { t0: number; t1: number }) {
   const ticks = 6;
   return (
@@ -139,57 +127,17 @@ function TimeAxis({ t0, t1 }: { t0: number; t1: number }) {
   );
 }
 
-const MAX_GANTT_JOBS = 400;
+function toGantt(jobs: JobRow[]): GanttJob[] {
+  return jobs.flatMap((j) => {
+    const start = sparkDate(j.submissionTime);
+    const end = sparkDate(j.completionTime);
+    return isNaN(start) ? [] : [{ id: j.jobId, name: j.description ?? j.name, status: j.status, tasks: j.numTasks, start, end: isNaN(end) ? null : end }];
+  });
+}
 
-/** Jobs over time, capped at latest 400 jobs so long-running engines stay 60fps. */
-function JobsGantt({ jobs, t0, t1, onJob }: { jobs: JobRow[]; t0: number; t1: number; onJob?: (j: JobRow) => void }) {
-  const capped = jobs.length > MAX_GANTT_JOBS ? jobs.slice(0, MAX_GANTT_JOBS) : jobs;
-  const span = Math.max(1, t1 - t0);
-  const packed = useMemo(
-    () =>
-      lanes(
-        capped
-          .filter((j) => !isNaN(sparkDate(j.submissionTime)))
-          .map((j) => {
-            const s = sparkDate(j.submissionTime);
-            const e = isNaN(sparkDate(j.completionTime)) ? t1 : sparkDate(j.completionTime);
-            return { start: s, end: Math.max(e, s + span / 2000), v: j };
-          }),
-      ),
-    [capped, t1, span],
-  );
-  const n = Math.min(40, Math.max(1, ...packed.map((p) => p.lane + 1)));
-  const rowH = n > 24 ? 5 : n > 10 ? 9 : 14;
-  return (
-    <div>
-      {jobs.length > MAX_GANTT_JOBS && (
-        <div className="text-[11.5px] text-mist mb-1.5">
-          Showing latest {MAX_GANTT_JOBS} of {count(jobs.length)} jobs in timeline for smooth rendering.
-        </div>
-      )}
-      <div className="relative bg-steel-1 rounded-lg border border-steel-2/70 overflow-hidden" style={{ height: n * (rowH + 3) + 8 }}>
-        {packed
-          .filter((p) => p.lane < 40)
-          .map((p) => (
-            <button
-              key={p.v.jobId}
-              onClick={() => onJob?.(p.v)}
-              title={`Job #${p.v.jobId}: ${p.v.name}\n${p.v.status.toLowerCase()}, ${ms(p.end - p.start)}, ${count(p.v.numTasks)} tasks`}
-              className="absolute rounded-[3px] hover:brightness-125 focus-visible:outline-2"
-              style={{
-                left: `${((p.start - t0) / span) * 100}%`,
-                width: `max(2px, ${((p.end - p.start) / span) * 100}%)`,
-                top: 4 + p.lane * (rowH + 3),
-                height: rowH,
-                background: STATUS_COLOR[p.v.status] ?? "var(--color-faint)",
-                opacity: p.v.status === "SUCCEEDED" ? 0.85 : 1,
-              }}
-            />
-          ))}
-      </div>
-      <TimeAxis t0={t0} t1={t1} />
-    </div>
-  );
+function JobsOverTime({ jobs, t0, t1, onJob }: { jobs: JobRow[]; t0: number; t1: number; onJob?: (id: number) => void }) {
+  const rows = useMemo(() => toGantt(jobs), [jobs]);
+  return <><JobsGantt jobs={rows} t0={t0} t1={t1} onJob={onJob} /><TimeAxis t0={t0} t1={t1} /></>;
 }
 
 const TIME_PARTS: { key: string; label: string; color: string }[] = [
@@ -309,7 +257,7 @@ function ExecutorSteps({ execs, t0, t1 }: { execs: ExecRow[]; t0: number; t1: nu
 
 // ---------------------------------------------------------------- overview
 
-export function OverviewTab({ id, attempt, onStage, onJobs }: { id: string; attempt: string | null; onStage: (s: string) => void; onJobs: () => void }) {
+export function OverviewTab({ id, attempt, onStage, onJobs }: { id: string; attempt: string | null; onStage: (s: string) => void; onJobs: (job?: number) => void }) {
   const jobs = useLoad(() => v1<JobRow[]>(id, attempt, "jobs"), [id, attempt]);
   const stages = useLoad(() => v1<StageRow[]>(id, attempt, "stages"), [id, attempt]);
   const execs = useLoad(() => v1<ExecRow[]>(id, attempt, "allexecutors"), [id, attempt]);
@@ -338,13 +286,13 @@ export function OverviewTab({ id, attempt, onStage, onJobs }: { id: string; atte
             {by("FAILED") > 0 && <span className="text-fail">, {count(by("FAILED"))} failed</span>}
             {by("RUNNING") > 0 && <span className="text-run">, {count(by("RUNNING"))} running</span>}
             {" · "}
-            <button onClick={onJobs} className="text-cool hover:underline font-medium">
+            <button onClick={() => onJobs()} className="text-cool hover:underline font-medium">
               View all jobs →
             </button>
           </span>
         }
       >
-        <JobsGantt jobs={js} t0={t0} t1={t1} onJob={onJobs} />
+        <JobsOverTime jobs={js} t0={t0} t1={t1} onJob={onJobs} />
       </Section>
 
       <Section title="Where task time went" aside={`${ms(sum((s) => s.executorRunTime))} total executor run time`}>
@@ -409,7 +357,11 @@ export function OverviewTab({ id, attempt, onStage, onJobs }: { id: string; atte
 export function JobsTable({ id, attempt, onStage, timeline }: { id: string; attempt: string | null; onStage: (s: string) => void; timeline: ReactNode }) {
   const jobs = useLoad(() => v1<JobRow[]>(id, attempt, "jobs"), [id, attempt]);
   const [status, setStatus] = useState<string>("");
-  const [search, setSearch] = useState("");
+  // a job picked on the overview arrives as ?job=
+  const [search, setSearch] = useState(() => {
+    const job = new URLSearchParams(location.search).get("job");
+    return job ? `#${job}` : "";
+  });
   const [showTimeline, setShowTimeline] = useState(false);
   const [limit, setLimit] = useState(100);
 
@@ -424,6 +376,7 @@ export function JobsTable({ id, attempt, onStage, timeline }: { id: string; atte
   const shown = js.filter((j) => {
     if (status && j.status !== status) return false;
     if (!q) return true;
+    if (/^#\d+$/.test(q)) return j.jobId === Number(q.slice(1));
     return String(j.jobId).includes(q) || (j.description ?? j.name).toLowerCase().includes(q) || (j.jobGroup ?? "").toLowerCase().includes(q);
   });
   const counts = ["RUNNING", "SUCCEEDED", "FAILED"].map((s) => [s, js.filter((j) => j.status === s).length] as const).filter(([, n]) => n > 0);
@@ -439,7 +392,7 @@ export function JobsTable({ id, attempt, onStage, timeline }: { id: string; atte
             </button>
           }
         >
-          {showTimeline ? timeline : <JobsGantt jobs={js} t0={t0} t1={t1} />}
+          {showTimeline ? timeline : <JobsOverTime jobs={js} t0={t0} t1={t1} onJob={(id) => { setSearch(`#${id}`); setStatus(""); }} />}
         </Section>
       )}
 
@@ -469,7 +422,7 @@ export function JobsTable({ id, attempt, onStage, timeline }: { id: string; atte
             setSearch(text);
             setLimit(100);
           }}
-          placeholder="Filter by job ID, description, group…"
+          placeholder="Filter by #job, description, group…"
           className="w-64 px-2.5 py-1 text-[12.5px] rounded-lg border border-steel-2 bg-steel-0 text-ink placeholder:text-faint"
         />
       </div>

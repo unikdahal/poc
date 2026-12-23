@@ -336,6 +336,7 @@ struct LiveStageMetrics {
     // One current contributor per partition. The first success freezes
     // that slot, so a speculative loser cannot change its value or owner.
     contributors: HashMap<i32, TaskSample>,
+    updates: u64,
     /// accum id -> values per task index (insertion order of ids kept)
     task_metrics: Vec<(i64, Vec<i64>)>,
     task_metrics_idx: HashMap<i64, usize>,
@@ -345,6 +346,9 @@ struct LiveStageMetrics {
 struct TaskSample {
     task_id: i64,
     successful: bool,
+    /// Position among this stage's updates: Spark names the task that
+    /// reached the maximum first when several tie.
+    seq: u64,
 }
 
 impl LiveStageMetrics {
@@ -356,6 +360,7 @@ impl LiveStageMetrics {
             accum_types,
             task_indices: HashMap::new(),
             contributors: HashMap::new(),
+            updates: 0,
             task_metrics: vec![],
             task_metrics_idx: HashMap::new(),
         }
@@ -384,7 +389,8 @@ impl LiveStageMetrics {
                 }
             }
         }
-        self.contributors.insert(task_idx, TaskSample { task_id, successful: finished });
+        self.updates += 1;
+        self.contributors.insert(task_idx, TaskSample { task_id, successful: finished, seq: self.updates });
         let types = self.accum_types.lock().unwrap();
         for acc in accums {
             let Some(update) = &acc.update else { continue };
@@ -697,12 +703,17 @@ impl SqlListener {
                 if kind == "sum" { continue; }
                 // Choose the peak from the same final slots as the totals.
                 // A larger transient value may have belonged to a failed task.
-                let mut peak = maxes.get(aid).map_or(i64::MIN, |m| m[0]);
+                let earlier = maxes.get(aid).map_or(i64::MIN, |m| m[0]);
+                let mut peak: Option<(i64, TaskSample)> = None;
                 for (idx, &value) in vals.iter().enumerate() {
-                    if value > peak && let Some(sample) = sm.contributors.get(&(idx as i32)) {
-                        maxes.insert(*aid, [value, sm.stage_id as i64, sm.attempt_id as i64, sample.task_id]);
-                        peak = value;
+                    if value <= earlier || peak.is_some_and(|(p, _)| value < p) { continue; }
+                    let Some(&sample) = sm.contributors.get(&(idx as i32)) else { continue };
+                    if peak.is_none_or(|(p, first)| value > p || sample.seq < first.seq) {
+                        peak = Some((value, sample));
                     }
+                }
+                if let Some((value, sample)) = peak {
+                    maxes.insert(*aid, [value, sm.stage_id as i64, sm.attempt_id as i64, sample.task_id]);
                 }
             }
         }

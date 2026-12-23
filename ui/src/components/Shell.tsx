@@ -21,7 +21,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
   {
     title: "Navigation",
     items: [
-      { keys: ["⌘", "K"], label: "Open command palette (engines, routes, theme)" },
+      { keys: ["⌘", "K"], label: "Find engines, SQL, tables and pages" },
       { keys: ["g", "q"], label: "Go to Query history" },
       { keys: ["g", "e"], label: "Go to Engines" },
       { keys: ["g", "t"], label: "Go to Tables" },
@@ -31,11 +31,11 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
     ],
   },
   {
-    title: "Query history",
+    title: "Query history and engines",
     items: [
-      { keys: ["/"], label: "Focus SQL search input" },
-      { keys: ["j", "k"], label: "Select next / previous query" },
-      { keys: ["Enter"], label: "Open selected query profile & DAG" },
+      { keys: ["/"], label: "Focus the search input" },
+      { keys: ["j", "k"], label: "Select next / previous row" },
+      { keys: ["Enter"], label: "Open the selected query or engine" },
     ],
   },
   {
@@ -223,9 +223,26 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
     availableBytes?: number;
     queryIndexBytes?: number;
     queryEvictions?: number;
+    indexProblemCount?: number;
+    indexProblems?: { appId: string; attemptId: string | null; error: string; failures: number; nextTry: number }[];
+    scanError?: string | null;
   } | null;
 
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("ember.sidebar") === "collapsed";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebar = () => {
+    setCollapsed(!collapsed);
+    try {
+      localStorage.setItem("ember.sidebar", collapsed ? "open" : "collapsed");
+    } catch {
+      /* storage unavailable: applies to this page only */
+    }
+  };
   const current = NAV.find((n) => n.match(path));
   useEffect(() => {
     if (window.matchMedia("(max-width: 700px)").matches) {
@@ -233,9 +250,17 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
     }
   }, [current, consoleEnabled]);
   const scanning = (s?.listingRead ?? 0) < (s?.listingToRead ?? 0);
+  // follow the first scan and indexing to their end, then stay quiet
+  const busy = scanning || Boolean(s?.indexQueue);
+  useEffect(() => {
+    if (!busy || status.loading) return;
+    const timer = window.setTimeout(() => document.visibilityState === "visible" && status.reload(), 3000);
+    return () => window.clearTimeout(timer);
+  });
+  const problems = s?.indexProblemCount ?? 0;
   const health = status.error ? "Disconnected" : !s ? "Connecting…" : s.diskPressure ? "Index paused · disk low" : scanning
     ? `Scanning ${count(s.listingRead ?? 0)}/${count(s.listingToRead ?? 0)}`
-    : s.indexQueue ? `Indexing ${count(s.indexQueue)}` : "Connected";
+    : s.indexQueue ? `Indexing ${count(s.indexQueue)}` : s.scanError ? "Log directory error" : "Connected";
 
   return (
     <div className="workspace" data-collapsed={collapsed}>
@@ -254,12 +279,14 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
         </nav>
         <div className="nav-bottom">
           <section className="server-state" aria-label="Index status">
-            <strong><i className={status.error || s?.diskPressure ? "bg-fail" : s ? "bg-emerald-400" : "bg-mist"} />{health}<button className="ml-auto" disabled={status.loading} aria-label="Refresh index status" onClick={status.reload}><Icon name="refresh" size={13} /></button></strong>
+            <strong><i className={status.error || s?.diskPressure || s?.scanError ? "bg-fail" : s ? "bg-emerald-400" : "bg-mist"} />{health}<button className="ml-auto" disabled={status.loading} aria-label="Refresh index status" onClick={status.reload}><Icon name="refresh" size={13} /></button></strong>
             {s && <dl>
               <div><dt>Indexed</dt><dd>{count(s.indexedApplications ?? 0)}</dd></div>
               {s.queryIndexBytes != null && <div><dt>SQL index</dt><dd>{bytes(s.queryIndexBytes)}</dd></div>}
               {s.availableBytes != null && <div><dt>Disk free</dt><dd>{bytes(s.availableBytes)}</dd></div>}
               {!!s.queryEvictions && <div title="Statement files evicted by the disk quota since startup"><dt>Evictions</dt><dd>{count(s.queryEvictions)}</dd></div>}
+              {problems > 0 && <div className="text-[#ffb4a6]" title={(s.indexProblems ?? []).map((p) => `${p.appId}: ${p.error} (tried ${p.failures}×)`).join("\n") || undefined}><dt>Not indexed</dt><dd>{count(problems)}</dd></div>}
+              {s.scanError && <div className="text-[#ffb4a6]"><dt className="break-words min-w-0">{s.scanError}</dt></div>}
               {s.rssBytes != null && <div><dt>Server RSS</dt><dd>{bytes(s.rssBytes)}</dd></div>}
             </dl>}
           </section>
@@ -270,7 +297,7 @@ export function Shell({ path, children }: { path: string; children: ReactNode })
       </aside>
       <div className="min-w-0">
         <header className="app-bar">
-          <button className="icon-button sidebar-toggle" aria-label="Toggle sidebar" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}><Icon name="panel" /></button>
+          <button className="icon-button sidebar-toggle" aria-label="Toggle sidebar" aria-expanded={!collapsed} onClick={toggleSidebar}><Icon name="panel" /></button>
           <span className="crumb">Spark history</span>
           {current && <Link to={current.to} className="font-semibold">{current.label}</Link>}
           <button className="jump" onClick={() => setPaletteOpen(true)} aria-label="Open command palette">

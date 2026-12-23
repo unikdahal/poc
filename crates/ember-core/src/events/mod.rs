@@ -2,6 +2,8 @@
 //! `org.apache.spark.util.JsonProtocol` reads them (including its defaults and
 //! quirks).
 
+mod fast;
+
 use serde::Deserialize;
 use sonic_rs::{JsonContainerTrait, JsonNumberTrait, JsonValueTrait};
 
@@ -765,17 +767,18 @@ fn resource_requests(v: Option<&Value>) -> Vec<(String, ResourceRequest)> {
 /// Parse one event-log line. `Ok(None)` means the line is valid JSON but an
 /// event the history server ignores.
 pub fn parse_event(line: &str) -> Result<Event, sonic_rs::Error> {
-    match sonic_rs::from_str::<Value>(line) {
-        Ok(v) => Ok(event_from_value(&v)),
-        Err(e) if too_deep(&e) => parse_deep(line).ok_or(e),
-        Err(e) => Err(e),
+    match fast::task_event(line) {
+        Some(ev) => Ok(ev),
+        None => parse_event_general(line),
     }
 }
 
-pub fn parse_event_bytes(line: &[u8]) -> Result<Event, sonic_rs::Error> {
-    match sonic_rs::from_slice::<Value>(line) {
+/// `parse_event` for every kind of event, through a JSON tree. Defines what
+/// the shorter path for task events must return.
+pub fn parse_event_general(line: &str) -> Result<Event, sonic_rs::Error> {
+    match sonic_rs::from_str::<Value>(line) {
         Ok(v) => Ok(event_from_value(&v)),
-        Err(e) if too_deep(&e) => std::str::from_utf8(line).ok().and_then(parse_deep).ok_or(e),
+        Err(e) if too_deep(&e) => parse_deep(line).ok_or(e),
         Err(e) => Err(e),
     }
 }
@@ -831,7 +834,20 @@ fn empty_plan() -> SparkPlanInfo {
 }
 
 fn plan_info(v: Option<&Value>) -> SparkPlanInfo {
-    v.and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or_else(empty_plan)
+    v.and_then(read_as).unwrap_or_else(empty_plan)
+}
+
+/// A subtree read through its serde derive, without serde_json's nesting
+/// limit and without building a second tree on the way.
+fn read_as<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
+    let text = sonic_rs::to_string(v).ok()?;
+    let mut de = serde_json::Deserializer::from_str(&text);
+    de.disable_recursion_limit();
+    match T::deserialize(&mut de) {
+        Ok(t) => Some(t),
+        // a repeated key is an error above; in a tree the last one wins
+        Err(_) => serde_json::from_value(to_serde(v)).ok(),
+    }
 }
 
 pub fn event_from_value(v: &Value) -> Event {
@@ -1047,7 +1063,7 @@ pub fn event_from_value(v: &Value) -> Event {
         },
         "SparkListenerSQLAdaptiveSQLMetricUpdates" => Event::SqlAdaptiveSqlMetricUpdates {
             execution_id: get_long(v, "executionId"),
-            metrics: v.get("sqlPlanMetrics").and_then(|p| serde_json::from_value(to_serde(p)).ok()).unwrap_or_default(),
+            metrics: v.get("sqlPlanMetrics").and_then(read_as).unwrap_or_default(),
         },
         "SparkListenerSQLExecutionEnd" => Event::SqlExecutionEnd {
             execution_id: get_long(v, "executionId"),

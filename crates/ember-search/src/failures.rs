@@ -133,6 +133,7 @@ pub struct Group {
 }
 
 pub(super) type Groups = BTreeMap<&'static str, Group>;
+pub(super) type Tallies = BTreeMap<&'static str, Tally>;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,57 +144,43 @@ pub struct FailureSummary {
     pub partial: bool,
 }
 
-impl Example {
-    fn rank(&self) -> (i64, &str, &Option<String>, &str) {
-        (self.submitted, &self.app_id, &self.attempt_id, &self.key)
-    }
+/// A group while it is counted, from the columns alone. Which statement is
+/// the latest is settled by submission time; the rows are read at the end,
+/// one per group unless several were submitted in the same millisecond.
+#[derive(Default)]
+pub(super) struct Tally {
+    count: usize,
+    bins: Vec<usize>,
+    duration_ms: i64,
+    timed: usize,
+    first: i64,
+    last: i64,
+    latest: Vec<(usize, u32)>,
 }
 
-impl Group {
-    pub(super) fn record(
-        groups: &mut Groups,
-        reason: &'static str,
-        row: &Row,
-        bin: usize,
-        bins: usize,
-    ) {
-        let example = || Example {
-            key: row.key.clone(),
-            app_id: row.app_id.clone(),
-            attempt_id: row.attempt_id.clone(),
-            user: row.user.as_ref().unwrap_or(&row.spark_user).clone(),
-            submitted: row.submitted,
-            finished: row.finished,
-            failed_tasks: row.failed_tasks,
-            job_count: row.job_count,
-            execution_ids: row.execution_ids.iter().take(32).copied().collect(),
-            error: row.error.clone(),
-            sql_head: row.sql_head.clone(),
-            fingerprint: row.fingerprint.clone(),
-        };
-        let g = groups.entry(reason).or_insert_with(|| Group {
-            count: 0,
+impl Tally {
+    /// `duration` is -1 for a statement without an end; `at` is its part and
+    /// row.
+    pub(super) fn record(tallies: &mut Tallies, reason: &'static str, submitted: i64, duration: i64, at: (usize, u32), bin: usize, bins: usize) {
+        let t = tallies.entry(reason).or_insert_with(|| Tally {
             bins: vec![0; bins],
-            duration_ms: 0,
-            timed: 0,
-            first: row.submitted,
-            latest: example(),
+            first: submitted,
+            last: submitted,
+            ..Default::default()
         });
-        g.count += 1;
-        g.bins[bin] += 1;
-        g.first = g.first.min(row.submitted);
-        if let Some(ms) = row.duration_ms {
-            g.duration_ms = g.duration_ms.saturating_add(ms);
-            g.timed += 1;
+        t.count += 1;
+        t.bins[bin] += 1;
+        t.first = t.first.min(submitted);
+        if duration >= 0 {
+            t.duration_ms = t.duration_ms.saturating_add(duration);
+            t.timed += 1;
         }
-        if (
-            row.submitted,
-            row.app_id.as_str(),
-            &row.attempt_id,
-            row.key.as_str(),
-        ) > g.latest.rank()
-        {
-            g.latest = example();
+        if submitted > t.last {
+            t.last = submitted;
+            t.latest.clear();
+        }
+        if submitted == t.last {
+            t.latest.push(at);
         }
     }
 
@@ -205,9 +192,41 @@ impl Group {
         for (a, b) in self.bins.iter_mut().zip(other.bins) {
             *a += b;
         }
-
-        if other.latest.rank() > self.latest.rank() {
+        if other.last > self.last {
+            self.last = other.last;
             self.latest = other.latest;
+        } else if other.last == self.last {
+            self.latest.extend(other.latest);
         }
+    }
+
+    pub(super) fn latest(&self) -> &[(usize, u32)] {
+        &self.latest
+    }
+
+    /// `rows`: those of `latest()`.
+    pub(super) fn finish(self, rows: impl IntoIterator<Item = Row>) -> Option<Group> {
+        let r = rows.into_iter().max_by(|a, b| (&a.app_id, &a.attempt_id, &a.key).cmp(&(&b.app_id, &b.attempt_id, &b.key)))?;
+        Some(Group {
+            count: self.count,
+            bins: self.bins,
+            duration_ms: self.duration_ms,
+            timed: self.timed,
+            first: self.first,
+            latest: Example {
+                user: r.user.unwrap_or(r.spark_user),
+                key: r.key,
+                app_id: r.app_id,
+                attempt_id: r.attempt_id,
+                submitted: r.submitted,
+                finished: r.finished,
+                failed_tasks: r.failed_tasks,
+                job_count: r.job_count,
+                execution_ids: r.execution_ids.into_iter().take(32).collect(),
+                error: r.error,
+                sql_head: r.sql_head,
+                fingerprint: r.fingerprint,
+            },
+        })
     }
 }

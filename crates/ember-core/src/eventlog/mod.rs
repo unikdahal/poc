@@ -36,6 +36,15 @@ impl Read for CheckedRead {
     }
 }
 
+/// `String::from_utf8_lossy`, checking valid text (all of it, in practice)
+/// with the faster validator first.
+fn text(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.into(),
+        Err(_) => String::from_utf8_lossy(b),
+    }
+}
+
 pub const IN_PROGRESS: &str = ".inprogress";
 pub const COMPACTED: &str = ".compact";
 
@@ -291,7 +300,7 @@ impl EventLogReader {
                     if !f(None) { return Ok(()); }
                     continue;
                 }
-                let line = String::from_utf8_lossy(&buf);
+                let line = text(&buf);
                 let line = line.trim_end_matches(['\n', '\r']);
                 if line.is_empty() {
                     continue;
@@ -529,7 +538,7 @@ fn scan_tail(reader: &EventLogReader, f: &LogFile, chunk: u64, mut apply: impl F
     }
     let mut line = Vec::new();
     while r.read_until(b'\n', &mut line)? > 0 {
-        apply(String::from_utf8_lossy(&line).trim_end());
+        apply(text(&line).trim_end());
         line.clear();
     }
     Ok(target == 0)

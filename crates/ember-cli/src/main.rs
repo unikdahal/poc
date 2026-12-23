@@ -6,6 +6,12 @@ use ember_core::config;
 use ember_ingest::indexer::Indexer;
 use ember_ingest::provider::HistoryProvider;
 
+/// Events are built on parser threads and dropped on the one that applies
+/// them. glibc's malloc serialises that on arena locks, above all with the
+/// two arenas the image allows it.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "ember — a Spark History Server in Rust
 
 USAGE:
@@ -70,7 +76,8 @@ async fn serve() -> anyhow::Result<()> {
         tracing::info!("initial scan of {} found {} applications in {} ms", p.log_dir_display(), p.app_count(), t.elapsed().as_millis());
         p.start_background_scan();
     });
-    axum::serve(listener, server::app(provider)).with_graceful_shutdown(shutdown_signal()).await?;
+    axum::serve(listener, server::app(provider.clone())).with_graceful_shutdown(shutdown_signal()).await?;
+    provider.save_listing();
     tracing::info!("stopped");
     Ok(())
 }

@@ -87,6 +87,9 @@ cargo build --release
 ./target/release/ember serve --conf spark.history.fs.logDirectory=file:///tmp/spark-events
 ```
 
+The Docker image is built with `--profile dist`: the same code with link-time
+optimisation, a smaller binary and a faster replay, but a much longer build.
+
 Without `ui/dist`, the binary still builds and serves only the classic UI.
 
 **Configuration** comes from, in order (later wins):

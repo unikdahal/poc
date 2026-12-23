@@ -126,6 +126,13 @@ async fn dispatch(State(s): State<Arc<Server>>, req: Request) -> Response<Body> 
         }
         return sql(&s.p, &path, req).await;
     }
+    // The web UI's own files need no application data: they never wait behind
+    // replays. (An engine's page does for viewers whose access to that engine
+    // has to be checked first.)
+    let scope_free = !path.starts_with("/history/") || s.access.policy.is_admin(&viewer);
+    if crate::webui::enabled() && is_ui_path(&path) && scope_free {
+        return crate::webui::serve(&path, &base, req.headers());
+    }
     // Queue asynchronously before allocating blocking threads. A disconnected
     // caller must not release a permit while its replay is still running.
     let pool = if path == "/v2/queries" || path.starts_with("/v2/query-runs/") {
@@ -156,6 +163,11 @@ async fn dispatch(State(s): State<Arc<Server>>, req: Request) -> Response<Body> 
     })
     .await
     .unwrap_or_else(|_| Response::builder().status(500).body(Body::from("internal error")).unwrap())
+}
+
+/// A path the new web UI serves, not an API, the classic UI or its assets.
+fn is_ui_path(path: &str) -> bool {
+    !["/api/v1", "/v2", "/metrics", "/classic", "/static"].iter().any(|p| path.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with('/')))
 }
 
 /// Liveness: the process answers, and no scan has been stuck (a hung
@@ -212,7 +224,7 @@ pub fn route(p: &Arc<HistoryProvider>, path: &str, query: &Query, scope: &Scope,
         return crate::ui::route(p, path, query);
     }
     if crate::webui::enabled() {
-        return crate::webui::serve(path, base);
+        return crate::webui::serve(path, base, &Default::default());
     }
     // no new UI built in: the classic UI is the root
     let r = crate::ui::route(p, path, query);
@@ -311,8 +323,17 @@ async fn sql(p: &Arc<HistoryProvider>, path: &str, req: Request) -> Response<Bod
 }
 
 pub fn app(p: Arc<HistoryProvider>) -> Router {
+    // as Spark's own pages: not to be framed by other sites, types not guessed
+    async fn headers(req: Request, next: axum::middleware::Next) -> Response<Body> {
+        let mut r = next.run(req).await;
+        for (k, v) in [(header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::X_FRAME_OPTIONS, "SAMEORIGIN"), (header::REFERRER_POLICY, "same-origin")] {
+            r.headers_mut().entry(k).or_insert(HeaderValue::from_static(v));
+        }
+        r
+    }
     Router::new()
         .fallback(dispatch)
+        .layer(axum::middleware::from_fn(headers))
         .layer(tower_http::compression::CompressionLayer::new())
         .with_state(Arc::new(Server::new(p)))
 }
@@ -369,7 +390,8 @@ pub fn event_logs_zip(p: &Arc<HistoryProvider>, app_id: &str, attempt: Option<&s
     Ok(Response::builder()
         .status(200)
         .header(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))
-        .header(header::CONTENT_DISPOSITION, format!("attachment; filename={name}"))
+        // ids come from the log: keep them from breaking the header
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename={}", name.replace(|c: char| !(c.is_ascii_graphic()) || matches!(c, '"' | ';' | '\\' | '/'), "_")))
         .body(Body::from_stream(ChanStream(rx)))
         .unwrap())
 }

@@ -172,7 +172,8 @@ byte for byte:
 | cluster, failures, attempts | 2,666 | all identical | all identical |
 | same logs, tiny retention limits | 980 | all identical | all identical |
 
-In the first suite, the other 13 responses differ only in values Spark
+The suite turns off lazy listing: with it, a compressed log shows its
+modification time as its end until it is indexed. In the first suite, the other 13 responses differ only in values Spark
 computes from the wall clock for a running app. On a 410 MB log with 71,229
 tasks, a sampled crawl of 627 responses was identical too.
 
@@ -204,6 +205,17 @@ events in log order. On its own, it handles the 1.1 GB log in 4.0 to 4.3 s
 with two threads; the 410 MB log takes 1.25 s, against 5.0 s in v1.
 Indexing the 1.1 GB run (diagnosis, snapshot, Parquet) takes another 1.1 s
 in the background and writes a 6.6 MB snapshot and 3.9 MB of Parquet.
+
+Task events, most of a log, are read straight into their typed form. On
+2026-12-24 that cut a replay of 336 MiB (54,000 tasks) from about 1.1 s to
+0.4 to 0.5 s, and of a 40 MiB Kyuubi log from 308 to 108 ms. The table above
+predates it.
+
+A page opened while its log is being indexed waits for that replay instead
+of starting its own. A log that cannot be indexed is tried again after 20 s,
+then at doubling intervals up to an hour, or at once when it changes; other
+logs carry on. `/v2/status` and the sidebar count such logs, and name them for
+admins.
 
 **Running applications.** `tools/live_tail_test.py` appends the 410 MB log to
 an `.inprogress` file over about 40 s, cutting lines anywhere. A second
@@ -283,19 +295,20 @@ without Kyuubi's events it cannot be seen.
 of synthetic statements and times searches over it. Search times in
 milliseconds; "cold" means the page cache was dropped first:
 
-| One day of | 100,000 statements (30 MiB) | | 1,000,000 statements (299 MiB) | |
-|---|---|---|---|---|
-| | warm | cold | warm | cold |
-| No text, newest 200 | 13 | 252 | 1,693 | 2,139 |
-| A user's statements | 8 | | 1,637 | |
-| Text in 10% of statements | 121 | 307 | 2,668 | 3,325 |
-| Text in one statement | 24 | | 1,566 | |
-| Text in none | 8 | | 1,404 | |
-| One hour, text in 10% | 7 | | 1,347 | 2,218 |
+| One day of | 100,000 statements (33 MiB) | 1,000,000 statements (335 MiB) | | the same, before `EMQ5` | |
+|---|---|---|---|---|---|
+| | warm | warm | cold | warm | cold |
+| No text, newest 200 | 6 | 14 | 258 | 1,367 | 1,568 |
+| A user's statements | 5 | 15 | | 1,371 | |
+| Text in 10% of statements | 59 | 554 | 831 | 1,971 | 2,179 |
+| Text in one statement | 6 | 57 | | 1,449 | |
+| Text in none | 1 | 7 | | 1,389 | |
+| One hour, text in 10% | 6 | 27 | 275 | 1,402 | 1,577 |
 
-At 1,000,000 statements a day the day's metadata no longer fits the default
-256 MB cache, so each search decodes it again; `ember.queries.cacheMb`
-trades memory for speed there.
+Measured on 2026-12-24, both versions on the same data and machine. A day's
+metadata takes about 80 bytes a statement in memory, so 1,000,000
+statements a day now fit the default 256 MB cache. A common text is bound by
+decompressing the SQL it has to read.
 
 **Deep plans.** Spark accepts plans nested up to 1,000 JSON levels.
 `sonic-rs` stops at 255 and `serde_json` at 128, and both failures used to
@@ -329,9 +342,20 @@ The `ember-search` example `search_memory` measures Linux peak RSS. Run
 with a new directory, then repeat with `history`, `text`, `failures` or `long`
 in place of `write` to measure each workload in a fresh process.
 
+If nothing ran in the window, **Go to the latest activity** opens the day of
+the newest engine.
+
 Press `/` to search, `j` or `k` to inspect adjacent queries, `Enter` to open
-a profile and `Esc` to close the inspector. Use `Ctrl+K` or `Cmd+K` to
-find engines and pages, and `?` for the shortcut guide.
+a profile and `Esc` to close the inspector. `j`, `k` and `Enter` also work
+in the engine list. Use `Ctrl+K` or `Cmd+K` to find any engine by name, ID,
+user, tag or table, the last day's SQL, and pages, and `?` for the shortcut
+guide.
+
+**An engine** opens on what needs attention: failed queries, then findings by
+severity, each linked to the stage or query it is about, beside the slowest
+queries. Below, every job is drawn on one timeline; select one to open it.
+A **query profile** shows its error first, then what stands out, such as
+skew, spill, failed tasks or waiting, before the plan.
 
 **Failures** (`g f`) groups all visible indexed SQL statements marked
 `FAILED` by submission time, up to 24 hours. Canceled and incomplete
@@ -428,7 +452,7 @@ view.
 
 | Endpoint | |
 |---|---|
-| `GET /v2/status` | counts, index queue, live tails |
+| `GET /v2/status` | counts, index queue, live tails, logs that could not be indexed (`indexProblemCount`; `indexProblems` for admins), last scan error |
 | `GET /v2/apps?q=&severity=` | runs with cost, severity, totals; `q` matches name, id, user, tags and tables |
 | `GET /v2/apps/{id}[/{attempt}]/diagnostics` | findings with evidence, cost estimate, utilisation, tables, changes since the previous run |
 | `GET /v2/apps/{id}/timeline/tasks` | packed binary task timeline (`EMB2` header + typed columns; task starts are f64) |
@@ -466,7 +490,8 @@ The indexer groups statements by engine and UTC day under
 `<data>/queries/<YYYY-MM-DD>/`. A full replay writes
 `<app>__<attempt>.emq` or numbered `+p` parts, splitting at 4,096 rows
 or 16 MiB of SQL while keeping individual statements intact. Each file holds the
-statements' metadata, then their SQL in zstd blocks of about 2 MiB, each
+columns a search filters, sorts and counts on, the full rows in blocks of
+64 that are read only for the results shown, then the SQL in zstd blocks of about 2 MiB, each
 with a Bloom filter of the trigrams in its lower-cased,
 whitespace-collapsed text. A search reads the metadata of at most two days,
 passes each visible part to a worker without holding all parts in memory,
@@ -474,6 +499,11 @@ and decompresses a text block only when its Bloom filter
 holds every trigram of the search text. Cost per statement is its task
 time priced at the engine's average cost per allocated core, so an
 engine's idle time is not charged to whoever ran queries on it.
+
+This is format `EMQ5`. Ember still reads `EMQ3` and `EMQ4` files, but an
+older Ember cannot read `EMQ5`: before rolling back, delete
+`<data>/queries` and let the older version index the logs again (statements
+whose logs are gone are lost).
 
 Statements stay searchable after Spark deletes the source log until
 `ember.queries.retentionDays` or the disk budget evicts them. Saved Comet

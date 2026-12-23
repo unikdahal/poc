@@ -171,25 +171,26 @@ pub struct UtilBucket {
 pub fn utilization_series(store: &AppStore, bucket_ms: i64) -> Vec<UtilBucket> {
     let (start, end) = app_window(store);
     let bucket_ms = bucket_ms.max(1);
-    let n = (((end - start) / bucket_ms) + 1).clamp(1, 20_000) as usize;
-    let bucket_ms = ((end - start) / n as i64).max(bucket_ms);
+    let span = end.saturating_sub(start);
+    let n = (span / bucket_ms).saturating_add(1).clamp(1, 20_000) as usize;
+    let bucket_ms = (span / n as i64).max(bucket_ms);
     let cpus = Props::of(store).i64_or("spark.task.cpus", 1).max(1) as f64;
     let mut alloc = vec![0f64; n + 1];
     let mut busy = vec![0f64; n + 1];
+    // Walks buckets, never time: a damaged log can hold any time at all, and
+    // the work must not depend on how far apart two of them are.
     let add = |v: &mut Vec<f64>, a: i64, b: i64, w: f64| {
+        let (a, b) = (a.max(start) as i128 - start as i128, b.min(end) as i128 - start as i128);
         if b <= a {
             return;
         }
-        let (a, b) = (a.max(start), b.min(end));
-        let mut t = a;
-        while t < b {
-            let i = ((t - start) / bucket_ms) as usize;
-            let bucket_end = start + (i as i64 + 1) * bucket_ms;
-            let seg = bucket_end.min(b) - t;
-            if i < v.len() {
-                v[i] += w * seg as f64 / bucket_ms as f64;
-            }
-            t += seg.max(1);
+        let width = bucket_ms as i128;
+        let first = (a / width).min(v.len() as i128) as usize;
+        let last = ((b - 1) / width + 1).min(v.len() as i128) as usize;
+        for (i, x) in v.iter_mut().enumerate().take(last).skip(first) {
+            let from = i as i128 * width;
+            let part = b.min(from + width) - a.max(from);
+            *x += w * part as f64 / width as f64;
         }
     };
     for e in store.executors.values() {
@@ -197,8 +198,8 @@ pub fn utilization_series(store: &AppStore, bucket_ms: i64) -> Vec<UtilBucket> {
     }
     for t in store.tasks.values() {
         if t.duration > 0 {
-            add(&mut busy, t.launch_time, t.launch_time + t.duration, cpus);
+            add(&mut busy, t.launch_time, t.launch_time.saturating_add(t.duration), cpus);
         }
     }
-    (0..n).map(|i| UtilBucket { t: start + i as i64 * bucket_ms, allocated_cores: alloc[i], busy_cores: busy[i] }).collect()
+    (0..n).map(|i| UtilBucket { t: start.saturating_add((i as i64).saturating_mul(bucket_ms)), allocated_cores: alloc[i], busy_cores: busy[i] }).collect()
 }

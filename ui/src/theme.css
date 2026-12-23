@@ -395,3 +395,16 @@ nav > div:first-child .nav-heading { margin-top: 14px; }
   .result-badge svg { display: none; }
   .compare-dock { gap: 8px; font-size: 12px; }
 }
+
+/* Engine overview: findings and slowest queries */
+.attention-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 0; font-size: 13px; }
+.attention-row:first-child { padding-top: 0; }
+.attention-row:last-child { padding-bottom: 0; }
+.slow-query { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 2px 16px; padding: 7px 8px; border-radius: 7px; font-size: 13px; }
+.slow-query:hover { background: var(--color-steel-1); }
+.slow-bar { grid-column: 2; grid-row: 2; align-self: center; height: 5px; border-radius: 3px; background: var(--color-steel-2); overflow: hidden; }
+.slow-bar i { display: block; height: 100%; margin-left: auto; border-radius: 3px; background: var(--color-heat-2); }
+/* a truncated engine list says so, and grows */
+.more-rows { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--color-steel-2); font-size: 12.5px; color: var(--color-mist); }
+.grid-table tr[aria-selected="true"] td { background: var(--color-tint-cool); }
+.grid-table tr[aria-selected="true"] td:first-child { box-shadow: inset 3px 0 var(--color-cool); }

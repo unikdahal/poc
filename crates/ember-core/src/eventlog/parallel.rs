@@ -57,15 +57,20 @@ impl Batch {
 
     fn parse(&mut self) {
         self.bytes = 0;
-        for raw in self.raw.split(|&b| b == b'\n') {
-            let mut line = raw;
+        let mut rest = &self.raw[..];
+        while !rest.is_empty() {
+            let mut line;
+            (line, rest) = match memchr::memchr(b'\n', rest) {
+                Some(nl) => (&rest[..nl], &rest[nl + 1..]),
+                None => (rest, &[][..]),
+            };
             while let [rest @ .., b'\r'] = line {
                 line = rest;
             }
             if line.is_empty() {
                 continue;
             }
-            let line = String::from_utf8_lossy(line);
+            let line = super::text(line);
             self.bytes += line.len() as u64 + 1;
             if let Ok(event) = events::parse_event(&line) {
                 self.events.push(event);

@@ -27,8 +27,8 @@ COPY --from=ui /src/ui/dist ./ui/dist
 ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p ember-cli ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
- && install -D target/release/ember /out/ember \
+    cargo build --profile dist --locked -p ember-cli ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
+ && install -D target/dist/ember /out/ember \
  && mkdir -p /out/data
 
 FROM gcr.io/distroless/cc-debian12:nonroot

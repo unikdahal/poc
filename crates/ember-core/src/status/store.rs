@@ -72,7 +72,12 @@ impl AppStore {
 
     pub fn remove_stage_data(&mut self, keys: &[(i32, i32)]) {
         for k in keys {
-            self.exec_stage_summaries.retain(|(s, a, _), _| !(*s == k.0 && *a == k.1));
+            // the stage's own range, not a pass over every stage's summaries
+            let own: Vec<_> = self.exec_stage_summaries.range((k.0, k.1, String::new())..)
+                .map(|(key, _)| key).take_while(|key| (key.0, key.1) == *k).cloned().collect();
+            for key in &own {
+                self.exec_stage_summaries.remove(key);
+            }
             if let Some(ids) = self.stage_tasks.remove(k) {
                 for id in ids {
                     self.tasks.remove(&id);

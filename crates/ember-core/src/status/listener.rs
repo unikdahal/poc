@@ -73,12 +73,36 @@ impl LiveJob {
 
 #[derive(Clone)]
 struct LiveTask {
+    /// without its accumulators: `accums` holds the ones that are shown
     info: TaskInfo,
+    accums: Vec<AccumulableInfoApi>,
     stage_id: i32,
     stage_attempt_id: i32,
     last_update_time: Option<i64>,
     metrics: TaskMetrics,
     error_message: Option<String>,
+}
+
+/// A copy of a task's info and its displayed accumulators, without cloning
+/// the SQL and internal ones only to filter them out.
+fn split_accums(i: &TaskInfo) -> (TaskInfo, Vec<AccumulableInfoApi>) {
+    let info = TaskInfo {
+        task_id: i.task_id,
+        index: i.index,
+        attempt: i.attempt,
+        partition_id: i.partition_id,
+        launch_time: i.launch_time,
+        executor_id: i.executor_id.clone(),
+        host: i.host.clone(),
+        locality: i.locality.clone(),
+        speculative: i.speculative,
+        getting_result_time: i.getting_result_time,
+        finish_time: i.finish_time,
+        failed: i.failed,
+        killed: i.killed,
+        accumulables: vec![],
+    };
+    (info, new_accumulator_infos(i.accumulables.iter()))
 }
 
 impl LiveTask {
@@ -114,7 +138,7 @@ impl LiveTask {
             status: self.info.status().to_string(),
             task_locality: self.info.locality.clone(),
             speculative: self.info.speculative,
-            accumulator_updates: new_accumulator_infos(self.info.accumulables.iter()),
+            accumulator_updates: self.accums.clone(),
             error_message: self.error_message.clone(),
             has_metrics,
             m,
@@ -1227,8 +1251,10 @@ impl AppStatusListener {
     }
 
     fn on_task_start(&mut self, stage_id: i32, attempt: i32, info: &TaskInfo) {
+        let (task_info, accums) = split_accums(info);
         let task = LiveTask {
-            info: info.clone(),
+            info: task_info,
+            accums,
             stage_id,
             stage_attempt_id: attempt,
             last_update_time: self.last_update_time,
@@ -1280,7 +1306,7 @@ impl AppStatusListener {
     ) {
         let mut delta: Option<TaskMetrics> = None;
         if let Some(mut task) = self.live_tasks.remove(&info.task_id) {
-            task.info = info.clone();
+            (task.info, task.accums) = split_accums(info);
             task.error_message = match reason {
                 TaskEndReason::Success => None,
                 TaskEndReason::TaskKilled { reason } => Some(reason.clone()),

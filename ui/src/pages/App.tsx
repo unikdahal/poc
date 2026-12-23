@@ -2,9 +2,10 @@ import { engineEvents } from "../queries";
 import { SearchInput } from "../components/SearchInput";
 import { useEffect, useMemo, useState } from "react";
 import { api, appBase, type Diagnostics, type Finding, type StreamingQuery, type TimelineData } from "../api";
-import { bytes, categoryName, count, heat, ms, pct, usd, when } from "../format";
+import { bytes, categoryName, count, engineName, heat, ms, pct, usd, when } from "../format";
 import { useLoad } from "../hooks";
 import { navigate, withBase } from "../router";
+import { Attention } from "../components/Attention";
 import { BurnStrip } from "../components/BurnStrip";
 import { CometTab } from "../components/CometTab";
 import { Timeline } from "../components/Timeline";
@@ -74,8 +75,9 @@ export function AppPage({ path }: { path: string }) {
   const setTab = (t: Tab) => navigate(`/history/${appBase(id, attempt)}/${TO_PATH[t] ? TO_PATH[t] + "/" : ""}`, true);
   const openStage = (s: string) => {
     setFocusStage(s);
-    setTab("stages");
+    navigate(`/history/${appBase(id, attempt)}/stages/?stage=${s}`);
   };
+  const openJobs = (job?: number) => navigate(`/history/${appBase(id, attempt)}/jobs/${job != null ? `?job=${job}` : ""}`);
 
   if (summary.error) return <ErrorNote error={summary.error} />;
   if (!summary.data) return <Loading what="the run (replaying its event log the first time)" />;
@@ -110,7 +112,7 @@ export function AppPage({ path }: { path: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <h1 className="text-[26px] font-semibold tracking-tight leading-tight">{s.name}</h1>
+          <h1 className="text-[26px] font-semibold tracking-tight leading-tight break-words" title={s.name}>{engineName(s.name)}</h1>
           {running ? (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--color-tint-cool)] text-run text-[11.5px] font-semibold">
               <span className="w-1.5 h-1.5 rounded-full bg-run animate-pulse" />
@@ -215,7 +217,11 @@ export function AppPage({ path }: { path: string }) {
       />
       <div className="pt-6">
         {tab === "diagnosis" && (diag.error ? <ErrorNote error={diag.error} /> : d ? <DiagnosisTab d={d} onStage={openStage} /> : <Loading what="diagnosis" />)}
-        {tab === "overview" && <OverviewTab id={id} attempt={attempt} onStage={openStage} onJobs={() => setTab("jobs")} />}
+        {tab === "overview" && <>
+          <Attention id={id} attempt={s.attempt.attempt_id} start={s.window.start} end={running ? Date.now() : s.window.end} report={d}
+            onStage={openStage} onHealth={() => setTab("diagnosis")} />
+          <OverviewTab id={id} attempt={attempt} onStage={openStage} onJobs={openJobs} />
+        </>}
         {tab === "jobs" && <JobsTable id={id} attempt={attempt} onStage={openStage} timeline={<TimelineTab id={id} attempt={attempt} onStage={openStage} />} />}
         {tab === "environment" && <EnvironmentTab id={id} attempt={attempt} />}
         {tab === "comet" && <CometTab id={id} attempt={attempt} />}
@@ -330,7 +336,7 @@ function DiagnosisTab({ d, onStage }: { d: Diagnostics; onStage: (s: string) => 
                   key={f.id}
                   className="card p-4 border-l-4"
                   style={{
-                    borderLeftColor: f.severity === "CRITICAL" ? "#c8321e" : f.severity === "WARN" ? "#e3762d" : "#1f5fbf",
+                    borderLeftColor: f.severity === "CRITICAL" ? "#d63c2f" : f.severity === "WARN" ? "#ea8a1f" : "#1f5fbf",
                   }}
                 >
                   <div className="flex flex-wrap items-center gap-2 mb-1.5 text-[12px]">
@@ -456,7 +462,7 @@ type StageSort = "stageId" | "duration" | "numTasks" | "inputBytes" | "shuffleRe
 function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null; focus: string | null }) {
   const st = useLoad(() => api.v1<StageRow[]>(`applications/${appBase(id, attempt)}/stages`), [id, attempt]);
   const [open, setOpen] = useState<string | null>(focus);
-  const [filter, setFilter] = useState<"all" | "failed" | "spilled">("all");
+  const [filter, setFilter] = useState<"all" | "ran" | "failed" | "spilled">(focus ? "all" : "ran");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: StageSort; desc: boolean }>({ key: "stageId", desc: true });
   const [stageLimit, setStageLimit] = useState(100);
@@ -475,6 +481,7 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
     const q = search.trim().toLowerCase();
     const list = enriched.filter((s) => {
       if (filter === "failed" && s.numFailedTasks === 0 && s.status !== "FAILED") return false;
+      if (filter === "ran" && s.status === "SKIPPED") return false;
       if (filter === "spilled" && s.diskBytesSpilled === 0) return false;
       if (!q) return true;
       return String(s.stageId).includes(q) || s.name.toLowerCase().includes(q);
@@ -501,6 +508,7 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
     if (pinned) displayed.unshift(pinned);
   }
   const failedCount = enriched.filter((s) => s.numFailedTasks > 0 || s.status === "FAILED").length;
+  const skippedCount = enriched.filter((s) => s.status === "SKIPPED").length;
   const spilledCount = enriched.filter((s) => s.diskBytesSpilled > 0).length;
   const maxDur = enriched.reduce((max, r) => Number.isFinite(r.duration) ? Math.max(max, r.duration) : max, 1);
 
@@ -523,6 +531,7 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
           {(
             [
               ["all", `All (${enriched.length})`],
+              ["ran", `Ran (${enriched.length - skippedCount})`],
               ["failed", `Failed (${failedCount})`],
               ["spilled", `Spilled (${spilledCount})`],
             ] as const
@@ -608,7 +617,9 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
                     {s.stageId}
                     {s.attemptId ? <span className="text-mist">.{s.attemptId}</span> : null}
                     {s.status !== "COMPLETE" && (
-                      <span className="ml-2 px-1.5 py-0.2 rounded bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)] text-[10.5px] font-semibold">
+                      <span className={`ml-2 px-1.5 py-0.2 rounded text-[10.5px] font-semibold ${
+                        s.status === "FAILED" ? "bg-[var(--color-tint-fail)] text-[var(--color-ink-fail)]" : s.status === "ACTIVE" ? "bg-[var(--color-tint-cool)] text-run" : "bg-steel-2 text-mist"
+                      }`}>
                         {s.status}
                       </span>
                     )}
@@ -626,7 +637,7 @@ function StagesTab({ id, attempt, focus }: { id: string; attempt: string | null;
                         className="h-1.5 rounded-full"
                         style={{
                           width: Number.isFinite(s.duration) ? 4 + (56 * Math.max(0, s.duration)) / maxDur : 0,
-                          background: heat(0.25 + 0.75 * (Math.max(0, s.duration) / maxDur)),
+                          background: Number.isFinite(s.duration) ? heat(0.25 + 0.75 * (Math.max(0, s.duration) / maxDur)) : undefined,
                         }}
                       />
                       {Number.isFinite(s.duration) ? ms(s.duration) : "–"}

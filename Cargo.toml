@@ -23,6 +23,7 @@ form_urlencoded = "1.2"
 indexmap = "2"
 itoa = "1"
 lz4_flex = "0.14"
+mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.13"
 percent-encoding = "2.3"
 regex = "1.13"
@@ -39,3 +40,11 @@ zstd = "0.14"
 
 [profile.release]
 strip = "debuginfo"
+
+# What the image ships: `cargo build --profile dist`. Optimising across crates
+# makes a replay about a third faster and the binary a third smaller, but the
+# build takes twice as long, so `--release` stays quick for development.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

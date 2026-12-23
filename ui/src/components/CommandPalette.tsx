@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, appBase, type RunRow } from "../api";
-import { ms, when } from "../format";
+import { engineName, ms, when } from "../format";
+import { searchQueries, statementPath, type QueryRow } from "../queries";
 import { navigate } from "../router";
 import { setThemePref, type ThemePref } from "../theme";
 
 interface PaletteItem {
   id: string;
-  group: "Navigation" | "Engines" | "Theme";
+  group: "Navigation" | "Engines" | "Queries" | "Theme";
   title: string;
   subtitle?: string;
   badge?: string;
@@ -29,11 +30,16 @@ export function CommandPalette({
   const [runs, setRuns] = useState<RunRow[]>([]);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  // before the browser handles another key, so that no typed letter is lost
+  useLayoutEffect(() => {
     if (!open) return;
     setQuery("");
     setIdx(0);
-    setTimeout(() => inputRef.current?.focus(), 10);
+    inputRef.current?.focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     let live = true;
     api
       .runs("", "", null, null, 60)
@@ -43,6 +49,28 @@ export function CommandPalette({
       live = false;
     };
   }, [open]);
+
+  // What is typed is looked up on the server too: engines by name, id, user,
+  // tag or table over the whole listing, and the last day's SQL.
+  const [found, setFound] = useState<{ q: string; runs: RunRow[]; queries: QueryRow[] }>({ q: "", runs: [], queries: [] });
+  const text = query.trim();
+  useEffect(() => {
+    if (!open || text.length < 2) return;
+    const c = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const to = Date.now();
+      const [runs, queries] = await Promise.all([
+        api.runs(text, "", null, null, 12).catch(() => []),
+        searchQueries({ q: text, from: to - 86_400_000, to, user: "", state: "", minDurationMs: 0, sort: "start", limit: 6 }, c.signal).then((r) => r.hits, () => []),
+      ]);
+      if (!c.signal.aborted) setFound({ q: text, runs, queries });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      c.abort();
+    };
+  }, [open, text]);
+  const pending = text.length >= 2 && found.q !== text;
 
   const items = useMemo<PaletteItem[]>(() => {
     const go = (to: string) => () => {
@@ -71,7 +99,8 @@ export function CommandPalette({
       },
     }));
 
-    const sortedRuns = [...runs].sort((a, b) => {
+    const known = new Map([...found.runs, ...runs].map((r) => [`${r.id}/${r.attemptId ?? ""}`, r]));
+    const sortedRuns = [...known.values()].sort((a, b) => {
       const ar = !a.completed && !a.incomplete ? 1 : 0;
       const br = !b.completed && !b.incomplete ? 1 : 0;
       return br - ar;
@@ -79,24 +108,33 @@ export function CommandPalette({
     const engineItems: PaletteItem[] = sortedRuns.map((r) => ({
       id: `run-${r.id}-${r.attemptId ?? ""}`,
       group: "Engines",
-      title: r.name,
+      title: engineName(r.name),
       subtitle: `${r.id} · ${r.user} · ${when(r.startTime)}`,
       badge: !r.completed && !r.incomplete ? "LIVE" : ms(r.duration),
       run: go(`/history/${appBase(r.id, r.attemptId)}/overview/`),
     }));
 
-    const all = [...navItems, ...engineItems, ...themeItems];
+    const queryItems: PaletteItem[] = found.queries.map((h) => ({
+      id: `query-${statementPath(h)}`,
+      group: "Queries",
+      title: h.snippet ? `${h.snippet.before}${h.snippet.match}${h.snippet.after}` : h.sqlHead.replace(/\s+/g, " "),
+      subtitle: `${h.state.toLowerCase()} · ${h.user ?? h.sparkUser} · ${when(h.submitted)}`,
+      badge: ms(h.durationMs),
+      run: go(`/queries/${statementPath(h)}`),
+    }));
+    const fromServer = new Set(found.runs.map((r) => `run-${r.id}-${r.attemptId ?? ""}`));
     const q = query.trim().toLowerCase();
     if (!q) return [...navItems, ...engineItems.slice(0, 8), ...themeItems];
-    return all
-      .filter(
-        (it) =>
-          it.title.toLowerCase().includes(q) ||
-          (it.subtitle?.toLowerCase().includes(q) ?? false) ||
-          it.group.toLowerCase().includes(q),
-      )
-      .slice(0, 20);
-  }, [runs, query, onClose, onThemeChange, consoleEnabled]);
+    const hit = (it: PaletteItem) => [it.title, it.subtitle ?? "", it.group].some((v) => v.toLowerCase().includes(q));
+    return [
+      ...navItems.filter(hit),
+      // the server also matches tags and tables, which are not shown here
+      ...engineItems.filter((it) => hit(it) || (found.q.toLowerCase() === q && fromServer.has(it.id))).slice(0, 10),
+      ...(found.q.toLowerCase() === q ? queryItems : []),
+      ...themeItems.filter(hit),
+      { id: "search-history", group: "Queries", title: `Search query history for “${query.trim()}”`, run: go(`/?q=${encodeURIComponent(query.trim())}`) },
+    ];
+  }, [runs, found, query, onClose, onThemeChange, consoleEnabled]);
 
   useEffect(() => {
     setIdx(0);
@@ -141,9 +179,10 @@ export function CommandPalette({
                 items[idx].run();
               }
             }}
-            placeholder="Jump to engine, page, or action…"
+            placeholder="Find an engine, SQL text, table or page…"
             className="flex-1 bg-transparent text-[14px] text-ink placeholder:text-faint outline-none"
           />
+          {pending && <span role="status" aria-label="Searching" className="w-3.5 h-3.5 rounded-full border-2 border-steel-3 border-t-cool animate-spin" />}
           <kbd className="px-1.5 py-0.5 rounded border border-steel-2 bg-steel-1 text-[11px] text-mist code">
             Esc
           </kbd>

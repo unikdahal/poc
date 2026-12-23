@@ -67,24 +67,23 @@ LIMIT 25`,
 ];
 
 const highlight = HighlightStyle.define([
-  { tag: tags.keyword, color: "#93c5fd", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#86efac" },
-  { tag: tags.number, color: "#fdba74" },
-  { tag: tags.comment, color: "#64748b", fontStyle: "italic" },
-  { tag: [tags.operator, tags.punctuation], color: "#94a3b8" },
+  { tag: tags.keyword, color: "var(--sql-kw)", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "var(--sql-str)" },
+  { tag: tags.number, color: "var(--sql-num)" },
+  { tag: tags.comment, color: "var(--sql-com)", fontStyle: "italic" },
+  { tag: [tags.operator, tags.punctuation], color: "var(--color-mist)" },
 ]);
 
 const theme = EditorView.theme(
   {
-    "&": { backgroundColor: "#0f131a", color: "#e8ecf3", fontSize: "13px" },
-    ".cm-content": { fontFamily: "var(--font-mono)", padding: "14px 4px", caretColor: "#93c5fd" },
+    "&": { backgroundColor: "var(--color-steel-0)", color: "var(--color-ink)", fontSize: "13px" },
+    ".cm-content": { fontFamily: "var(--font-mono)", padding: "14px 4px", caretColor: "var(--color-cool)" },
     ".cm-gutters": { display: "none" },
-    ".cm-activeLine": { backgroundColor: "rgba(121, 169, 255, 0.06)" },
-    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "#2a4a80 !important" },
-    ".cm-tooltip": { backgroundColor: "#161b24", border: "1px solid #323b4c" },
-    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "#2a4a80", color: "#e8ecf3" },
+    ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-cool) 6%, transparent)" },
+    ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": { backgroundColor: "var(--color-select) !important" },
+    ".cm-tooltip": { backgroundColor: "var(--color-steel-0)", color: "var(--color-ink)", border: "1px solid var(--color-steel-3)" },
+    ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--color-tint-cool)", color: "var(--color-ink)" },
   },
-  { dark: true },
 );
 
 type Result = Awaited<ReturnType<typeof api.sql>>;

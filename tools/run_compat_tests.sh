@@ -10,9 +10,12 @@ trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$WORK"' EXIT
 tar xJf "$ROOT/testdata/eventlogs.tar.xz" -C "$WORK"   # tar keeps mtimes: lastUpdated depends on them
 tar xJf "$ROOT/testdata/golden.tar.xz" -C "$WORK"
 
+# The recorded logs only get older: list them whatever their age.
+# A lazy listing shows a compressed log's modification time as its end until the
+# log is indexed, so the suite reads listings as Spark does.
 start() { # name logdir port data extra-conf...
   local name=$1 dir=$2 port=$3 data=$4; shift 4
-  SPARK_HISTORY_OPTS="-Dspark.history.fs.logDirectory=file://$WORK/$dir -Dspark.history.ui.port=$port -Dember.data.dir=$data $*" \
+  SPARK_HISTORY_OPTS="-Dspark.history.fs.logDirectory=file://$WORK/$dir -Dspark.history.ui.port=$port -Dember.data.dir=$data -Dember.listing.maxAge=0 -Dember.listing.lazy=false $*" \
     "$BIN" >>"$WORK/$name.log" 2>&1 &
   PID=$!
   for _ in $(seq 100); do curl -sf "http://127.0.0.1:$port/api/v1/applications" >/dev/null && break; sleep 0.1; done

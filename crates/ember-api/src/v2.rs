@@ -54,7 +54,7 @@ const APP_RESOURCES: [&str; 9] = ["summary", "diagnostics", "timeline", "utiliza
 pub fn handle(p: &Arc<HistoryProvider>, path: &str, q: &Query, scope: &Scope) -> Response<Body> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let r = match segs.as_slice() {
-        ["status"] => status(p),
+        ["status"] => status(p, scope),
         ["apps"] => apps(p, q, scope),
         ["app-days"] => app_days(p, q, scope),
         ["apps", id, rest @ ..] => {
@@ -87,7 +87,9 @@ fn index(p: &HistoryProvider) -> Result<&Arc<ember_ingest::indexer::Indexer>, V2
     p.index.as_ref().ok_or_else(|| V2Error(StatusCode::SERVICE_UNAVAILABLE, "indexing is disabled (ember.index.enabled=false)".into()))
 }
 
-fn status(p: &Arc<HistoryProvider>) -> R {
+fn status(p: &Arc<HistoryProvider>, scope: &Scope) -> R {
+    // errors can quote paths and data: for those who may see every engine
+    let (failing, problems) = p.index_problems(if scope.is_admin() { 20 } else { 0 });
     let (apps, findings) = p.index.as_ref().map(|i| i.catalog.counts()).unwrap_or((0, 0));
     Ok(json(&json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -99,6 +101,11 @@ fn status(p: &Arc<HistoryProvider>) -> R {
         "indexQueue": p.queue_len(),
         "indexedThisRun": p.indexed_total.load(std::sync::atomic::Ordering::Relaxed),
         "indexFailures": p.index_failures.load(std::sync::atomic::Ordering::Relaxed),
+        "indexProblemCount": failing,
+        "indexProblems": problems.into_iter().map(|(app, attempt, error, failures, next)| json!({
+            "appId": app, "attemptId": attempt, "error": error, "failures": failures, "nextTry": next,
+        })).collect::<Vec<_>>(),
+        "scanError": p.scan_error.lock().clone().filter(|_| scope.is_admin()),
         "liveTails": p.tail_count(),
         "lastScan": *p.last_scan_ms.lock(),
         "scansDone": p.scans_done.load(std::sync::atomic::Ordering::Relaxed),
@@ -1002,6 +1009,57 @@ mod tests {
             assert_eq!(header["executors"][i32_at(n * 20 + i * 4) as usize]["id"], task.executor_id);
             assert_eq!(header["stages"][i32_at(n * 24 + i * 4) as usize]["stageId"], task.stage_id);
             assert_eq!(header["statuses"][i32_at(n * 28 + i * 4) as usize], task.status);
+        }
+    }
+
+    /// Whatever numbers a damaged log holds, every view of it answers, and
+    /// soon. `EMBER_FUZZ_ROUNDS` runs more.
+    #[test]
+    fn damaged_logs_cannot_hang_or_crash_a_view() {
+        let rounds: u64 = std::env::var("EMBER_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/fixtures");
+        let number = Regex::new(r#"":(-?\d+)"#).unwrap();
+        // a debug build traps the overflows that Spark's Long, and a release
+        // build, let wrap: keep its numbers below them
+        let (low, high) = if cfg!(debug_assertions) { ("-1000000000000000", "1000000000000000") } else { ("-9223372036854775808", "9223372036854775807") };
+        let odd = ["-1", "0", "1", "2147483647", low, high, "4102444800000", "null", "1.5e3"];
+        let mut seed = 7u64;
+        let mut rnd = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
+        for name in ["app-fixture-skew", "app-fixture-join-smj", "app-fixture-streaming", "app-fixture-oom", "app-fixture-small-files"] {
+            let lines: Vec<String> = std::fs::read_to_string(format!("{root}/{name}")).unwrap().lines().map(String::from).collect();
+            for _ in 0..rounds {
+                let mut listener = AppStatusListener::new(Default::default(), Some(0));
+                for l in &lines {
+                    if rnd(30) == 0 {
+                        continue;
+                    }
+                    let mut l = l.clone();
+                    // tasks counts size arrays, in Spark too: not varied
+                    while rnd(3) == 0 && !l.contains("Number of Tasks") {
+                        let all: Vec<_> = number.captures_iter(&l).map(|c| c.get(1).unwrap().range()).collect();
+                        if all.is_empty() { break }
+                        l.replace_range(all[rnd(all.len())].clone(), odd[rnd(odd.len())]);
+                    }
+                    if let Ok(e) = ember_core::events::parse_event(&l) {
+                        for _ in 0..1 + usize::from(rnd(30) == 0) {
+                            listener.on_event(&e);
+                        }
+                    }
+                }
+                let st = listener.finish();
+                let t = std::time::Instant::now();
+                ember_diagnostics::analyze(&st, &Default::default(), &Default::default());
+                for bucket in [1_000, 60_000] { cost::utilization_series(&st, bucket); }
+                comet::analyze(&st);
+                timeline(&st, &vec![]);
+                let _ = app_sql_slot(&st, &vec![]);
+                for key in st.stages.keys() { let _ = stage_evidence::compact(&st, *key); }
+                for id in st.sql_executions.keys() {
+                    let _ = sql_graph(&st, *id);
+                    let _ = stage_evidence::report(&st, *id);
+                }
+                assert!(t.elapsed().as_secs() < 5);
+            }
         }
     }
 

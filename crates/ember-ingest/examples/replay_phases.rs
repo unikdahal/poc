@@ -7,6 +7,10 @@ use ember_core::events;
 use ember_core::status::listener::AppStatusListener;
 use ember_core::storage::FsStore;
 
+// as the server
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let store = Arc::new(FsStore::new(&a[1], a[1].clone()));

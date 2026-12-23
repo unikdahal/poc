@@ -248,7 +248,7 @@ fn read_lines(listener: &mut AppStatusListener, bytes: &mut u64, r: &mut impl Bu
                     return;
                 }
                 out.pos += n as u64;
-                let line = String::from_utf8_lossy(&buf);
+                let line = super::text(&buf);
                 let line = line.trim_end_matches(['\n', '\r']);
                 if line.is_empty() {
                     continue;

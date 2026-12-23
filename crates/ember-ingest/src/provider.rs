@@ -45,6 +45,32 @@ pub struct LoadedApp {
     pub events: u64,
 }
 
+/// Held while an attempt's log is replayed. It remembers the last store for as
+/// long as somebody uses it: a request that waited for the indexer's replay
+/// of the same log takes that store instead of replaying the log again.
+type LoadLock = Arc<Mutex<Option<(LogFingerprint, Weak<AppStore>)>>>;
+
+/// A log that could not be replayed or indexed. It is tried again after 20 s,
+/// 40 s, ... up to an hour, or as soon as the log changes, rather than being
+/// replayed on every scan.
+#[derive(Clone)]
+struct Retry {
+    fingerprint: LogFingerprint,
+    failures: u32,
+    next_ms: i64,
+    error: String,
+}
+
+const MAX_RETRY_MS: i64 = 3_600_000;
+
+/// Runs `f`; a panic becomes its message, so that one damaged log can't end
+/// a background thread.
+fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+        e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
+    })
+}
+
 /// (size for the last index, modification time, last rolling-file index)
 type LogFingerprint = (u64, i64, Option<u64>);
 
@@ -82,7 +108,9 @@ pub struct HistoryProvider {
     logs: Mutex<HashMap<String, LogEntry>>,
     cache: Mutex<Vec<(Key, Arc<LoadedApp>)>>,
     /// per-key load locks so concurrent requests replay a log only once
-    loading: Mutex<HashMap<Key, Arc<Mutex<()>>>>,
+    loading: Mutex<HashMap<Key, LoadLock>>,
+    /// attempts whose indexing failed, and when to try again
+    retries: Mutex<HashMap<Key, Retry>>,
     /// live listeners of running applications
     tails: Mutex<HashMap<Key, Arc<Mutex<TailState>>>>,
     tail_enabled: bool,
@@ -206,6 +234,7 @@ impl HistoryProvider {
             logs: Mutex::new(HashMap::new()),
             cache: Mutex::new(vec![]),
             loading: Mutex::new(HashMap::new()),
+            retries: Mutex::new(HashMap::new()),
             last_scan_ms: Mutex::new(-1),
             scan_started_ms: Default::default(),
             scans_done: AtomicU64::new(0),
@@ -285,6 +314,11 @@ impl HistoryProvider {
         tracing::info!("restored {n} applications from {} in {} ms", path.display(), t.elapsed().as_millis());
     }
 
+    /// Saves what changed since the last save, at shutdown.
+    pub fn save_listing(&self) {
+        self.persist(true);
+    }
+
     /// Saves the listing: after the first scan, then at most once a minute.
     fn persist(&self, force: bool) {
         let Some(path) = &self.listing_file else { return };
@@ -336,9 +370,14 @@ impl HistoryProvider {
     pub fn scan(&self) {
         use std::sync::atomic::Ordering;
         self.scan_started_ms.store(ember_core::util::now_ms(), Ordering::Relaxed);
-        // before listing, so this scan already reflects what was deleted
-        self.clean_logs();
-        self.scan_inner();
+        if let Err(e) = guarded(|| {
+            // before listing, so this scan already reflects what was deleted
+            self.clean_logs();
+            self.scan_inner();
+        }) {
+            tracing::error!("log scan failed: {e}");
+            *self.scan_error.lock() = Some(format!("scan failed: {e}"));
+        }
         self.scan_started_ms.store(0, Ordering::Relaxed);
         self.scans_done.fetch_add(1, Ordering::Relaxed);
     }
@@ -582,7 +621,12 @@ impl HistoryProvider {
                     .spawn_scoped(s, || loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(r) = batch.get(i) else { break };
-                        match eventlog::read_listing_checked(r, self.end_chunk, self.fast_in_progress, self.listing_lazy) {
+                        let listed = guarded(|| eventlog::read_listing_checked(r, self.end_chunk, self.fast_in_progress, self.listing_lazy))
+                            .unwrap_or_else(|e| {
+                                tracing::error!("{} cannot be listed and is left out until it changes: {e}", r.root_path());
+                                Ok(None)
+                            });
+                        match listed {
                             Ok(l) => out.lock().push((r.root_path().to_string(), r.fingerprint(), l)),
                             Err(e) => {
                                 self.listing_failures.fetch_add(1, Ordering::Relaxed);
@@ -667,6 +711,7 @@ impl HistoryProvider {
         self.loading.lock().retain(|_, v| Arc::strong_count(v) > 1);
         if !live.is_empty() {
             self.indexed_ok.lock().retain(|(k, _)| live.contains(k));
+            self.retries.lock().retain(|k, _| live.contains(k));
         }
         self.persist(false);
         let Some(ix) = self.index.clone() else { return };
@@ -711,6 +756,9 @@ impl HistoryProvider {
                 for a in app.attempts.iter().filter(|a| a.finished() && a.info.last_updated >= index_cutoff) {
                     let key: Key = (app.id.clone(), a.info.attempt_id.clone());
                     if ok.contains(&(key.clone(), a.fingerprint)) {
+                        continue;
+                    }
+                    if self.retries.lock().get(&key).is_some_and(|r| r.fingerprint == a.fingerprint && now < r.next_ms) {
                         continue;
                     }
                     if ix.is_indexed(&app.id, a) {
@@ -865,23 +913,43 @@ impl HistoryProvider {
                 }
             };
             let Some(store) = store else {
-                self.index_failures.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!("replay incomplete for {}, retrying on the next scan", a.log_path);
+                self.index_failed(key, &a, "the log could not be read completely".into());
                 continue;
             };
             let a = self.refine(&app.id, &a, &store).unwrap_or(a);
-            match ix.index(&app.id, &app.name, &a, &store) {
+            match guarded(|| ix.index(&app.id, &app.name, &a, &store)).unwrap_or_else(|e| Err(anyhow::anyhow!("internal error: {e}"))) {
                 Ok(_) => {
+                    self.retries.lock().remove(&key);
                     self.indexed_total.fetch_add(1, Ordering::Relaxed);
                     self.indexed_ok.lock().insert((key, a.fingerprint));
                 }
                 Err(e) => {
-                    self.index_failures.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!("indexing {} failed: {e}", app.id);
                     ix.catalog.set_checkpoint(&app.id, &key.1.clone().unwrap_or_default(), &a.log_path, "FAILED", 0, 0, Some(&e.to_string()));
+                    self.index_failed(key, &a, e.to_string());
                 }
             }
         }
+    }
+
+    fn index_failed(&self, key: Key, a: &AttemptListing, error: String) {
+        self.index_failures.fetch_add(1, Ordering::Relaxed);
+        let mut retries = self.retries.lock();
+        let failures = retries.get(&key).filter(|r| r.fingerprint == a.fingerprint).map_or(0, |r| r.failures) + 1;
+        let wait = (10_000i64 << failures.min(20)).min(MAX_RETRY_MS);
+        tracing::warn!("indexing {} failed ({failures}x), next try in {}: {error}", a.log_path, ember_core::util::human_duration(wait));
+        retries.insert(key, Retry { fingerprint: a.fingerprint, failures, next_ms: ember_core::util::now_ms() + wait, error });
+    }
+
+    /// Logs that could not be indexed, most failures first: `(app, attempt,
+    /// error, failures, next try)`.
+    #[allow(clippy::type_complexity)]
+    pub fn index_problems(&self, limit: usize) -> (usize, Vec<(String, Option<String>, String, u32, i64)>) {
+        let retries = self.retries.lock();
+        let mut v: Vec<_> = retries.iter().map(|((id, att), r)| (id.clone(), att.clone(), r.error.clone(), r.failures, r.next_ms)).collect();
+        v.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let n = v.len();
+        v.truncate(limit);
+        (n, v)
     }
 
     pub fn queue_len(&self) -> usize {
@@ -905,7 +973,10 @@ impl HistoryProvider {
             let me = self.clone();
             ember_core::util::deep_thread("ember-index")
                 .spawn(move || loop {
-                    me.drain_index_queue();
+                    if let Err(e) = guarded(|| me.drain_index_queue()) {
+                        me.index_failures.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!("background indexing failed, continuing with the next log: {e}");
+                    }
                     std::thread::sleep(Duration::from_millis(500));
                 })
                 .expect("index thread");
@@ -914,9 +985,20 @@ impl HistoryProvider {
 
     /// `getListing`: sorted by end time descending, then id descending.
     pub fn listing(&self) -> Vec<ApplicationInfo> {
+        self.listing_where(usize::MAX, |_| true)
+    }
+
+    /// The first `limit` applications of `listing()` that `keep` accepts.
+    /// The others are neither sorted nor copied.
+    pub fn listing_where(&self, limit: usize, mut keep: impl FnMut(&AppListing) -> bool) -> Vec<ApplicationInfo> {
         let apps = self.apps.read();
-        let mut v: Vec<&AppListing> = apps.values().collect();
-        v.sort_by(|a, b| b.end_time().cmp(&a.end_time()).then_with(|| b.id.cmp(&a.id)));
+        let mut v: Vec<&AppListing> = apps.values().filter(|a| keep(a)).collect();
+        let order = |a: &&AppListing, b: &&AppListing| b.end_time().cmp(&a.end_time()).then_with(|| b.id.cmp(&a.id));
+        if limit < v.len() {
+            v.select_nth_unstable_by(limit, order);
+            v.truncate(limit);
+        }
+        v.sort_unstable_by(order);
         v.into_iter().map(|a| a.to_info()).collect()
     }
 
@@ -966,15 +1048,21 @@ impl HistoryProvider {
             return Some(hit);
         }
         let lock = self.loading.lock().entry(key.clone()).or_default().clone();
-        let _guard = lock.lock();
+        let mut last = lock.lock();
         if let Some(hit) = self.cached(&key, &attempt) {
             return Some(hit);
         }
         let t = std::time::Instant::now();
-        // a request for a running app shows its live state without handing
-        // statements off: the background refresh writes them
-        let (store, source, events) = self.load_store(app_id, &attempt, false)?;
-        let store = Arc::new(store);
+        let shared = in_use(&last, &attempt);
+        let (store, source, events) = match shared {
+            Some(store) => (store, Source::Replay, 0),
+            // a request for a running app shows its live state without handing
+            // statements off: the background refresh writes them
+            None => self.load_store(app_id, &attempt, false).map(|(s, source, n)| (Arc::new(s), source, n))?,
+        };
+        if attempt.finished() {
+            *last = Some((attempt.fingerprint, Arc::downgrade(&store)));
+        }
         tracing::info!("loaded {} from {:?} in {} ms", attempt.log_path, source, t.elapsed().as_millis());
         let attempt = self.refine(app_id, &attempt, &store).unwrap_or(attempt);
         if attempt.finished() && source != Source::Snapshot
@@ -1051,11 +1139,16 @@ impl HistoryProvider {
             return Some(hit.store.clone());
         }
         let lock = self.loading.lock().entry(key.clone()).or_default().clone();
-        let _guard = lock.lock();
+        let mut last = lock.lock();
         if let Some(hit) = self.cached(&key, a) {
             return Some(hit.store.clone());
         }
-        self.load_store(&app.id, a, true).map(|(s, _, _)| Arc::new(s))
+        if let Some(store) = in_use(&last, a) {
+            return Some(store);
+        }
+        let store = Arc::new(self.load_store(&app.id, a, true)?.0);
+        *last = Some((a.fingerprint, Arc::downgrade(&store)));
+        Some(store)
     }
 
     /// Produce the store for an attempt without touching the UI cache:
@@ -1150,9 +1243,10 @@ impl HistoryProvider {
         // Plan and stage reads of indexed logs do not need to rebuild the
         // independent Kyuubi statement history.
         let collect_sql = self.index.as_ref().is_none_or(|ix| !ix.is_indexed(app_id, attempt));
-        let (store, stats) = eventlog::parallel::replay_checked(
+        let (store, stats) = guarded(|| eventlog::parallel::replay_checked(
             reader, self.status_conf.clone(), attempt.info.last_updated, self.replay_threads, collect_sql,
-        ).map_err(|e| tracing::warn!("read of {} failed: {e}", attempt.log_path)).ok()?;
+        )).unwrap_or_else(|e| Err(std::io::Error::other(format!("internal error: {e}"))))
+            .map_err(|e| tracing::warn!("read of {} failed: {e}", attempt.log_path)).ok()?;
         tracing::info!(
             "replayed {} ({} events, {:.1} MiB) in {} ms",
             attempt.log_path,
@@ -1210,6 +1304,12 @@ impl HistoryProvider {
         self.apps.read().len()
     }
 
+}
+
+/// The store of a finished attempt that somebody still holds.
+fn in_use(last: &Option<(LogFingerprint, Weak<AppStore>)>, a: &AttemptListing) -> Option<Arc<AppStore>> {
+    let (fingerprint, store) = last.as_ref()?;
+    (a.finished() && *fingerprint == a.fingerprint).then(|| store.upgrade())?
 }
 
 /// Parser threads: the container's CPUs (see [`ember_core::util::container_cpus`]).

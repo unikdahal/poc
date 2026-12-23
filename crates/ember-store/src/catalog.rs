@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS cost_profiles (
 );
 "#;
 
+/// The columns `app_from_row` reads, in its order, of `apps_catalog a`.
+const APP_COLUMNS: &str = "a.app_id, a.attempt_id, a.app_name, a.fingerprint, a.spark_version, a.spark_user, a.status, a.start_time_ms, a.end_time_ms, a.duration_ms, a.last_updated_ms, a.log_path, a.log_fingerprint, a.view_acls, a.total_tasks, a.failed_tasks, a.total_input_bytes, a.total_shuffle_bytes, a.total_spill_bytes, a.estimated_cost_usd, a.core_hours, a.idle_fraction, a.severity_max, a.findings_count, a.tags_json, a.indexed_at_ms";
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct AppRow {
     pub app_id: String,
@@ -353,10 +356,12 @@ impl Catalog {
     }
 
     pub fn remove_app(&self, app_id: &str, attempt_id: &str) -> anyhow::Result<()> {
-        let c = self.conn.lock();
+        let mut c = self.conn.lock();
+        let c = c.transaction()?;
         for t in ["apps_catalog", "diagnostics_findings", "app_tables", "ingest_checkpoints"] {
             c.execute(&format!("DELETE FROM {t} WHERE app_id=?1 AND attempt_id=?2"), params![app_id, attempt_id])?;
         }
+        c.commit()?;
         Ok(())
     }
 
@@ -369,34 +374,36 @@ impl Catalog {
         );
     }
 
+    /// A row selected as `APP_COLUMNS`, read by position: looking 26 columns
+    /// up by name for every row took most of a search.
     fn app_from_row(r: &rusqlite::Row) -> rusqlite::Result<AppRow> {
         Ok(AppRow {
-            app_id: r.get("app_id")?,
-            attempt_id: r.get("attempt_id")?,
-            app_name: r.get("app_name")?,
-            fingerprint: r.get("fingerprint")?,
-            spark_version: r.get::<_, Option<String>>("spark_version")?.unwrap_or_default(),
-            spark_user: r.get("spark_user")?,
-            status: r.get("status")?,
-            start_time_ms: r.get("start_time_ms")?,
-            end_time_ms: r.get("end_time_ms")?,
-            duration_ms: r.get("duration_ms")?,
-            last_updated_ms: r.get("last_updated_ms")?,
-            log_path: r.get("log_path")?,
-            log_fingerprint: r.get("log_fingerprint")?,
-            view_acls: r.get("view_acls")?,
-            total_tasks: r.get("total_tasks")?,
-            failed_tasks: r.get("failed_tasks")?,
-            total_input_bytes: r.get("total_input_bytes")?,
-            total_shuffle_bytes: r.get("total_shuffle_bytes")?,
-            total_spill_bytes: r.get("total_spill_bytes")?,
-            estimated_cost_usd: r.get("estimated_cost_usd")?,
-            core_hours: r.get("core_hours")?,
-            idle_fraction: r.get("idle_fraction")?,
-            severity_max: r.get("severity_max")?,
-            findings_count: r.get("findings_count")?,
-            tags_json: r.get("tags_json")?,
-            indexed_at_ms: r.get("indexed_at_ms")?,
+            app_id: r.get(0)?,
+            attempt_id: r.get(1)?,
+            app_name: r.get(2)?,
+            fingerprint: r.get(3)?,
+            spark_version: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            spark_user: r.get(5)?,
+            status: r.get(6)?,
+            start_time_ms: r.get(7)?,
+            end_time_ms: r.get(8)?,
+            duration_ms: r.get(9)?,
+            last_updated_ms: r.get(10)?,
+            log_path: r.get(11)?,
+            log_fingerprint: r.get(12)?,
+            view_acls: r.get(13)?,
+            total_tasks: r.get(14)?,
+            failed_tasks: r.get(15)?,
+            total_input_bytes: r.get(16)?,
+            total_shuffle_bytes: r.get(17)?,
+            total_spill_bytes: r.get(18)?,
+            estimated_cost_usd: r.get(19)?,
+            core_hours: r.get(20)?,
+            idle_fraction: r.get(21)?,
+            severity_max: r.get(22)?,
+            findings_count: r.get(23)?,
+            tags_json: r.get(24)?,
+            indexed_at_ms: r.get(25)?,
         })
     }
 
@@ -404,22 +411,23 @@ impl Catalog {
     /// tables they touched; newest first.
     pub fn search_apps(&self, q: Option<&str>, severity: Option<&str>, limit: i64) -> anyhow::Result<Vec<AppRow>> {
         let c = self.read();
-        let like = q.map(|s| format!("%{}%", s.to_ascii_lowercase()));
-        let mut st = c.prepare(
-            "SELECT * FROM apps_catalog a WHERE
-               (?1 IS NULL OR lower(a.app_name) LIKE ?1 OR lower(a.app_id) LIKE ?1 OR lower(a.spark_user) LIKE ?1
-                 OR lower(a.tags_json) LIKE ?1
-                 OR EXISTS (SELECT 1 FROM app_tables t WHERE t.app_id=a.app_id AND t.attempt_id=a.attempt_id AND lower(t.table_name) LIKE ?1))
+        // instr, not LIKE: `_` is common in names and must match itself
+        let text = q.map(|s| s.to_ascii_lowercase());
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {APP_COLUMNS} FROM apps_catalog a WHERE
+               (?1 IS NULL OR instr(lower(a.app_name), ?1) OR instr(lower(a.app_id), ?1) OR instr(lower(a.spark_user), ?1)
+                 OR instr(lower(a.tags_json), ?1)
+                 OR (a.app_id, a.attempt_id) IN (SELECT app_id, attempt_id FROM app_tables WHERE instr(lower(table_name), ?1)))
                AND (?2 IS NULL OR a.severity_max = ?2)
              ORDER BY a.start_time_ms DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![like, severity, limit], Self::app_from_row)?;
+        ))?;
+        let rows = st.query_map(params![text, severity, limit], Self::app_from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn app(&self, app_id: &str, attempt_id: &str) -> Option<AppRow> {
         let c = self.read();
-        let mut st = c.prepare_cached("SELECT * FROM apps_catalog WHERE app_id=?1 AND attempt_id=?2").ok()?;
+        let mut st = c.prepare_cached(&format!("SELECT {APP_COLUMNS} FROM apps_catalog a WHERE a.app_id=?1 AND a.attempt_id=?2")).ok()?;
         st.query_row(params![app_id, attempt_id], Self::app_from_row)
             .optional()
             .ok()
@@ -437,7 +445,7 @@ impl Catalog {
 
     pub fn latest_attempt(&self, app_id: &str) -> Option<AppRow> {
         let c = self.read();
-        c.query_row("SELECT * FROM apps_catalog WHERE app_id=?1 ORDER BY start_time_ms DESC LIMIT 1", params![app_id], Self::app_from_row)
+        c.query_row(&format!("SELECT {APP_COLUMNS} FROM apps_catalog a WHERE a.app_id=?1 ORDER BY a.start_time_ms DESC LIMIT 1"), params![app_id], Self::app_from_row)
             .optional()
             .ok()
             .flatten()
@@ -473,12 +481,12 @@ impl Catalog {
     /// `db.t` for `catalog.db.t`).
     pub fn table_runs(&self, table: &str) -> anyhow::Result<Vec<(AppRow, String, i64)>> {
         let c = self.read();
-        let mut st = c.prepare(
-            "SELECT a.*, t.mode AS t_mode, t.sql_execution_id AS t_exec FROM app_tables t
+        let mut st = c.prepare(&format!(
+            "SELECT {APP_COLUMNS}, t.mode AS t_mode, t.sql_execution_id AS t_exec FROM app_tables t
              JOIN apps_catalog a ON a.app_id=t.app_id AND a.attempt_id=t.attempt_id
-             WHERE lower(t.table_name) = lower(?1) OR lower(t.table_name) LIKE '%.' || lower(?1)
+             WHERE lower(t.table_name) = lower(?1) OR substr(lower(t.table_name), -length(?1) - 1) = '.' || lower(?1)
              ORDER BY a.start_time_ms DESC, t.sql_execution_id",
-        )?;
+        ))?;
         let rows = st.query_map(params![table], |r| Ok((Self::app_from_row(r)?, r.get::<_, String>("t_mode")?, r.get::<_, i64>("t_exec")?)))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -495,7 +503,7 @@ impl Catalog {
     /// Runs of one pipeline (same fingerprint) since `since_ms`, oldest first.
     pub fn pipeline_runs(&self, fingerprint: &str, since_ms: i64) -> anyhow::Result<Vec<AppRow>> {
         let c = self.read();
-        let mut st = c.prepare("SELECT * FROM apps_catalog WHERE fingerprint=?1 AND start_time_ms>=?2 ORDER BY start_time_ms")?;
+        let mut st = c.prepare(&format!("SELECT {APP_COLUMNS} FROM apps_catalog a WHERE a.fingerprint=?1 AND a.start_time_ms>=?2 ORDER BY a.start_time_ms"))?;
         let rows = st.query_map(params![fingerprint, since_ms], Self::app_from_row)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -573,10 +581,21 @@ mod tests {
     #[test]
     fn roundtrip() {
         let c = Catalog::in_memory().unwrap();
-        let row = AppRow { app_id: "a1".into(), app_name: "etl".into(), fingerprint: "etl".into(), spark_user: "u".into(), status: "COMPLETED".into(), log_path: "a1".into(), log_fingerprint: "x".into(), severity_max: "WARN".into(), tags_json: "{}".into(), ..Default::default() };
+        let row = AppRow { app_id: "a1".into(), app_name: "etl".into(), fingerprint: "etl".into(), spark_user: "u".into(), status: "COMPLETED".into(), log_path: "a1".into(), log_fingerprint: "x".into(), severity_max: "WARN".into(), tags_json: "{}".into(),
+            view_acls: Some("acl".into()), start_time_ms: 1, end_time_ms: Some(2), duration_ms: Some(3), last_updated_ms: 4, total_tasks: 5, failed_tasks: 6,
+            total_input_bytes: 7, total_shuffle_bytes: 8, total_spill_bytes: 9, estimated_cost_usd: 1.5, core_hours: 2.5, idle_fraction: 0.5,
+            findings_count: 10, indexed_at_ms: 11, spark_version: "4".into(), ..Default::default() };
         c.upsert_app(&row, &[], &[("db.sales".into(), "read".into(), 0)]).unwrap();
         assert_eq!(c.indexed_fingerprint("a1", "").as_deref(), Some("x"));
         assert_eq!(c.search_apps(Some("sales"), None, 10).unwrap().len(), 1);
         assert_eq!(c.table_runs("sales").unwrap().len(), 1);
+        assert_eq!(c.table_runs("ales").unwrap().len(), 0);
+        // `_` and `%` are ordinary characters
+        assert_eq!(c.search_apps(Some("sal_s"), None, 10).unwrap().len(), 0);
+        assert_eq!(c.search_apps(Some("%"), None, 10).unwrap().len(), 0);
+        let found = &c.search_apps(None, Some("WARN"), 10).unwrap()[0];
+        assert_eq!(format!("{found:?}"), format!("{row:?}"), "every column lands in its field");
+        c.remove_app("a1", "").unwrap();
+        assert!(c.app("a1", "").is_none());
     }
 }

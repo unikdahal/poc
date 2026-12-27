@@ -179,11 +179,12 @@ private[ha] object NativeFrames {
             previous = seal
           }
           val source = packets match {
-            case Some(blocks) => InlineArchive.open(blocks.iterator)
+            case Some(_) => InputStream.nullInputStream()
             case None if archive => seal.archive.get.open(cursor, reducer)
             case None => CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
           }
-          frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer, Some(seal.winners))
+          frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer,
+            Some(seal.winners), packets.map(_.iterator))
         }
       }
       true

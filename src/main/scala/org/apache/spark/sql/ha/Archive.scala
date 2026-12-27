@@ -72,6 +72,14 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
   private val aad = ByteBuffer.allocate(4)
   private val sha = MessageDigest.getInstance("SHA-256")
   private var scratch = Array.emptyByteArray
+  private val inputHeader = ByteBuffer.allocate(Header)
+  private def workspace(length: Int): Array[Byte] = {
+    if (length > 256 * 1024) new Array[Byte](length)
+    else {
+      if (scratch.length < length) scratch = new Array[Byte](math.max(length, 4096))
+      scratch
+    }
+  }
 
   private def setup(mode: Int, bytes: Array[Byte], reducer: Int): Unit = {
     cipher.init(mode, key, new GCMParameterSpec(128, bytes, 8, 12))
@@ -87,12 +95,7 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     // Reuse bounded compression workspace for ordinary row frames. A single
     // oversized row must not pin its workspace for the rest of the task.
     val compressed = if (encodedBlock) plain else {
-      val bound = Math.toIntExact(Zstd.compressBound(plain.length))
-      if (bound > 256 * 1024) new Array[Byte](bound)
-      else {
-        if (scratch.length < bound) scratch = new Array[Byte](math.max(bound, 4096))
-        scratch
-      }
+      workspace(Math.toIntExact(Zstd.compressBound(plain.length)))
     }
     val length = if (encodedBlock) plain.length else Math.toIntExact(
       Zstd.compressByteArray(compressed, 0, compressed.length, plain, 0, plain.length, 1))
@@ -149,9 +152,26 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
   def decodeFrame(in: DataInputStream, first: Int, reducer: Int, remaining: Long,
       native: Option[Boolean], winners: Option[Array[Int]]): Array[Byte] = {
     require(first >= 0 && first <= 255 && reducer >= 0)
-    val header = ByteBuffer.allocate(Header)
-    header.put(0, first.toByte)
-    in.readFully(header.array(), 1, Header - 1)
+    inputHeader.put(0, first.toByte)
+    in.readFully(inputHeader.array(), 1, Header - 1)
+    val length = checkedLength(inputHeader, remaining, native) - Header
+    val bytes = workspace(length)
+    in.readFully(bytes, 0, length)
+    decrypt(inputHeader, bytes, 0, length, reducer, native, winners)
+  }
+
+  // The caller owns a whole immutable receipt packet. Authenticate directly
+  // from it instead of reconstructing header and ciphertext via an InputStream.
+  def decodePacket(packet: Array[Byte], reducer: Int, remaining: Long,
+      winners: Array[Int]): Array[Byte] = {
+    require(reducer >= 0 && packet.length >= Header, "Invalid receipt packet")
+    val header = ByteBuffer.wrap(packet)
+    require(checkedLength(header, remaining, Some(true)) == packet.length,
+      "Receipt packet does not contain exactly one frame")
+    decrypt(header, packet, Header, packet.length - Header, reducer, Some(true), Some(winners))
+  }
+
+  private def checkedLength(header: ByteBuffer, remaining: Long, native: Option[Boolean]): Int = {
     val length = header.getInt(0)
     val raw = header.getInt(4)
     val size = math.abs(raw)
@@ -159,10 +179,15 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
       "Invalid plaintext frame length or encoding")
     require(length > Overhead && (if (raw < 0) length == size + Overhead
       else length <= Zstd.compressBound(size) + Overhead), "Invalid encrypted frame length")
-    val bytes = new Array[Byte](length - Header)
-    in.readFully(bytes)
+    length
+  }
+
+  private def decrypt(header: ByteBuffer, bytes: Array[Byte], offset: Int, length: Int,
+      reducer: Int, native: Option[Boolean], winners: Option[Array[Int]]): Array[Byte] = {
+    val raw = header.getInt(4)
+    val size = math.abs(raw)
     setup(Cipher.DECRYPT_MODE, header.array(), reducer)
-    val compressed = cipher.doFinal(bytes)
+    val compressed = cipher.doFinal(bytes, offset, length)
     val plain = if (raw < 0) compressed else Zstd.decompress(compressed, size)
     val data = ByteBuffer.wrap(plain)
     require(plain.length == size && data.getInt(0) == size)
@@ -246,6 +271,45 @@ private[ha] object Archive {
   // the full reducer proof and hash exactly the bytes written to storage.
   private[ha] def writePack(conf: Configuration, endpoint: Endpoint, base: String,
       seal: Seal, fields: Int, first: Int, end: Int)(sourceFor: Int => InputStream): Pack = {
+    buildPack(conf, endpoint, base, seal, first, end) { (reducer, output, crypto) =>
+      val source = sourceFor(reducer)
+      val tee = new FilterInputStream(source) {
+        override def read(): Int = {
+          val b = super.read()
+          if (b >= 0) output.write(b)
+          b
+        }
+        override def read(bytes: Array[Byte], off: Int, len: Int): Int = {
+          val n = super.read(bytes, off, len)
+          if (n > 0) output.write(bytes, off, n)
+          n
+        }
+      }
+      new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto),
+        reducer, Some(seal.winners))
+    }
+  }
+
+  private[ha] def writeInlinePack(conf: Configuration, endpoint: Endpoint, base: String,
+      seal: Seal, capture: InlineArchive): Pack = {
+    require(capture.ready)
+    val end = seal.totals.length
+    seal.totals.indices.foreach { r =>
+      if (seal.totals(r).bytes == 0)
+        require(capture.slice(r).isEmpty, "Unexpected packet for empty reducer")
+    }
+    buildPack(conf, endpoint, base, seal, 0, end) { (reducer, output, crypto) =>
+      val packets = capture.slice(reducer).iterator.map { packet =>
+        output.write(packet)
+        packet
+      }
+      new CelebornIO.Frames(InputStream.nullInputStream(), NativeFrames.Block,
+        seal.totals(reducer), Some(crypto), reducer, Some(seal.winners), Some(packets))
+    }
+  }
+
+  private def buildPack(conf: Configuration, endpoint: Endpoint, base: String, seal: Seal,
+      first: Int, end: Int)(reader: (Int, java.io.OutputStream, FrameCipher) => CelebornIO.Frames): Pack = {
     val path = Storage.uniquePath(new Path(base, seal.shuffle.toString), ".pack")
     val offsets = new Array[Long](end - first + 1)
     val digests = new Array[String](end - first)
@@ -255,21 +319,7 @@ private[ha] object Archive {
       val output = new BufferedOutputStream(new DigestOutputStream(raw, sha), 64 * 1024)
       (first until end).foreach { reducer =>
         if (seal.totals(reducer).bytes > 0) {
-          val source = sourceFor(reducer)
-          val tee = new FilterInputStream(source) {
-            override def read(): Int = {
-              val b = super.read()
-              if (b >= 0) output.write(b)
-              b
-            }
-            override def read(bytes: Array[Byte], off: Int, len: Int): Int = {
-              val n = super.read(bytes, off, len)
-              if (n > 0) output.write(bytes, off, n)
-              n
-            }
-          }
-          val rows = new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto),
-            reducer, Some(seal.winners))
+          val rows = reader(reducer, output, crypto)
           Utils.tryWithSafeFinally(rows.verifyRemaining())(rows.close())
           output.flush()
         }
@@ -288,8 +338,7 @@ private[ha] object Archive {
     val packs = inline match {
       case Some(capture) =>
         require(fields == NativeFrames.Block && groups.size == 1 && capture.ready)
-        Array(writePack(sc.hadoopConfiguration, endpoint, base, seal, fields, 0,
-          seal.totals.length)(capture.open))
+        Array(writeInlinePack(sc.hadoopConfiguration, endpoint, base, seal, capture))
       case None =>
         val conf = new SerializableConfiguration(sc.hadoopConfiguration)
         sc.parallelize(groups, groups.length).map { case (first, end) =>

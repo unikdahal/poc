@@ -104,6 +104,28 @@ class InlineArchiveTest {
       def write(s: Seal, open: Int => java.io.InputStream) =
         Archive.writePack(conf, ep, root.toString, s, NativeFrames.Block, 0, 2)(open)
       val pack = write(seal, inline.open)
+      val direct = Archive.writeInlinePack(conf, ep, root.toString, seal, inline)
+      assertArrayEquals(pack.offsets, direct.offsets)
+      assertEquals(pack.sha256.toList, direct.sha256.toList)
+      val packets = inline.slice(1)
+      def verify(values: Array[Array[Byte]], winners: Array[Int] = seal.winners): Unit = {
+        val reader = new CelebornIO.Frames(java.io.InputStream.nullInputStream(), NativeFrames.Block,
+          seal.totals(1), Some(ep.key.cipher(ep.app, 2)), 1, Some(winners), Some(values.iterator))
+        try reader.verifyRemaining() finally reader.close()
+      }
+      verify(packets)
+      assertThrows(classOf[IllegalArgumentException], () => verify(packets.drop(1)))
+      assertThrows(classOf[IllegalArgumentException], () => verify(packets, Array(41, 40)))
+      assertThrows(classOf[IllegalArgumentException], () => verify(packets ++ packets))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        verify(packets.updated(0, packets.head.dropRight(1))))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        verify(packets.updated(0, packets.head ++ Array[Byte](0))))
+      val damaged = packets.head.clone()
+      damaged(38) = (damaged(38) ^ 1).toByte
+      assertThrows(classOf[AEADBadTagException], () => verify(packets.updated(0, damaged)))
+      assertThrows(classOf[IllegalArgumentException], () =>
+        Archive.writeInlinePack(conf, ep, root.toString, seal.copy(totals = Array(Proof(), Proof())), inline))
       val archive = Archive(ep.app, Array(pack))
       archive.validate(seal.totals)
       val frames = new CelebornIO.Frames(archive.open(conf, 1), NativeFrames.Block, seal.totals(1),

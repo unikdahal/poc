@@ -416,25 +416,27 @@ object CelebornIO {
 
   private[ha] class Frames(input: InputStream, fields: Int, target: Proof,
       crypto: Option[FrameCipher] = None, reducer: Int = 0,
-      winners: Option[Array[Int]] = None) extends Iterator[InternalRow] {
+      winners: Option[Array[Int]] = None,
+      packets: Option[Iterator[Array[Byte]]] = None) extends Iterator[InternalRow] {
+    require(packets.isEmpty || (crypto.isDefined && winners.isDefined && fields == NativeFrames.Block))
+    private val hasher = MessageDigest.getInstance("SHA-256")
+    private val digest = new Array[Byte](Footer)
+    private val expected = new Array[Byte](Footer)
     private val in = new DataInputStream(input)
     private var actual = Proof()
     private var frame: ByteBuffer = _
     private var remaining = 0
     private var ended = false
     def close(): Unit = in.close()
-    override def hasNext: Boolean = {
-      if (remaining > 0) return true
-      if (ended) return false
-      require(frame == null || !frame.hasRemaining, "Trailing frame bytes")
-      val b = in.read()
-      if (b == -1) {
-        ended = true
-        in.close()
-        require(actual == target, "Incomplete or corrupt Celeborn reducer")
-        false
-      } else {
-        frame = crypto match {
+    private def nextFrame(): ByteBuffer = packets match {
+      case Some(it) =>
+        if (!it.hasNext) null
+        else ByteBuffer.wrap(crypto.get.decodePacket(it.next(), reducer,
+          target.bytes - actual.bytes, winners.get))
+      case None =>
+        val b = in.read()
+        if (b == -1) null
+        else crypto match {
           case Some(c) => ByteBuffer.wrap(c.decodeFrame(in, b, reducer, target.bytes - actual.bytes,
             Some(fields == NativeFrames.Block), winners))
           case None =>
@@ -445,12 +447,25 @@ object CelebornIO {
             in.readFully(data.array(), 4, size - 4)
             data
         }
+    }
+    override def hasNext: Boolean = {
+      if (remaining > 0) return true
+      if (ended) return false
+      require(frame == null || !frame.hasRemaining, "Trailing frame bytes")
+      frame = nextFrame()
+      if (frame == null) {
+        ended = true
+        in.close()
+        require(actual == target, "Incomplete or corrupt Celeborn reducer")
+        false
+      } else {
         val length = frame.capacity()
         require(length > Header + Footer && length <= MaxFrame, "Invalid frame length")
-        val digest = new Array[Byte](Footer)
         frame.position(length - Footer)
         frame.get(digest)
-        require(MessageDigest.isEqual(checksum(frame.array()), digest), "Corrupt shuffle frame")
+        hasher.update(frame.array(), 0, length - Footer)
+        require(hasher.digest(expected, 0, Footer) == Footer &&
+          MessageDigest.isEqual(expected, digest), "Corrupt shuffle frame")
         frame.limit(length - Footer)
         frame.position(12)
         remaining = frame.getInt()

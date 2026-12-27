@@ -27,6 +27,28 @@ class RegistrationTest {
     RangePipeline.registered(overlap = false)(registered.set(true))(assertTrue(registered.get()))
   }
 
+  @Test def interruptionDrainsRegistrationAndPreservesProducerFailure(): Unit = {
+    val completed = new AtomicBoolean()
+    val map = new IllegalArgumentException("producer")
+    try {
+      val failure = assertThrows(classOf[IllegalArgumentException], () =>
+        RangePipeline.registered[Unit](overlap = true)(completed.set(true)) {
+          Thread.currentThread().interrupt()
+          throw map
+        })
+      assertSame(map, failure)
+      assertTrue(completed.get())
+      assertTrue(Thread.interrupted())
+      completed.set(false)
+      assertThrows(classOf[InterruptedException], () =>
+        RangePipeline.registered[Unit](overlap = true)(completed.set(true)) {
+          Thread.currentThread().interrupt()
+        })
+      assertTrue(completed.get())
+      assertTrue(Thread.interrupted())
+    } finally Thread.interrupted()
+  }
+
   @Test def registrationCannotBeLostOrMaskTheJobFailure(): Unit = {
     val rpc = new IllegalStateException("rpc")
     val map = new IllegalArgumentException("producer")

@@ -104,11 +104,20 @@ private[ha] object RangePipeline {
     val barrier = new AutoCloseable {
       override def close(): Unit = {
         try com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(pending)
-        catch { case failed: ExecutionException => throw failed.getCause }
-        if (Thread.currentThread().isInterrupted) throw new InterruptedException()
+        catch {
+          case failed: ExecutionException => failed.getCause match {
+            case interrupted: InterruptedException =>
+              throw new IllegalStateException("Registration worker interrupted", interrupted)
+            case cause => throw cause
+          }
+        }
       }
     }
-    RunStore.use(barrier)(_ => produce)
+    val value = RunStore.use(barrier)(_ => produce)
+    // getUninterruptibly restores the caller's interrupt flag. Surface it
+    // only on success, so cancellation cannot mask the original map failure.
+    if (Thread.currentThread().isInterrupted) throw new InterruptedException()
+    value
   }
 
   private val copies = new Capacity("archive", 8)

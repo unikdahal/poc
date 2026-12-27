@@ -15,7 +15,6 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PbPartitionLocation
 import org.apache.celeborn.common.util.PbSerDeUtils
 import org.apache.spark.{SparkEnv, TaskContext}
-import org.apache.spark.shuffle.celeborn.SparkUtils
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
@@ -63,7 +62,7 @@ object Endpoint {
       }
       val current = if (old != null && old.endpoint == ep) old else {
         val env = SparkEnv.get
-        val conf = SparkUtils.fromSparkConf(env.conf)
+        val conf = Batch.clientSettings(env.conf)
         require(!conf.authEnabledOnClient || ep.app.matches("ha[0-9a-f]{32}t[1-9][0-9]*"),
           "Authenticated Celeborn requires a term-specific application")
         val client = ShuffleClient.get(ep.app, ep.host, ep.port,

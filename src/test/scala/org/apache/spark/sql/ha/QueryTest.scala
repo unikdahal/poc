@@ -7,6 +7,15 @@ import org.junit.Assert._
 import org.junit.Test
 
 class QueryTest {
+  @Test def preserveExplicitPushIntervals(): Unit = {
+    val key = "spark.celeborn.client.push.limit.inFlight.sleepInterval"
+    val settings = new org.apache.spark.SparkConf(false).setMaster("local[2]")
+    assertEquals(1L, Batch.clientSettings(settings).clientPushLimitInFlightSleepDeltaMs)
+    assertFalse(settings.contains(key))
+    assertEquals(9L, Batch.clientSettings(settings.set(key, "9ms")).clientPushLimitInFlightSleepDeltaMs)
+    assertThrows(classOf[IllegalArgumentException], () => Batch.clientSettings(settings.set(key, "0ms")))
+  }
+
   @Test def remoteShuffleRequiresAuthentication(): Unit = {
     Seq("spark://example.org:7077", "k8s://https://kubernetes.default.svc:443").foreach { master =>
       val conf = new org.apache.spark.SparkConf(false).setMaster(master)

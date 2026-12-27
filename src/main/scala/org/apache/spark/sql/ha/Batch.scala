@@ -154,11 +154,24 @@ private[ha] final class Batch(config: String, val id: String) {
 }
 
 private[ha] object Batch {
+  // mapperEnd polls until all pushes are acknowledged. On fast workers the
+  // upstream 50 ms poll can exceed the entire map's compute time. Preserve
+  // site overrides (including the legacy key), limits and acknowledgement rules.
+  def clientSettings(conf: SparkConf): org.apache.celeborn.common.CelebornConf = {
+    val ce = SparkUtils.fromSparkConf(conf)
+    val interval = "celeborn.client.push.limit.inFlight.sleepInterval"
+    if (!ce.contains(interval)) ce.set(interval, "1ms")
+    require(ce.clientPushLimitInFlightSleepDeltaMs > 0 &&
+      ce.clientPushLimitInFlightSleepDeltaMs <= ce.clientPushLimitInFlightTimeoutMs,
+      "Invalid Celeborn push polling interval")
+    ce
+  }
+
   /** The pinned manager cannot transfer an application secret between terms.
     * A remote cluster must never silently fall back to anonymous retained reads.
     * Only Spark's in-process and local-cluster test masters can use that mode. */
   def shuffleSettings(conf: SparkConf, retained: Boolean): org.apache.celeborn.common.CelebornConf = {
-    val ce = SparkUtils.fromSparkConf(conf)
+    val ce = clientSettings(conf)
     val master = conf.get("spark.master")
     val local = master == "local" || master.startsWith("local[") || master.startsWith("local-cluster[")
     require(local || ce.authEnabledOnClient,

@@ -71,6 +71,11 @@ try:
             print("RECOVERY", json.dumps(dict(mode=mode, trials=len(retry), setup_ms=setup,
                   warm_retry_ms=recovery, avoided_maps=sum(int(v[5]) for v in retry),
                   total_maps=sum(int(v[4]) for v in retry), saved_vs_stock_ms=baseline - recovery)))
+        phases = [json.loads(line[7:]) for line in log.splitlines()
+                  if line.startswith("PHASES ")][args.warmups:]
+        assert len(phases) == args.repeats
+        print("PHASE_MEDIANS", mode, json.dumps({k: round(statistics.median(x[k] for x in phases), 3)
+                                                for k in sorted(phases[0])}))
         median = statistics.median(samples)
         values = sorted(samples)
         latency = {str(q): values[math.ceil(len(values) * q / 100) - 1]

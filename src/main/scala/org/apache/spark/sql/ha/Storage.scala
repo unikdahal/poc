@@ -206,7 +206,7 @@ private[ha] object Storage {
     }
     entries.sort((a, b) => java.util.Arrays.compareUnsigned(a, b))
     entries.forEach(b => hash.update(b))
-    hash.digest().map("%02x".format(_)).mkString
+    java.util.HexFormat.of().formatHex(hash.digest())
   }
 
   def clean(batch: Batch, dryRun: Boolean = false): Unit = {

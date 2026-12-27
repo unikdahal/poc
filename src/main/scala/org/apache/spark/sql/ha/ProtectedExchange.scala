@@ -239,39 +239,41 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
           hit
         case None =>
-          val remote = shuffle.writer()
+          val remote = RecoveryMetrics.timed("manager")(shuffle.writer())
           val count = spec.count(first)
           val committed = pipeline.produce {
             val id = store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
             // Register even if every mapper is empty. The remote manager must know the expected
             // number of maps before it can distinguish empty output from an unknown shuffle.
-            remote.client.getPartitionLocation(id, count, layout.numPartitions)
+            RecoveryMetrics.timed("register")(remote.client.getPartitionLocation(id, count, layout.numPartitions))
             val receipts = new Receipts(count, layout.numPartitions)
             val reducers = layout.numPartitions
-            if (native) {
-              val (input, writer) = work
-              input.context.runJob(input,
-                (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                  NativeFrames.write(writer, remote, id, first, count, reducers, ctx, blocks),
-                first until (first + count), receipts.accept _)
-            } else {
-              rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
-                (ctx: TaskContext, rows: Iterator[InternalRow]) =>
-                  CelebornIO.write(remote, id, first, count, layout, attrs, ctx, rows, bounds),
-                first until (first + count), receipts.accept _)
+            RecoveryMetrics.timed("producer") {
+              if (native) {
+                val (input, writer) = work
+                input.context.runJob(input,
+                  (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
+                    NativeFrames.write(writer, remote, id, first, count, reducers, ctx, blocks),
+                  first until (first + count), receipts.accept _)
+              } else {
+                rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
+                  (ctx: TaskContext, rows: Iterator[InternalRow]) =>
+                    CelebornIO.write(remote, id, first, count, layout, attrs, ctx, rows, bounds),
+                  first until (first + count), receipts.accept _)
+              }
             }
-            CelebornIO.seal(remote, id, first, reducers, receipts)
+            RecoveryMetrics.timed("commit")(CelebornIO.seal(remote, id, first, reducers, receipts))
           }
           val id = committed.shuffle
           val fields = if (native) NativeFrames.Block else attrs.size
           val seal = if (shuffle.retained) committed
             else pipeline.archive {
-              Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes)
+              RecoveryMetrics.timed("checkpoint")(Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes))
             }
           val data = Codec.encode(if (shuffle.retained || policy.hybrid) seal else seal.durable)
           val item = s"seal/$key/$first"
-          store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
+          RecoveryMetrics.timed("seal")(store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum)))
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, seal, Digest(data))
       }

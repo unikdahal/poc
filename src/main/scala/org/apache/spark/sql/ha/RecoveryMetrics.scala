@@ -5,6 +5,17 @@ import java.util.concurrent.atomic.LongAdder
 /** Process counters for a single engine classloader. Never label by SQL text,
   * operation, user, exception message, object path or database configuration. */
 private[ha] object RecoveryMetrics {
+  // Process totals. Nested measurements overlap and must not be added.
+  private val timings = Vector("planning", "manager", "register", "producer", "commit",
+    "checkpoint", "seal", "collect", "teardown").map(_ -> new LongAdder).toMap
+  def timed[A](phase: String)(body: => A): A = {
+    val clock = timings(phase)
+    val start = System.nanoTime()
+    try body finally clock.add(System.nanoTime() - start)
+  }
+  def nanos: Map[String, Long] = timings.map { case (phase, clock) => phase -> clock.sum() } +
+    ("journal" -> journalNanos.sum())
+
   val journalCalls = new LongAdder
   val journalNanos = new LongAdder
   val jdbcFailures = new LongAdder
@@ -35,7 +46,9 @@ private[ha] object RecoveryMetrics {
   }
 
   def prometheus: String =
-    s"""spark_ha_journal_calls_total ${journalCalls.sum()}
+    timings.iterator.map { case (phase, clock) =>
+      s"spark_ha_${phase}_seconds_total ${clock.sum() / 1e9}\n"
+    }.mkString + s"""spark_ha_journal_calls_total ${journalCalls.sum()}
        |spark_ha_journal_seconds_total ${journalNanos.sum() / 1e9}
        |spark_ha_jdbc_failures_total ${jdbcFailures.sum()}
        |spark_ha_fenced_total ${fenced.sum()}

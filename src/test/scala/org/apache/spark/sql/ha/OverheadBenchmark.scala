@@ -46,14 +46,18 @@ object OverheadBenchmark {
     val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
       .asInstanceOf[com.sun.management.OperatingSystemMXBean]
     def measured(restore: Boolean = false): Unit = {
+      val before = RecoveryMetrics.nanos
+      val calls = RecoveryMetrics.journalCalls.sum()
+      val produced = RecoveryMetrics.producedMaps.sum()
+      val stored = RecoveryMetrics.archivedBytes.sum()
       var start = System.nanoTime()
       var cpuStart = cpu.getProcessCpuTime
       var setup = 0.0
       var maps = 0L
       var reused = 0L
       val result = if (stock) {
-        val df = spark.sql(sql)
-        val out = df.collect()
+        val df = RecoveryMetrics.timed("planning")(spark.sql(sql))
+        val out = RecoveryMetrics.timed("collect")(df.collect())
         val tree = df.queryExecution.executedPlan.treeString
         require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
         out
@@ -67,12 +71,12 @@ object OverheadBenchmark {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
               RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
                 Map("shuffleStorage" -> mode), directory, required = true) { frame =>
-                val out = frame.collect()
+                val out = RecoveryMetrics.timed("collect")(frame.collect())
                 if (publish) db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
                 else db.retry(owner, "benchmark_before_publication")
                 out
               }
-            } finally remote.close()
+            } finally RecoveryMetrics.timed("teardown")(remote.close())
           }
           if (!restore) execute(publish = true)
           else {
@@ -92,6 +96,14 @@ object OverheadBenchmark {
       }
       val elapsed = (System.nanoTime() - start) / 1000000.0
       val cpuMillis = (cpu.getProcessCpuTime - cpuStart) / 1e6
+      if (!restore) {
+        val phases = RecoveryMetrics.nanos.map { case (k, v) => k -> ((v - before(k)) / 1e6) }
+        println("PHASES " + Codec.encode(phases + ("transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
+        if (!stock) {
+          require(RecoveryMetrics.producedMaps.sum() > produced, "Fresh query did not produce protected maps")
+          require((RecoveryMetrics.archivedBytes.sum() > stored) == (mode != "celeborn"))
+        }
+      }
       require(result.length == 4096 && result.map(_.getLong(0)).distinct.length == 4096)
       result.foreach { row =>
         val k = row.getLong(0)

@@ -159,7 +159,7 @@ object Codec {
   def digest(value: Any): String = {
     val sha = MessageDigest.getInstance("SHA-256")
     mapper.writeValue(new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), sha), value)
-    sha.digest().map("%02x".format(_)).mkString
+    java.util.HexFormat.of().formatHex(sha.digest())
   }
   def decode[A](value: String, clazz: Class[A]): A = mapper.readValue(value, clazz)
 }

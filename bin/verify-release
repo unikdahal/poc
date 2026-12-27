@@ -18,6 +18,7 @@ test -s "$deployment/executor.yaml"
 test -s "$deployment/job.yaml"
 test -s "$deployment/rbac.yaml"
 test -s "$release/batch-ha-0.1.0/lib/spark-kubernetes_2.12-3.5.8.jar"
+test -s "$release/batch-ha-0.1.0/lib/postgresql-42.7.15.jar"
 bash -n "$HA_TEST_LAUNCHER"
 "$HA_TEST_LAUNCHER" check-native
 bin/integration-test --postgres "$@"

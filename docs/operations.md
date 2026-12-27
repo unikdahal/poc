@@ -24,8 +24,8 @@ The [Kubernetes example](../deploy/kubernetes/job.properties) uses HDFS. Provide
 | `output` | required for Parquet | HDFS, shared POSIX or S3A prefix outside inputs. |
 | `icebergOutput` | unset | One qualified WAP-enabled table and one SELECT. Supply an explicit checkpoint root when omitting `output`. |
 | `icebergTagRetentionSeconds` | unset | Create or extend per-run read tags for 60 seconds to 365 days. Requires catalog write permission. |
-| `shuffleStorage` | `archive` | Use `hybrid` for both worker and archive descriptors. Use `celeborn` to skip durable pack writes and rely on retained worker files. See [retention](architecture.md#cross-application-celeborn-reads). |
-| `celebornRetentionSeconds` | required for production retained mode | Actual master application timeout. Budget for the entire gap between driver heartbeats. |
+| `shuffleStorage` | `archive` | Use `hybrid` for both worker and archive descriptors. Only in isolated local tests, use `celeborn` to skip durable pack writes and rely on retained worker files. See [retention](architecture.md#cross-application-celeborn-reads). |
+| `celebornRetentionSeconds` | production-profile local retained drills | Actual master application timeout. Budget for the entire gap between driver heartbeats. |
 | `checkpointRoot` | `<output>/_checkpoints` | Prefer a separate directory with its own storage policy, replication and monitoring. |
 | `requireProtection` | empty | Set true for a single query or list comma-separated steps whose initial plan must have a protected exchange on every source path. Use this on expensive steps. |
 | `strict` | `true` | Check protected root identity and pause on recognized retained or archive read failure. Conservative operator intervention is the default. |
@@ -37,7 +37,6 @@ The [Kubernetes example](../deploy/kubernetes/job.properties) uses HDFS. Provide
 | `checkpointMinMiB` | `0` | Skip exchanges with a smaller known logical input estimate. Required coverage overrides the estimate. |
 | `spark.ha.rowBufferBytes` | `64m` | Per-task buffered row payload budget, 128 KiB to 1 GiB. Allow additional memory for encoding and large rows. |
 | `spark.speculation` | `false` | Opt in to Spark attempt authorization before mapper commit. Winner disagreement fails the generation. |
-| `podSchedulingSeconds` | `300` | Added to a 300-second Job retry allowance in the production retained-mode timeout check. |
 | `checkpointPackMiB` | `128` | Target plaintext size per pack, between 1 and 4096 MiB. A reducer is never split across packs. |
 | `maxAttempts` | `3` | Total driver terms, including launch failures and takeovers. Use 1–100. Resume commands need remaining budget. |
 | `leaseSeconds` | `30` | Production minimum 20 seconds. Allow for database latency and GC pauses. The Pod monitor checks at one quarter of the lease interval, capped at five seconds. |
@@ -113,7 +112,7 @@ The `gc` command checks terminal state, attempt end times and the stable random 
 
 The database monitor retries transient connection, failover, serialization and timeout errors with delays from 100 ms to 1 second. Only a confirmed renewal moves the monotonic deadline. The safety margin is 20% of a lease, capped at five seconds. Ownership loss and non-transient errors take effect immediately. Investigate `HA MONITOR_RETRY` separately from scheduler heartbeat loss.
 
-Use `spark.celeborn.auth.enabled=true` with an authentication-enabled Celeborn master and workers for archive or hybrid. Configure the internal port and internal master endpoints on the server side. Keep the internal ports restricted to Celeborn services. Retained-only mode cannot transfer a client secret across managers in the pinned release and rejects this setting. The run store fences accepted decisions. It cannot revoke credentials inside a worker.
+Distributed deployments require `spark.celeborn.auth.enabled=true` with an authentication-enabled Celeborn master and workers for archive or hybrid. The local and local-cluster Spark test masters permit isolated unauthenticated fixtures. Configure the internal port and internal master endpoints on the server side. Keep the internal ports restricted to Celeborn services. Retained-only mode cannot transfer a client secret across managers in the pinned release and rejects this setting. The run store fences accepted decisions. It cannot revoke credentials inside a worker.
 
 ## Rollout checks
 

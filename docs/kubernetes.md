@@ -61,7 +61,7 @@ The example runs a deterministic SQL aggregation. To mount a separate SQL file, 
 
 Set the reaper image in `deploy/kubernetes/reaper.yaml` to the same immutable release as the Job and apply the manifest in the dedicated namespace. The separate CronJob runs once a minute. Its identity can list, get and delete Pods in that namespace. Keep the namespace closed to other workloads. The reaper requires matching application and component labels, one Pod owner reference, an exact owner name and UID, and a terminal driver phase. Deletes use a resource version precondition. A live, unknown or replaced owner is left alone. Kubernetes garbage collection still handles deleted owners. Monitor failed or missed CronJobs and `HA REAP` logs.
 
-For retained-only production runs set `celebornRetentionSeconds` to the actual master timeout. Admission checks the sum of lease, launch, heartbeat, a 300-second Job backoff allowance and `podSchedulingSeconds`. The default scheduling allowance is 300 seconds. Repeated failures can exhaust even that budget. Use archive or hybrid if the outage length is uncertain.
+Use authenticated archive or hybrid. Set `spark.celeborn.auth.enabled=true` and enable authentication and the separate internal endpoints on the master and workers. Restrict internal ports to Celeborn services. Retained-only recovery cannot transfer an authenticated application identity and is rejected on Kubernetes. A durable seal survives a scheduling delay beyond the master timeout while its objects, keys and journal remain available.
 
 ## Inspect or intervene
 

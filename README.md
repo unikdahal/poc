@@ -19,6 +19,7 @@ requireProtection=true
 shuffleStorage=archive
 spark.master=k8s://https://kubernetes.default.svc:443
 spark.celeborn.master.endpoints=celeborn-master.internal:9097
+spark.celeborn.auth.enabled=true
 ```
 
 The example assumes mounted credentials, an S3A provider and network access. Start with the [Kubernetes Job](deploy/kubernetes/job.yaml) and its [configuration](deploy/kubernetes/job.properties). For an Iceberg input, use a configured three-part reference such as `polaris.analytics.sales` directly in the query. Each run pins its table UUID and snapshot. Use `icebergOutput=polaris.analytics.daily_totals` and an explicit `checkpointRoot` for a [recoverable append](docs/iceberg.md#recovering-an-append). Interactive engines can use [SqlOperations](docs/sql.md) to fetch committed Arrow pages without materializing a Parquet table.
@@ -44,7 +45,7 @@ flowchart LR
 | `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
-Archive and hybrid allow authenticated Celeborn with a fresh application per driver term. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Retained-only recovery cannot transfer authenticated credentials in the pinned server and is unsuitable for a shared production deployment. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
+Distributed Spark engines require authenticated Celeborn with archive or hybrid. Each term uses a fresh application identity. Only local Spark fixtures can use retained-only recovery. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Retained-only recovery cannot transfer authenticated credentials in the pinned server and is unsuitable for a shared production deployment. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
 
 On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. The writer encrypts a borrowed IPC buffer into pooled direct memory and hands it to Celeborn. Encryption providers and the recovery decoder can still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
 
@@ -86,7 +87,7 @@ Use the default release profile for deployment. `HA_COMET_PROFILE=debug` shorten
 
 ## Verification
 
-Run `mvn -B -Pgateways package` to include the Kyuubi and Flight SQL adapters. Their APIs come from the embedding server. Run `bin/benchmark --postgres --concurrent` after packaging for the stock, retained, archive and hybrid timings plus two simultaneous hybrid queries. Use `bin/benchmark --planner-only` to validate skewed joins and dynamic partition pruning across recovery. The [architecture guide](docs/architecture.md#cost-model) explains what the benchmark measures. The [Kubernetes drill](docs/kubernetes.md#two-worker-failure-drill) kills a real driver and tests executor cleanup.
+Run `mvn -B -Pgateways package` to include the Kyuubi and Flight SQL adapters. Their APIs come from the embedding server. CI packages the gateway JAR, delivery helper and SQL guide separately as `batch-ha-gateways-<commit>-<attempt>`. Verify its SHA256SUMS and the matching batch release before installation. The gateway JAR includes the core classes. Use it in place of the base JAR on gateway-enabled processes. Run `bin/benchmark --postgres --concurrent` after packaging for the stock, retained, archive and hybrid timings plus two simultaneous hybrid queries. Use `bin/benchmark --planner-only` to validate skewed joins and dynamic partition pruning across recovery. The [architecture guide](docs/architecture.md#cost-model) explains what the benchmark measures. The [Kubernetes drill](docs/kubernetes.md#two-worker-failure-drill) kills a real driver and tests executor cleanup.
 
 ## Local example
 

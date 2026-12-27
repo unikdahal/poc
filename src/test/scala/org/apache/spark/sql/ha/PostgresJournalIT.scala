@@ -78,6 +78,27 @@ object PostgresJournalIT {
       db.record(owner, "roots/test", "immutable")
       db.record(owner, "roots/test", "immutable")
       require(Try(db.record(owner, "roots/test", "other")).failed.get.isInstanceOf[IllegalArgumentException])
+      val plans = (1 to 16).map(i => workers.submit(new Callable[Boolean] {
+        def call(): Boolean = try {
+          db.recordPlan(owner, "raced", "query" + (i % 2), "keys" + (i % 2))
+          true
+        } catch {
+          case e: IllegalArgumentException if e.getMessage.contains("Conflicting value") => false
+        }
+      })).map(_.get(15, TimeUnit.SECONDS))
+      val chosen = db.read("replay/raced").get.last
+      require(plans.count(identity) == 8 && db.read("roots/raced").contains("keys" + chosen))
+      db.record(owner, "roots/partial", "existing")
+      require(Try(db.recordPlan(owner, "partial", "lost", "new")).failed.get
+        .isInstanceOf[IllegalArgumentException])
+      require(db.read("replay/partial").isEmpty && db.read("roots/partial").contains("existing"))
+      db.record(owner, "replay/old", "existing")
+      require(Try(db.recordPlan(owner, "old", "different", "lost")).failed.get
+        .isInstanceOf[IllegalArgumentException])
+      require(db.read("roots/old").isEmpty && db.read("replay/old").contains("existing"))
+      PostgresCommitLoss(url, props, db.id)(_.recordPlan(owner, "detached", "same", "sameRoots"))
+      require(db.read("replay/detached").contains("same") && db.read("roots/detached").contains("sameRoots"))
+      db.recordPlan(owner, "detached", "same", "sameRoots")
       val exchange = Digest("range")
       val seals = (0 until 256).map(i => workers.submit(new Callable[Unit] {
         def call(): Unit = db.seal(owner, s"seal/$exchange/${i % 128}", "a" * 3000, 2, 10)
@@ -92,6 +113,8 @@ object PostgresJournalIT {
       val replacement = db.admit("same", 60000, 3).get
       require(Try(db.seal(owner, s"seal/$exchange/256", "stale", 2, 10)).failed.get.isInstanceOf[Fenced])
       require(Try(db.allocate(owner)).failed.get.isInstanceOf[Fenced])
+      require(Try(db.recordPlan(owner, "stale", "query", "keys")).failed.get.isInstanceOf[Fenced])
+      require(db.read("replay/stale").isEmpty && db.read("roots/stale").isEmpty)
       require(Try(db.record(owner, "roots/test", "immutable")).failed.get.isInstanceOf[Fenced])
       require(Try(db.record(owner, "roots/foreign", "absent")).failed.get.isInstanceOf[Fenced])
       require(db.read("roots/foreign").isEmpty)

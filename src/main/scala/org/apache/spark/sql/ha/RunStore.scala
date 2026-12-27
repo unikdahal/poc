@@ -139,38 +139,37 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     if (!postgres) init(request)
     val app = application()
     val first = Owner(1L, UUID.randomUUID.toString)
-    val (winner, fresh) = transaction { db =>
-      // All three inserts depend on RETURNING from the preceding insert.
-      // A duplicate request cannot alter the original registration.
-      val inserted = postgres && {
-        val freshRun = s"""with fresh as (
-          insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
-          values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
-          on conflict (run_id) do nothing returning run_id,term,deadline)"""
-        val attempt = """insert into ha_attempts (run_id,term,started)
-          select run_id,term,deadline - ? from fresh"""
-        val count = registration match {
-          case None => update(db, freshRun + " " + attempt, id, request, first.token, leaseMs, app, leaseMs)
-          case Some((domain, payload)) =>
-            update(db, freshRun + ", started as (" + attempt + """ returning run_id)
-              insert into ha_operations (run_id,domain_hash,ciphertext) select run_id,?,? from started""",
-              id, request, first.token, leaseMs, app, leaseMs, domain, payload)
-        }
-        count == 1
+    // All writes in a new registration depend on RETURNING from the previous
+    // one. A duplicate inserts nothing, even if another session just won.
+    val inserted = postgres && single { db =>
+      val freshRun = s"""with fresh as (
+        insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
+        values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
+        on conflict (run_id) do nothing returning run_id,term,deadline)"""
+      val attempt = """insert into ha_attempts (run_id,term,started)
+        select run_id,term,deadline - ? from fresh"""
+      val count = registration match {
+        case None => update(db, freshRun + " " + attempt, id, request, first.token, leaseMs, app, leaseMs)
+        case Some((domain, payload)) =>
+          update(db, freshRun + ", started as (" + attempt + """ returning run_id)
+            insert into ha_operations (run_id,domain_hash,ciphertext) select run_id,?,? from started""",
+            id, request, first.token, leaseMs, app, leaseMs, domain, payload)
       }
-      if (inserted) (Some(first), true)
-      else {
-        if (postgres) verify(db, request)
-        val claimed = claim(db, leaseMs, maxAttempts)
-        if (claimed.exists(_.term == 1)) registration.foreach { case (domain, payload) =>
-          update(db, "insert into ha_operations (run_id,domain_hash,ciphertext) values (?,?,?)",
-            id, domain, payload)
-        }
-        (claimed, false)
-      }
+      count == 1
     }
-    if (fresh) createdApplication = Some(app)
-    winner
+    if (inserted) {
+      createdApplication = Some(app)
+      Some(first)
+    } else transaction { db =>
+      // Use a fresh snapshot to see the winner after a conflicting insert.
+      if (postgres) verify(db, request)
+      val claimed = claim(db, leaseMs, maxAttempts)
+      if (claimed.exists(_.term == 1)) registration.foreach { case (domain, payload) =>
+        update(db, "insert into ha_operations (run_id,domain_hash,ciphertext) values (?,?,?)",
+          id, domain, payload)
+      }
+      claimed
+    }
   }
 
   private def run(db: Connection, lock: Boolean): Run = {
@@ -423,7 +422,9 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     if (postgres) {
       val packed = RunStore.pack(value)
       val digest = Digest(value)
-      transaction { db =>
+      // The locked run cannot disappear. Only a new layout feeds the
+      // generation UPDATE. Both effects commit or fail as one statement.
+      single { db =>
         val (valid, created, reserved) = one(db, fence("update") + """,
           saved as (insert into ha_artifacts (run_id,item,payload,digest)
             select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
@@ -486,6 +487,34 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       case Some(previous) => require(previous == value, s"Conflicting value for $key")
       case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, RunStore.pack(value), Digest(value))
     }
+
+  /** Pin a new strict plan in one commit, retaining the two existing keys.
+    * On a race either item can already exist. Compare both in a new statement
+    * under the same fence so a disagreement rolls back even the other insert. */
+  private[ha] def recordPlan(owner: Owner, step: String, replay: String, roots: String): Unit = {
+    val identity = s"replay/$step"
+    val exchanges = s"roots/$step"
+    if (!postgres) owned(owner) { db =>
+      insert(db, identity, replay)
+      insert(db, exchanges, roots)
+    } else {
+      val items = Seq(identity, RunStore.pack(replay), Digest(replay),
+        exchanges, RunStore.pack(roots), Digest(roots))
+      transaction { db =>
+        val count = one(db, fence("update") + """,
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,p.item,p.payload,p.digest from live
+            cross join (values (?,?,?),(?,?,?)) as p(item,payload,digest)
+            on conflict (run_id,item) do nothing returning run_id)
+          select (select count(*) from saved) from live""",
+          (Seq[Any](id, owner.term, owner.token) ++ items): _*)(_.getInt(1)).getOrElse(throw new Fenced)
+        if (count != 2) {
+          require(get(db, identity).contains(replay), s"Conflicting value for $identity")
+          require(get(db, exchanges).contains(roots), s"Conflicting value for $exchanges")
+        }
+      }
+    }
+  }
 
   def record(owner: Owner, key: String, value: String): Unit = {
     if (!postgres) owned(owner)(insert(_, key, value))

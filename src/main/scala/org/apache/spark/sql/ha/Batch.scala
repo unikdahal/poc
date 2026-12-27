@@ -297,7 +297,8 @@ object Driver {
     // data pages on restart. Reuse the admitted schema to avoid Parquet inference jobs.
     batch.inputs.foreach { case (name, path) =>
       db.record(owner, s"snapshot/$name", Storage.manifest(path, hadoop))
-      val schema = db.read(s"schema/$name").getOrElse {
+      val savedSchema = if (owner.term == 1) None else db.read(s"schema/$name")
+      val schema = savedSchema.getOrElse {
         val json = spark.read.parquet(path).schema.json
         db.record(owner, s"schema/$name", json)
         json

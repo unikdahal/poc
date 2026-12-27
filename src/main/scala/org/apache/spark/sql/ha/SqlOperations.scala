@@ -244,7 +244,8 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
             if (retained) shuffle.writer()
             bindings.foreach { case (name, path) =>
               db.record(owner, s"snapshot/$name", Storage.manifest(path, sc.hadoopConfiguration))
-              val schema = db.read(s"schema/$name").getOrElse {
+              val savedSchema = if (owner.term == 1) None else db.read(s"schema/$name")
+              val schema = savedSchema.getOrElse {
                 val json = session.read.parquet(path).schema.json
                 db.record(owner, s"schema/$name", json)
                 json

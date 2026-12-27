@@ -12,6 +12,23 @@ class JournalTest {
   store.init("settings")
   private def claim(): Owner = store.claim(10000, 8).get
 
+  @Test def planPinsAreAtomicAndFenced(): Unit = {
+    val first = claim()
+    store.record(first, "roots/q", "original")
+    assertThrows(classOf[IllegalArgumentException], () =>
+      store.recordPlan(first, "q", "cannot-survive", "changed"))
+    assertEquals(None, store.read("replay/q"))
+    store.recordPlan(first, "q", "identity", "original")
+    store.retry(first)
+    val second = claim()
+    assertThrows(classOf[Fenced], () => store.recordPlan(first, "another", "stale", "roots"))
+    assertEquals(None, store.read("roots/another"))
+    assertEquals(None, store.read("replay/another"))
+    store.recordPlan(second, "q", "identity", "original")
+    assertEquals(Some("original"), store.read("roots/q"))
+    assertEquals(Some("identity"), store.read("replay/q"))
+  }
+
   @Test def completeMarkerBeforeLostPublication(): Unit = {
     val dir = Files.createTempDirectory("ha-journal")
     val conf = new Configuration()

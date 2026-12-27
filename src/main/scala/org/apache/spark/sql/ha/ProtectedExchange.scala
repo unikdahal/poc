@@ -95,7 +95,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     warm = None
   }
 
-  def pinRoots(plan: SparkPlan, required: Boolean): Unit = {
+  @volatile private var admitted = false
+
+  def pinRoots(plan: SparkPlan, required: Boolean, replay: String): Unit = {
     // Compare only the outermost protected exchanges. A complete exchange correctly
     // hides any number of upstream exchanges on the next attempt.
     def roots(p: SparkPlan): Seq[String] = p match {
@@ -117,7 +119,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     println(s"HA OPERATORS step=$step names=${names.distinct.mkString(",")}")
     val keys = roots(plan)
     println(s"HA COVERAGE step=$step roots=${keys.size}")
-    if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
+    if (strict && owner.term == 1) store.recordPlan(owner, step, replay, Codec.encode(keys))
+    else if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
+    admitted = true
   }
 
   private def ranges(key: String, layout: Layout): Vector[SavedRange] = {
@@ -352,7 +356,8 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   }
 
   def submit(key: String, layout: Partitioning, child: SparkPlan,
-      counters: Map[String, SQLMetric]): Future[Vector[Seal]] =
+      counters: Map[String, SQLMetric]): Future[Vector[Seal]] = {
+    require(admitted, "Cannot start a protected exchange before plan admission")
     jobs.computeIfAbsent(key, _ => {
       val session = SparkSession.active
       val sc = session.sparkContext
@@ -364,6 +369,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
         finally sc.setLocalProperties(old)
       }(Recovery.pool)
     })
+  }
 }
 
 private[ha] object Recovery {

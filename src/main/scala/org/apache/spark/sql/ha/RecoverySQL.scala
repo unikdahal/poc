@@ -56,7 +56,8 @@ object RecoverySQL {
       options: Map[String, String], checkpointRoot: String, required: Boolean,
       prepareInputs: LogicalPlan => Unit = _ => (), writer: Boolean = false, usesRdd: Boolean = false)
       (consume: DataFrame => A): A = spark.withActive {
-    val data = RecoveryMetrics.timed("planning") {
+    val policy = RecoveryPolicy(options)
+    val (data, replay) = RecoveryMetrics.timed("planning") {
       Replay.checkText(query)
       val semantics = Replay.settings(spark)
       val parser = spark.sessionState.sqlParser
@@ -68,18 +69,20 @@ object RecoverySQL {
       Driver.validateInputs(bound, inputs)
       val data = Dataset.ofRows(spark, bound)
       Driver.checkDeterminism(data.queryExecution.analyzed)
-      db.record(owner, s"replay/$step",
-        Replay.identity(spark, query, data.queryExecution.analyzed, inputs, options, required, semantics))
-      data
+      val replay = Replay.identity(spark, query, data.queryExecution.analyzed, inputs, options,
+        required, semantics)
+      // A replacement must verify semantics before physical planning can
+      // consult a saved layout. A first owner never reads a previous layout.
+      if (owner.term != 1 || !policy.strict) db.record(owner, s"replay/$step", replay)
+      (data, replay)
     }
-    val policy = RecoveryPolicy(options)
     val recovery = new Recovery(step, shuffle, db, owner, policy,
       s"$checkpointRoot/${shuffle.run}", required)
     QueryScopes.within(spark, recovery) {
       try {
         val plan = RecoveryMetrics.timed("physical") {
           val executed = data.queryExecution.executedPlan
-          recovery.pinRoots(executed, required)
+          recovery.pinRoots(executed, required, replay)
           executed
         }
         if (options.get("mode").contains("local")) println(s"HA PLAN step=$step\n${plan.treeString}")

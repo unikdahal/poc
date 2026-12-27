@@ -347,6 +347,8 @@ The [task callback](../src/main/scala/org/apache/spark/sql/ha/NativeFrames.scala
 
 The standard [archive writer](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) is shared by both formats. It writes a unique key for each successful task attempt and seals the winning paths only. The [S3A backend](s3.md) uses direct object writes and exact-range reads. A missing or short object, wrong length or same-size corruption fails the read. S3A Parquet output uses a separate magic committer.
 
+On a POSIX host with the standard Hadoop local filesystem, [LocalCheckpoint](../src/main/scala/org/apache/spark/sql/ha/LocalCheckpoint.scala) creates payloads and checksum sidecars exclusively and applies the configured Hadoop umask through NIO. This avoids forked permission commands while retaining Hadoop CRC checks and the application digest. Custom filesystem implementations, S3A and HDFS use their own writers. Local disks remain unsuitable for cross-host recovery. Shared POSIX volumes must provide the advertised close and persistence semantics.
+
 ## 5. Storage and integrity
 
 ```mermaid
@@ -478,13 +480,16 @@ The per-exchange inline limit is `spark.ha.inlineArchiveBytes=512k`. Set it to z
 
 ### Direct archive for small native aggregations
 
-Set `spark.ha.directArchive=true` on an **archive** engine to defer Celeborn registration for eligible native exchanges. The default is false. The driver and executors still prepare their term-specific manager and clients so they can handle overflow. Every producer encrypts the same native IPC payload and releases the native handle before returning to Comet. Only the accepted Spark attempt for a map can supply the deferred ciphertext. Enabling this option does not affect hybrid, retained, row or multi-range shuffles.
+Set `spark.ha.directArchive=true` on an **archive** engine to defer Celeborn registration for eligible native exchanges. The default is false. Eligible maps encrypt native IPC directly into bounded receipt arrays. They release each native handle before returning to Comet. A fully captured exchange can run without a Celeborn manager, client or worker reservation for that operation.
+
+[ArchiveSpill](../src/main/scala/org/apache/spark/sql/ha/ArchiveSpill.scala) installs a short-lived endpoint on the existing authenticated Spark RPC service. The first overflowing map presents a random capability scoped to the driver shuffle. A bounded pool opens the term’s manager outside Spark dispatcher threads. The driver selects the destination and application. The executor checks the application and creates its client under the Spark task class loader. No encryption key or storage credential crosses this endpoint. Closing the scope revokes the endpoint. A manager already opened by another exchange of this operation can serve overflow directly. Only the accepted Spark attempt for a map can supply the deferred ciphertext. Enabling this option does not affect hybrid, retained, row or multi-range shuffles.
 
 ```mermaid
 flowchart TD
   A[Native map task] --> B{Fits map budget?}
   B -->|Yes| C[Return encrypted packets to driver]
-  B -->|No| D[Push buffered prefix and remaining packets to Celeborn]
+  B -->|No| R[Resolve term manager via Spark RPC]
+  R --> D[Push buffered prefix and remaining packets to Celeborn]
   C --> E{Any accepted map spilled?}
   D --> E
   E -->|Yes| F[Submit small and empty winners to same generation]
@@ -497,7 +502,7 @@ flowchart TD
 
 A spill never starts a second map job. A registration, handoff or winner mismatch fails the generation. Until the journal accepts the seal, no successor can reuse those packets. For a fully direct exchange there are no worker locations. The durable pack remains authoritative. One exchange in the current recovery scope can also retain the encrypted receipts for the initial read. Spark carries just the selected reducers with each task. The native reader authenticates them again. A new task attempt, stage retry or driver replacement reads the pack from storage. Budget up to the inline cap per scope in addition to the receipt window, plus copies during task serialization. A large fan-out or repeated exchange consumer can increase driver egress. Disable direct archives on those engines.
 
-Inspect `HA DIRECT`, `HA SPILL`, `HA CHECKPOINT` and `HA INLINE_READ` in the driver log. For rollback disable direct archives for new requests. Disable inline packing separately with `spark.ha.inlineArchiveBytes=0`. Finish open requests under their admitted release and settings before replacing the engine.
+For an isolated small exchange, `HA DIRECT ... spill=false manager=false` confirms that it avoided startup. A losing speculative task can still open a writer. Inspect `HA DIRECT`, `HA SPILL`, `HA CHECKPOINT` and `HA INLINE_READ` in the driver log. For rollback disable direct archives for new requests. Disable inline packing separately with `spark.ha.inlineArchiveBytes=0`. Finish open requests under their admitted release and settings before replacing the engine.
 
 ### Normal-path measurement
 

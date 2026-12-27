@@ -254,7 +254,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
             }
           }
           RecoverySQL.execute(session, sql, "result", inputs.keySet, shuffle, db, owner,
-            options, root, required, prepare) { data =>
+            options, root, required, prepare, usesRdd = true) { data =>
             def check(): Unit = {
               Option(loss.get()).foreach(e => throw e)
               if (Thread.currentThread().isInterrupted) throw new InterruptedException()

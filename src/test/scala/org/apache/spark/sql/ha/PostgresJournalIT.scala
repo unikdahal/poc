@@ -63,6 +63,18 @@ object PostgresJournalIT {
       require(allocations == Seq(33) && db.read(s"layout/$key").contains("physical"))
       require(db.reserveLayout(owner, key, "other").isEmpty)
       require(db.read(s"layout/$key").contains("physical"))
+      val pins = (1 to 16).map(i => workers.submit(new Callable[Boolean] {
+        def call(): Boolean = try {
+          db.record(owner, "roots/contended", (i % 2).toString)
+          true
+        } catch {
+          case conflict: IllegalArgumentException if conflict.getMessage.contains("Conflicting value") => false
+        }
+      }))
+      val pinned = pins.map(_.get(15, TimeUnit.SECONDS))
+      val winner = db.read("roots/contended").get
+      require(pinned.count(identity) == 8)
+      require(pinned.zipWithIndex.forall { case (ok, i) => ok == (((i + 1) % 2).toString == winner) })
       db.record(owner, "roots/test", "immutable")
       db.record(owner, "roots/test", "immutable")
       require(Try(db.record(owner, "roots/test", "other")).failed.get.isInstanceOf[IllegalArgumentException])
@@ -81,6 +93,11 @@ object PostgresJournalIT {
       require(Try(db.seal(owner, s"seal/$exchange/256", "stale", 2, 10)).failed.get.isInstanceOf[Fenced])
       require(Try(db.allocate(owner)).failed.get.isInstanceOf[Fenced])
       require(Try(db.record(owner, "roots/test", "immutable")).failed.get.isInstanceOf[Fenced])
+      require(Try(db.record(owner, "roots/foreign", "absent")).failed.get.isInstanceOf[Fenced])
+      require(db.read("roots/foreign").isEmpty)
+      db.record(replacement, "roots/test", "immutable")
+      require(Try(db.record(replacement, "roots/test", "changed")).failed.get
+        .isInstanceOf[IllegalArgumentException])
       require(Try(db.reserveLayout(owner, Digest("stale"), "stale")).failed.get.isInstanceOf[Fenced])
       require(db.read("layout/" + Digest("stale")).isEmpty)
       require(db.allocate(replacement) == 34)

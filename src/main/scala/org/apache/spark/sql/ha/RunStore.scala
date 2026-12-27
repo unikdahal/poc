@@ -60,6 +60,20 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
+  // Only for a single SQL statement whose success cannot require a later
+  // rollback. PostgreSQL commits the statement before the driver returns.
+  // Caller-supplied pools still need transaction-local durability settings.
+  private def single[A](action: Connection => A): A = client match {
+    case Some(pool) => RecoveryMetrics.observeTransaction {
+      require(!closed, "Closed journal handle")
+      pool.withConnection { db =>
+        require(db.getAutoCommit, "Unexpected journal connection state")
+        action(db)
+      }
+    }
+    case None => transaction(action)
+  }
+
   private def statement[A](db: Connection, sql: String, args: Seq[Any])(f: PreparedStatement => A): A =
     RunStore.use(db.prepareStatement(sql)) { p =>
       args.zipWithIndex.foreach { case (v, n) => p.setObject(n + 1, v) }
@@ -166,7 +180,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }.getOrElse(throw new IllegalArgumentException(s"Unknown run $id"))
   }
 
-  def status: Run = transaction(run(_, lock = false))
+  def status: Run = single(run(_, lock = false))
 
   def claim(leaseMs: Long, maxAttempts: Int): Option[Owner] =
     transaction(claim(_, leaseMs, maxAttempts))
@@ -210,7 +224,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   }
 
   def renew(owner: Owner, leaseMs: Long): Unit = {
-    if (postgres) transaction { db =>
+    if (postgres) single { db =>
       val n = update(db, fence("update") + s"""
         update ha_runs r set deadline=$clockMs + ? from live where r.run_id=live.run_id""",
         id, owner.term, owner.token, leaseMs)
@@ -439,7 +453,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   }
 
   def allocate(owner: Owner): Int =
-    if (postgres) transaction { db =>
+    if (postgres) single { db =>
       one(db, fence("update") + """
         update ha_runs r set next_shuffle=r.next_shuffle+1
         from live where r.run_id=live.run_id returning r.next_shuffle-1""",
@@ -453,7 +467,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       value
     }
 
-  def read(key: String): Option[String] = transaction(get(_, key))
+  def read(key: String): Option[String] = single(get(_, key))
 
   def sealedStarts(exchange: String): Set[Int] = transaction { db =>
     require(exchange.matches("[a-f0-9]{64}"))
@@ -478,15 +492,21 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     else {
       val packed = RunStore.pack(value)
       val digest = Digest(value)
-      transaction { db =>
-        val inserted = one(db, fence("update") + """,
+      def save(db: Connection): Boolean =
+        one(db, fence("update") + """,
           saved as (insert into ha_artifacts (run_id,item,payload,digest)
             select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id)
           select exists(select 1 from saved) from live""",
           id, owner.term, owner.token, key, packed, digest)(_.getBoolean(1)).getOrElse(throw new Fenced)
-        // An insert may have waited on another transaction. Check the winning
-        // payload and its digest in a fresh READ COMMITTED snapshot under lock.
-        if (!inserted) require(get(db, key).contains(value), s"Conflicting value for $key")
+      def compare(db: Connection): Unit =
+        require(get(db, key).contains(value), s"Conflicting value for $key")
+      // A first-term conflict made no mutation. Reacquire the fence before
+      // comparing the winner, including its digest, in a fresh snapshot.
+      // Recovery commonly sees existing items, so retain its original lock.
+      if (owner.term == 1 && client.isDefined) {
+        if (!single(save)) owned(owner)(compare)
+      } else transaction { db =>
+        if (!save(db)) compare(db)
       }
     }
   }

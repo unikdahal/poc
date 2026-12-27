@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Route real ADBC through a standalone Flight process and two Kyuubi engines."""
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "clients"))
+from flight_recovery import deliver
+
+pg = Path(os.environ["PG_BIN"]).resolve()
+cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
+                      (root / "target/flight-test.cp").read_text().strip()])
+java = ["java", "-XX:ActiveProcessorCount=2", "-Xmx1g", "@" + str(root / "bin/java17.options"),
+        "-cp", cp]
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    (home / "key").write_bytes(secrets.token_bytes(32))
+    token = secrets.token_hex(32)
+    (home / "token").write_text(token)
+    password = home / "password"
+    password.write_text(secrets.token_hex(32))
+    password.chmod(0o600)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    env.update(HA_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{port}/postgres",
+               HA_DB_USER="ha", HA_DB_PASSWORD_FILE=str(password))
+    children = []
+    gateways = []
+    pages = []
+    request = uuid.uuid4()
+    sql = "SELECT id FROM range(0,10000,1,1)"
+
+    def run(*args):
+        subprocess.run(args, env=env, cwd=home, check=True, timeout=60)
+
+    def launch(name):
+        marker = home / (name + ".port")
+        marker.unlink(missing_ok=True)
+        args = ["org.apache.spark.sql.ha.RoutedAdbcIT", tmp] if name == "flight" else [
+            "org.apache.kyuubi.engine.spark.operation.KyuubiProcessIT", name, tmp]
+        proc = subprocess.Popen(java + args, env=env, cwd=home)
+        children.append(proc)
+        deadline = time.monotonic() + 90
+        while not (marker.exists() and marker.stat().st_size):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(name + " failed to start")
+            time.sleep(.1)
+        return proc, int(marker.read_text())
+
+    def resolve():
+        if not gateways or gateways[-1][0].poll() is not None:
+            gateways.append(launch("flight"))
+        return "grpc://127.0.0.1:" + str(gateways[-1][1]), token
+
+    def stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=15)
+
+    def consume(handle, index, batch):
+        assert handle == request and index == len(pages)
+        pages.append(batch.column(0).to_pylist())
+        if index == 0:
+            # Lose the gateway between application consumption and ACK. There
+            # must be no further Thrift access for published result recovery.
+            assert first.wait(timeout=15) == 47
+            stop(second)
+            stop(gateways[-1][0])
+
+    data = home / "pg"
+    run(pg / "initdb", "-D", data, "-U", "ha", "-A", "scram-sha-256", "--pwfile", password)
+    run(pg / "pg_ctl", "-D", data, "-w", "start", "-l", home / "postgres.log",
+        "-o", f"-p {port} -h 127.0.0.1 -k ''")
+    try:
+        run(root / "bin/ha", "migrate")
+        second, _ = launch("second")
+        first, _ = launch("first")
+        assert deliver(resolve, request, sql, consume, loopback_test=True) == 3
+        assert len(gateways) == 2 and sum(pages, []) == list(range(10000))
+        assert deliver(resolve, request, sql, consume, loopback_test=True) == 3
+        assert len(pages) == 3 and len(list((home / "results").rglob("*.arrow"))) == 1
+        outcome = subprocess.check_output([pg / "psql", "-XAt", "-h", "127.0.0.1",
+            "-p", str(port), "-U", "ha", "-d", "postgres", "-c",
+            "select state,term,next_page,page_count from ha_runs join ha_operations using(run_id)"],
+            env=dict(env, PGPASSWORD=password.read_text()), text=True, timeout=15)
+        assert outcome.strip() == "SUCCEEDED|2|3|3", outcome
+        print("ROUTED ADBC PASSED two Kyuubi engines, two Flight servers, term 2, 10000 rows, 3 ACKs")
+    finally:
+        for child in reversed(children):
+            stop(child)
+        run(pg / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")

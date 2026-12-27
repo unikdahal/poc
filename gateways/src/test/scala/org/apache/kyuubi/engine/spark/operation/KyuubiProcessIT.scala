@@ -26,7 +26,10 @@ object KyuubiProcessIT {
       .config("spark.sql.warehouse.dir", root.resolve("warehouse").toString)
       .config("spark.sql.extensions", "org.apache.spark.sql.ha.HAExtensions").getOrCreate()
     val url = s"jdbc:h2:file:$root/journal;WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE"
-    val operations = new SqlOperations(spark, id => new RunStore(url, id),
+    val routed = Set("first", "second").contains(args(0))
+    val operations = if (routed)
+      org.apache.spark.sql.ha.RoutedAdbcIT.engine(spark, root, args(0) == "first")
+    else new SqlOperations(spark, id => new RunStore(url, id),
       KeyRef.admit(root.resolve("key").toString), root.resolve("results").toString, "kyuubi-test")
     val conf = new KyuubiConf(false)
       .set(KyuubiConf.FRONTEND_THRIFT_BINARY_BIND_HOST.key, "127.0.0.1")
@@ -44,7 +47,7 @@ object KyuubiProcessIT {
     engine.start()
     try {
       val url = engine.frontendServices.head.connectionUrl
-      Files.writeString(root.resolve("port"), url.split(":").last)
+      Files.writeString(root.resolve(if (routed) args(0) + ".port" else "port"), url.split(":").last)
       new java.util.concurrent.CountDownLatch(1).await()
     } finally {
       engine.stop()

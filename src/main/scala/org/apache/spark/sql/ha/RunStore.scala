@@ -102,6 +102,15 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   def verify(request: String): Unit = transaction(verify(_, request))
 
+  /** Read-only routing probe. Never let a repeated UUID select a result
+    * produced for different SQL or a different server policy. */
+  private[ha] def published(request: String): Boolean = transaction { db =>
+    one(db, "select request_hash,state from ha_runs where run_id=?", id) { r =>
+      require(r.getString(1) == request, "Different operation request")
+      r.getString(2) == "SUCCEEDED"
+    }.getOrElse(false)
+  }
+
   /** The common new-operation path inserts the run and first attempt in one statement. */
   def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] =
     admission(request, leaseMs, maxAttempts, None)

@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [release, kubernetes, gateways, benchmark, promotion, adbc, planner, kyuubi, polaris, image, s3, hybrid, concurrent]
+        suite: [release, kubernetes, gateways, benchmark, promotion, adbc, routed, planner, kyuubi, polaris, image, s3, hybrid, concurrent]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -80,7 +80,7 @@ jobs:
       # complete transitive runtime/plugin graph separately, including parent POMs.
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
-          key: resolved-v1-${{ runner.arch }}-${{ (matrix.suite == 'gateways' || matrix.suite == 'adbc' || matrix.suite == 'kyuubi') && 'gateways' || 'batch' }}-${{ hashFiles('pom.xml', '.github/central-retry.xml') }}
+          key: resolved-v1-${{ runner.arch }}-${{ (matrix.suite == 'gateways' || matrix.suite == 'adbc' || matrix.suite == 'routed' || matrix.suite == 'kyuubi') && 'gateways' || 'batch' }}-${{ hashFiles('pom.xml', '.github/central-retry.xml') }}
           path: |
             ~/.m2/repository
             !~/.m2/repository/io/github/unikdahal/forks
@@ -100,7 +100,7 @@ jobs:
         if: matrix.suite == 'release'
         run: bin/verify-release
       - name: Build test harness
-        if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc' && matrix.suite != 'kyuubi'
+        if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc' && matrix.suite != 'routed' && matrix.suite != 'kyuubi'
         run: bin/ci-maven -DskipTests package
       - if: matrix.suite == 'promotion'
         run: bin/test-promotion
@@ -128,16 +128,20 @@ jobs:
         run: '"$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/integration-test --ranges-only --s3 --hybrid --authenticated'
       - if: matrix.suite == 'gateways'
         run: bin/ci-maven -Pgateways -Dtest=RecoveryFlightTest,RecoveringKyuubiTest,OperationsTest package
-      - if: matrix.suite == 'adbc' || matrix.suite == 'kyuubi'
+      - if: matrix.suite == 'adbc' || matrix.suite == 'routed' || matrix.suite == 'kyuubi'
         run: |
           bin/ci-maven -Pgateways -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath -DincludeScope=test -Dmdep.outputFile=target/flight-test.cp
       - if: matrix.suite == 'kyuubi'
         run: bin/test-kyuubi
-      - if: matrix.suite == 'adbc'
+      - if: matrix.suite == 'adbc' || matrix.suite == 'routed'
         run: |
           python3 -m venv "$RUNNER_TEMP/adbc"
           "$RUNNER_TEMP/adbc/bin/pip" install adbc-driver-flightsql==1.9.0 adbc-driver-manager==1.9.0 pyarrow==19.0.1
-          "$RUNNER_TEMP/adbc/bin/python" bin/test-adbc
+          if [[ "${{ matrix.suite }}" == routed ]]; then
+            "$RUNNER_TEMP/adbc/bin/python" bin/test-routed-adbc
+          else
+            "$RUNNER_TEMP/adbc/bin/python" bin/test-adbc
+          fi
       - if: matrix.suite == 'benchmark'
         run: bin/benchmark --postgres --rows 1000000 --warmups 3 --repeats 20
       - if: matrix.suite == 'concurrent'

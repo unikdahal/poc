@@ -37,7 +37,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
   // exact server-side policy instance, so a policy replacement invalidates the plan.
   private val pending = com.google.common.cache.CacheBuilder.newBuilder()
     .maximumSize(32).expireAfterWrite(30L, TimeUnit.SECONDS)
-    .build[OperationId, (SqlOperations, org.apache.spark.sql.DataFrame)]()
+    .build[OperationId, (DurableOperations, org.apache.spark.sql.DataFrame)]()
 
   private def authenticated(ctx: CallContext): (String, Session) = {
     val principal = Option(ctx.peerIdentity()).filter(s =>
@@ -58,7 +58,10 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       val id = OperationId(session.tenant, principal, requestId(ctx))
       val automatic = Option(ctx.getMiddleware(RequestKey)).exists(r =>
         !r.supplied && r.handle == id.handle)
-      val plan = if (automatic) session.operations.interactive(id, statement.getQuery) else None
+      val plan = session.operations match {
+        case local: SqlOperations if automatic => local.interactive(id, statement.getQuery)
+        case _ => None
+      }
       plan match {
         case Some(data) =>
           val response = flightInfo(descriptor, id, Provisional, 0, frameSchema(data), -1L)
@@ -99,7 +102,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
     }
   }
 
-  private def write(ops: SqlOperations, id: OperationId, read: Read,
+  private def write(ops: DurableOperations, id: OperationId, read: Read,
       listener: ServerStreamListener, ready: FlightReadiness): Unit = {
     val plan = if (read.mode == Provisional) {
       val (bound, data) = Option(pending.asMap().remove(id)).getOrElse(
@@ -138,7 +141,11 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       }
       plan match {
         case Some(data) =>
-          ops.deliver(id, data, () => check())(batch => send(batch.ipc, batch.rows))
+          ops match {
+            case local: SqlOperations =>
+              local.deliver(id, data, () => check())(batch => send(batch.ipc, batch.rows))
+            case _ => throw CallStatus.UNAVAILABLE.toRuntimeException
+          }
         case None =>
           val pages = result.get.pages
           val end = if (read.mode == Legacy) read.first + 1 else pages.size
@@ -216,7 +223,7 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
 }
 
 object RecoveryFlightProducer {
-  final case class Session(tenant: String, operations: SqlOperations)
+  final case class Session(tenant: String, operations: DurableOperations)
   val Lookup = "ha.lookup.v1"
   val Cursor = "ha.cursor.v1"
   val Ack = "ha.ack.v1"

@@ -32,11 +32,9 @@ case class ArrowResult(schema: String, pages: Vector[ArrowPage], timeZone: Strin
   * Policies, input bindings, release identity and keys are server-controlled.
   */
 final class SqlOperations(parent: SparkSession, store: String => RunStore, key: KeyRef,
-    root: String, release: String, options: Map[String, String] = Map.empty) {
-  require(new Path(root).isAbsolute && release.nonEmpty)
+    root: String, release: String, options: Map[String, String] = Map.empty)
+    extends DurableOperations(parent.sparkContext.hadoopConfiguration, store, key, root, release, options) {
   require(parent.version == "3.5.8")
-  S3.validate(root, options, production = !options.get("mode").contains("local"))
-  private val limits = ResultLimits(options)
   private val retention = options.getOrElse("retentionSeconds", "86400").toLong
   require(retention >= 60L && retention <= 365L * 86400)
   private val recoveryWait = options.getOrElse("recoveryWaitSeconds", "45").toLong
@@ -91,22 +89,9 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   private val bypassMiB = options.getOrElse("interactiveBypassMiB", "0").toInt
   require(bypassMiB >= 0 && bypassMiB <= 1024)
   private val required = options.getOrElse("requireProtection", "false").toBoolean
-  private val domain = Codec.digest((release, key.fingerprint, root, options.toSeq.sorted))
-
-  private val registry = new OperationRegistry(key, domain)
   private val gate = EngineAdmission(sc)
-  private val cache = com.google.common.cache.CacheBuilder.newBuilder()
-    .maximumSize(16).expireAfterAccess(60, TimeUnit.SECONDS).build[String, ResultIndex]()
   def prometheus: String = gate.metrics + RangePipeline.metrics + LeaseMonitor.metrics +
     RecoveryMetrics.prometheus + JournalPools.prometheus
-
-  private def withStore[A](id: OperationId)(body: RunStore => A): A = {
-    val db = store(id.run)
-    try {
-      require(db.id == id.run, "Store factory changed operation identity")
-      body(db)
-    } finally db.close()
-  }
 
   private def admitted[A](id: OperationId)(work: => A): A = gate.run(id.tenant) {
     val previous = sc.getLocalProperties.clone().asInstanceOf[java.util.Properties]
@@ -132,18 +117,6 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         resolved.result -> 0
     }
   }
-
-  /** Lookup requires only the authenticated identity. A second engine waits
-    * for an old lease to lapse, or returns its winning result. Never steal it. */
-  def recover(id: OperationId): ArrowResult = recoverPosition(id)._1
-
-  private[ha] def recoverPosition(id: OperationId): (ArrowResult, Int) = {
-    val sql = withStore(id)(db => registry.decrypt(id, db.registered(domain)))
-    submit(id, sql)
-  }
-
-  def acknowledged(id: OperationId): Int = withStore(id)(_.cursor(domain, None))
-  def acknowledge(id: OperationId, index: Int): Int = withStore(id)(_.cursor(domain, Some(index)))
 
   /** The consumer must discard provisional rows after any failure. Only
     * durable execution offers acknowledged, resumable delivery. */
@@ -217,7 +190,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       (consume: (RunStore, Owner, DataFrame, String, () => Unit) => A): A = withStore(id) { db =>
     require(sql.trim.nonEmpty)
     val registration = Some(domain -> (if (durable) registry.encrypt(id, sql) else ""))
-    val digest = Codec.digest((domain, id.run, sql, durable))
+    val digest = requestHash(id, sql, durable)
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(recoveryWait)
     var started = System.nanoTime()
     var claim = db.admission(digest, leaseMs, attempts, registration)
@@ -295,28 +268,6 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     }
   }
 
-  private def directory(app: String, term: Long) = new Path(root, s"$app/result/$term")
-
-  private def index(db: RunStore, pin: Boolean): (ResultIndex, Int) = {
-    val (application, term, next) = db.resultLocation(domain, pin)
-    val resolved = Option(cache.getIfPresent(application)).getOrElse {
-      val manifest = ArrowResults.decode(db.read("output/arrow").getOrElse(
-        throw new IllegalArgumentException("Result unavailable")))
-      val found = manifest.index(directory(application, term), limits)
-      cache.put(application, found)
-      found
-    }
-    require(next >= 0 && next <= resolved.result.pages.size, "Invalid result cursor")
-    resolved -> next
-  }
-
-  private def position(db: RunStore): (ArrowResult, Int) = {
-    val (found, next) = index(db, pin = false)
-    found.result -> next
-  }
-  private[ha] def delivery(id: OperationId): (ArrowResult, Int) = withStore(id)(position)
-  def resume(id: OperationId): ArrowResult = delivery(id)._1
-
   private def collectResult(db: RunStore): Unit = try {
     val application = db.retireResult(domain, retention * 1000)
     cache.invalidate(application)
@@ -347,7 +298,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     ids
   }
 
-  def cancel(id: OperationId): Unit = withStore(id) { db =>
+  override def cancel(id: OperationId): Unit = withStore(id) { db =>
     db.cancelOperation(domain)
     sc.cancelJobGroup(id.run + "-" + db.status.term)
   }
@@ -359,22 +310,4 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     val convert = org.apache.spark.sql.catalyst.CatalystTypeConverters.createToScalaConverter(schema)
     rows.map(row => convert(row).asInstanceOf[org.apache.spark.sql.Row]).toVector
   }
-
-  /** Fetch by absolute page index. The gateway advances its cursor only upon
-    * acknowledgement. Repeating a request returns the same Arrow IPC bytes. */
-  def fetch(id: OperationId, index: Int): Array[Byte] = readPage(id, index, deliveryOnly = false)
-
-  private[ha] def readPage(id: OperationId, index: Int, deliveryOnly: Boolean): Array[Byte] =
-    withStore(id) { db =>
-      val start = System.nanoTime()
-      val (result, next) = this.index(db, pin = true)
-      require(!deliveryOnly || index >= next, "Stale delivery cursor")
-      val bytes = result.fetch(sc.hadoopConfiguration, key, index)
-      if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
-        throw new TimeoutException("Read lease expired")
-      RecoveryMetrics.deliveredBytes.add(bytes.length.toLong)
-      RecoveryMetrics.fetchNanos.add(System.nanoTime() - start)
-      RecoveryMetrics.fetches.increment()
-      bytes
-    }
 }

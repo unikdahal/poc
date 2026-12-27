@@ -8,11 +8,11 @@ trap 'rm -f "$log"' EXIT
 for attempt in 1 2 3; do
   flags=()
   if (( attempt > 1 )); then flags+=(-U); fi
-  if (( attempt == 2 )); then flags+=(-s "$root/.github/central-retry.xml" -C); fi
+  if (( attempt == 2 )) && [[ -z ${MAVEN_ARGS:-} ]]; then flags+=(-s "$root/.github/central-retry.xml" -C); fi
   if mvn -B -ntp "${flags[@]}" "$@" 2>&1 | tee "$log"; then exit 0; else status=$?; fi
   if (( attempt == 3 )) ||
      grep -Eqi 'Running org[.]|Tests run:|COMPILATION ERROR|[Cc]hecksum (validation )?failed|checksum mismatch' "$log" ||
-     ! grep -Eq 'Could not (transfer|find) artifact|PluginResolutionException|DependencyResolutionException' "$log"; then
+     ! grep -Eq 'Could not (transfer|find) artifact|Failed to read artifact descriptor|PluginResolutionException|DependencyResolutionException' "$log"; then
     exit "$status"
   fi
   echo "::warning::Maven could not resolve an artifact before testing. Retrying dependency resolution."

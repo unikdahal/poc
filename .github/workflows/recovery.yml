@@ -24,7 +24,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17.0.21+2'
-          cache: maven
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ~/.m2/repository
+          key: celeborn-maven-${{ runner.arch }}-${{ hashFiles('bin/build-forks') }}
+          restore-keys: |
+            celeborn-maven-${{ runner.arch }}-
+            setup-java-Linux-x64-maven-ad7b08367a9d8b9a6e578ca2b7a5677012e2bf8095923a8b9bf78ba46f74825c
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         id: cache
         with:
@@ -38,6 +44,7 @@ jobs:
         env:
           HA_COMET_PROFILE: release
           CARGO_BUILD_JOBS: 3
+          MAVEN_ARGS: -s ${{ github.workspace }}/.github/central-retry.xml -C
         run: |
           lib="$HOME/.m2/repository/io/github/unikdahal/forks"
           if [[ ! -f fork-bundle/SHA256SUMS ]]; then
@@ -94,9 +101,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17.0.21+2'
-          cache: maven
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ~/.m2/repository
+          key: celeborn-maven-${{ runner.arch }}-${{ hashFiles('bin/build-forks') }}
+          restore-keys: |
+            celeborn-maven-${{ runner.arch }}-
+            setup-java-Linux-x64-maven-ad7b08367a9d8b9a6e578ca2b7a5677012e2bf8095923a8b9bf78ba46f74825c
       - name: Test RPC completion and endpoint verification from the pinned source
         run: |
+          export MAVEN_ARGS="-s $GITHUB_WORKSPACE/.github/central-retry.xml -C"
           sha=$(sed -n 's/^celeborn=//p' bin/build-forks)
           git clone --single-branch -b release-0.7.0-zero-copy https://github.com/unikdahal/celeborn.git "$RUNNER_TEMP/celeborn"
           cd "$RUNNER_TEMP/celeborn"

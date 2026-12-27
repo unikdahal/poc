@@ -197,14 +197,37 @@ private[ha] object Storage {
   def manifest(path: String, conf: Configuration): String = RecoveryMetrics.timed("manifest") {
     val root = new Path(path)
     if (root.toUri.getScheme != "s3a") requireFileOrHdfs(conf, root)
-    val files = root.getFileSystem(conf).listFiles(root, true)
+    val fs = root.getFileSystem(conf)
     val entries = new java.util.ArrayList[Array[Byte]]()
     val hash = MessageDigest.getInstance("SHA-256")
-    while (files.hasNext) {
-      val f = files.next()
+    def add(f: org.apache.hadoop.fs.FileStatus): Unit = {
       require(!f.isSymlink, "Symlinks cannot be pinned")
       val identity = Codec.encode((f.getPath.toString, f.getLen, f.getModificationTime))
       entries.add(hash.digest(identity.getBytes(UTF_8)))
+    }
+    if (LocalCheckpoint.standard(fs)) {
+      // listFiles builds LocatedFileStatus, which resolves owner, group and
+      // permissions (a shell invocation per file without libhadoop). We need
+      // only the path, length and mtime. Keep Hadoop's checksum filter.
+      val local = fs.asInstanceOf[org.apache.hadoop.fs.LocalFileSystem]
+      def rejectLink(p: Path): Unit = require(!java.nio.file.Files.isSymbolicLink(
+        local.pathToFile(p).toPath), "Symlinks cannot be pinned")
+      rejectLink(root)
+      val pending = new java.util.ArrayDeque[Path]()
+      pending.push(root)
+      while (!pending.isEmpty) {
+        val children = local.listStatusIterator(pending.pop())
+        while (children.hasNext) {
+          val f = children.next()
+          rejectLink(f.getPath)
+          if (f.isDirectory) pending.push(f.getPath) else add(f)
+        }
+      }
+    } else {
+      // Preserve the connector's own recursive, paged listing (one prefix
+      // traversal on S3A) and custom filesystem policies.
+      val files = fs.listFiles(root, true)
+      while (files.hasNext) add(files.next())
     }
     entries.sort((a, b) => java.util.Arrays.compareUnsigned(a, b))
     entries.forEach(b => hash.update(b))

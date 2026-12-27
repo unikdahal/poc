@@ -84,6 +84,46 @@ class ArchiveTest {
     } finally org.apache.spark.util.Utils.deleteRecursively(root.toFile)
   }
 
+  @Test def localInventoryMatchesLocatedListingAndRejectsLinks(): Unit = {
+    val conf = new org.apache.hadoop.conf.Configuration()
+    val root = Files.createTempDirectory("ha-inventory-")
+    val path = new org.apache.hadoop.fs.Path(root.toUri)
+    val fs = path.getFileSystem(conf)
+    def original(): String = {
+      val files = fs.listFiles(path, true)
+      val sha = java.security.MessageDigest.getInstance("SHA-256")
+      val entries = new java.util.ArrayList[Array[Byte]]()
+      while (files.hasNext) {
+        val f = files.next()
+        entries.add(sha.digest(Codec.encode((f.getPath.toString, f.getLen, f.getModificationTime))
+          .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+      }
+      entries.sort((a, b) => java.util.Arrays.compareUnsigned(a, b))
+      entries.forEach(b => sha.update(b))
+      java.util.HexFormat.of().formatHex(sha.digest())
+    }
+    try {
+      assertEquals(original(), Storage.manifest(root.toString, conf))
+      val leaf = root.resolve("part=two words/part-01.parquet")
+      Storage.writeObject(conf, new org.apache.hadoop.fs.Path(leaf.toUri))(_.write(123))
+      Files.createFile(root.resolve("_SUCCESS"))
+      Files.createDirectory(root.resolve("empty"))
+      Files.createFile(root.resolve("part-00.parquet"))
+      val full = original()
+      assertEquals(full, Storage.manifest(root.toString, conf))
+      assertEquals(full, Storage.manifest(path.toString, conf))
+      Files.createFile(root.resolve("new"))
+      assertNotEquals(full, Storage.manifest(path.toString, conf))
+      val link = root.resolve("alias")
+      Files.createSymbolicLink(link, leaf)
+      assertThrows(classOf[IllegalArgumentException], () => Storage.manifest(root.toString, conf))
+      Files.delete(link)
+      Files.createSymbolicLink(link, root)
+      assertThrows(classOf[IllegalArgumentException], () => Storage.manifest(root.toString, conf))
+      Files.delete(link)
+    } finally org.apache.spark.util.Utils.deleteRecursively(root.toFile)
+  }
+
   @Test def validatePackingAndTruncation(): Unit = {
     val totals = Array(Proof(10, 1), Proof(), Proof(20, 1))
     assertEquals(Vector((0, 1), (1, 3)), Archive.grouping(totals, 10))

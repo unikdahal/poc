@@ -16,10 +16,11 @@ import org.apache.hadoop.fs.permission.FsPermission
 private[ha] object LocalCheckpoint {
   private val posix = FileSystems.getDefault.supportedFileAttributeViews.contains("posix")
 
+  def standard(fs: FileSystem): Boolean = fs.getClass == classOf[LocalFileSystem] &&
+    fs.asInstanceOf[LocalFileSystem].getRaw.getClass == classOf[RawLocalFileSystem]
+
   def withWriter[A](fs: FileSystem)(body: FileSystem => A): A = {
-    if (!posix || fs.getClass != classOf[LocalFileSystem] ||
-        fs.asInstanceOf[LocalFileSystem].getRaw.getClass != classOf[RawLocalFileSystem])
-      return body(fs)
+    if (!posix || !standard(fs)) return body(fs)
 
     // No change to Hadoop's global filesystem cache, other consumers or
     // configured filesystem subclasses. Use the resolved FS's effective config.

@@ -37,6 +37,7 @@ jobs:
           key: release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('bin/build-forks') }}
           # Reuse the exact original control stack, including optimized Comet.
           restore-keys: |
+            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-6260c5f79e232cd88288b9cdc8d067433a528c8e0f31fee5636e3213f02f468d
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-84f6d90c7fdb29c977982a898b0441fb7d287733e390003b63ec640ac8ce6365
           path: fork-bundle
       - name: Build optimized native and JVM libraries from pinned sources
@@ -58,12 +59,20 @@ jobs:
           else
             (cd fork-bundle && sha256sum --quiet -c SHA256SUMS)
           fi
+          # A previously verified composite release also contains the original control.
+          if [[ -f fork-bundle/reference/SHA256SUMS ]]; then
+            (cd fork-bundle/reference && sha256sum --quiet -c SHA256SUMS)
+            rm -rf fork-bundle/dist
+            mv fork-bundle/reference/dist fork-bundle/
+          fi
           test "$(cat fork-bundle/dist/REVISION)" = 3a696bb4af49fc6d3adfdc750969e839e05e6e03
           test -s fork-bundle/forks/comet-spark-spark3.5_2.12/1.2.0-zero-copy-c0ed423f/*.jar
-          mkdir fork-bundle/reference
+          mkdir -p fork-bundle/reference
           mv fork-bundle/dist fork-bundle/reference/
           client=celeborn-client-spark-3-shaded_2.12
-          cp fork-bundle/forks/"$client"/0.7.0-zero-copy-3a696bb4/*.jar fork-bundle/reference/client.jar
+          if [[ ! -f fork-bundle/reference/client.jar ]]; then
+            cp fork-bundle/forks/"$client"/0.7.0-zero-copy-3a696bb4/*.jar fork-bundle/reference/client.jar
+          fi
           rm -rf "fork-bundle/forks/$client"
           HA_FORK_DIR="$RUNNER_TEMP/current" bin/build-forks --celeborn-only
           cp -LR "$RUNNER_TEMP/current/dist" fork-bundle/dist
@@ -112,15 +121,16 @@ jobs:
         run: |
           export MAVEN_ARGS="-s $GITHUB_WORKSPACE/.github/central-retry.xml -C"
           sha=$(sed -n 's/^celeborn=//p' bin/build-forks)
-          git clone --single-branch -b release-0.7.0-zero-copy https://github.com/unikdahal/celeborn.git "$RUNNER_TEMP/celeborn"
+          git clone --single-branch -b feat/retained-shuffle-0.7.0-zero-copy https://github.com/unikdahal/celeborn.git "$RUNNER_TEMP/celeborn"
           cd "$RUNNER_TEMP/celeborn"
           git merge-base --is-ancestor "$sha" HEAD
           git checkout --detach "$sha"
           "$GITHUB_WORKSPACE/bin/ci-maven" -pl client -am -Pspark-3.5 \
             -Dscalastyle.skip=true -Dspotless.check.skip=true \
-            -DwildcardSuites=org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
-            -Dtest=RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+            -DwildcardSuites=org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
+            -Dtest=RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
           grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt
+          grep 'RetainedApplicationSuite' common/target/surefire-reports/TestSuite.txt
           grep 'NettyRpcEnvSuite' common/target/surefire-reports/TestSuite.txt
   validate:
     needs: forks

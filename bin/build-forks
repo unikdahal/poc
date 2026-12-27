@@ -8,7 +8,7 @@ root=${HA_FORK_DIR:-"$HOME/.cache/batch-ha/forks"}
 mkdir -p "$root"
 root=$(cd "$root" && pwd)
 comet=c0ed423ffd07b9965703b1af94740c71b31dab10
-celeborn=1d79f64de4ca4aa78b6e590f370ba6b5a710f9dc
+celeborn=da7886c20a9a0dc6fa13e6f17b4d5cc035291606
 
 case "${1:-}" in
   "") ;;
@@ -36,7 +36,7 @@ install_fork() {
 }
 
 cd "$root"
-checkout_source celeborn release-0.7.0-zero-copy "$celeborn" "$root/celeborn"
+checkout_source celeborn feat/retained-shuffle-0.7.0-zero-copy "$celeborn" "$root/celeborn"
 (
   cd celeborn
   mvn -B -ntp -Pspark-3.5 -pl client-spark/spark-3-shaded,master,worker -am \

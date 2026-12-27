@@ -383,11 +383,17 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
-  def allocate(owner: Owner): Int = owned(owner) { db =>
-    val n = one(db, "select next_shuffle from ha_runs where run_id=?", id)(_.getInt(1)).get
-    update(db, "update ha_runs set next_shuffle=? where run_id=?", Math.addExact(n, 1), id)
-    n
-  }
+  def allocate(owner: Owner): Int =
+    if (postgres) transaction { db =>
+      one(db, fence("update") + """
+        update ha_runs r set next_shuffle=r.next_shuffle+1
+        from live where r.run_id=live.run_id returning r.next_shuffle-1""",
+        id, owner.term, owner.token)(_.getInt(1)).getOrElse(throw new Fenced)
+    } else owned(owner) { db =>
+      val n = one(db, "select next_shuffle from ha_runs where run_id=?", id)(_.getInt(1)).get
+      update(db, "update ha_runs set next_shuffle=? where run_id=?", Math.addExact(n, 1), id)
+      n
+    }
 
   private def get(db: Connection, key: String): Option[String] =
     one(db, "select payload,digest from ha_artifacts where run_id=? and item=?", id, key) { rs =>
@@ -416,7 +422,23 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, RunStore.pack(value), Digest(value))
     }
 
-  def record(owner: Owner, key: String, value: String): Unit = owned(owner)(insert(_, key, value))
+  def record(owner: Owner, key: String, value: String): Unit = {
+    if (!postgres) owned(owner)(insert(_, key, value))
+    else {
+      val packed = RunStore.pack(value)
+      val digest = Digest(value)
+      transaction { db =>
+        val inserted = one(db, fence("update") + """,
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id)
+          select exists(select 1 from saved) from live""",
+          id, owner.term, owner.token, key, packed, digest)(_.getBoolean(1)).getOrElse(throw new Fenced)
+        // An insert may have waited on another transaction. Check the winning
+        // payload and its digest in a fresh READ COMMITTED snapshot under lock.
+        if (!inserted) require(get(db, key).contains(value), s"Conflicting value for $key")
+      }
+    }
+  }
 
   def publish(owner: Owner, step: String, output: String, last: Boolean): Unit = owned(owner) { db =>
     publish(db, owner, step, output, last)

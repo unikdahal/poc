@@ -51,6 +51,13 @@ object PostgresJournalIT {
       })).flatMap(_.get(15, TimeUnit.SECONDS))
       require(attempts.size == 1)
       val owner = attempts.head
+      val identifiers = (1 to 32).map(_ => workers.submit(new Callable[Int] {
+        def call(): Int = db.allocate(owner)
+      })).map(_.get(20, TimeUnit.SECONDS))
+      require(identifiers.sorted == (1 to 32))
+      db.record(owner, "roots/test", "immutable")
+      db.record(owner, "roots/test", "immutable")
+      require(Try(db.record(owner, "roots/test", "other")).failed.get.isInstanceOf[IllegalArgumentException])
       val exchange = Digest("range")
       val seals = (0 until 256).map(i => workers.submit(new Callable[Unit] {
         def call(): Unit = db.seal(owner, s"seal/$exchange/${i % 128}", "a" * 3000, 2, 10)
@@ -64,6 +71,9 @@ object PostgresJournalIT {
       db.retry(owner)
       val replacement = db.admit("same", 60000, 3).get
       require(Try(db.seal(owner, s"seal/$exchange/256", "stale", 2, 10)).failed.get.isInstanceOf[Fenced])
+      require(Try(db.allocate(owner)).failed.get.isInstanceOf[Fenced])
+      require(Try(db.record(owner, "roots/test", "immutable")).failed.get.isInstanceOf[Fenced])
+      require(db.allocate(replacement) == 33)
       db.publish(replacement, "done", "ok", last = true)
       require(db.admit("same", 60000, 3).isEmpty)
       require(db.read("output/done").contains("ok"))

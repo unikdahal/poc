@@ -23,8 +23,12 @@ object AdbcServerIT {
         if (Files.deleteIfExists(root.resolve("crash-on-submit"))) Runtime.getRuntime.halt(46)
       }
     })
-    val url = s"jdbc:h2:file:$root/journal;WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE"
-    val operations = new SqlOperations(spark, id => new RunStore(url, id),
+    val (url, properties) = args(1) match {
+      case "postgres" => JournalMigrations.settings
+      case "h2" => (s"jdbc:h2:file:$root/journal;WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE",
+        new java.util.Properties())
+    }
+    val operations = new SqlOperations(spark, id => new RunStore(url, id, properties),
       KeyRef.admit(root.resolve("key").toString), root.resolve("results").toString, "adbc-test",
       Map("interactiveBypassMiB" -> "1", "leaseSeconds" -> "10"))
     val expected = "Bearer " + Files.readString(root.resolve("token"))

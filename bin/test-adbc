@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run a real ADBC Flight SQL client across a hard restart of the server JVM."""
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
 import secrets
+import socket
 import struct
 import subprocess
 import sys
@@ -21,7 +23,48 @@ from flight_recovery import deliver
 
 cp = os.pathsep.join([str(root / "target/test-classes"), str(root / "target/classes"),
                       (root / "target/flight-test.cp").read_text().strip()])
-with tempfile.TemporaryDirectory() as tmp:
+postgres = sys.argv[1:] == ["--postgres"]
+if sys.argv[1:] and not postgres:
+    raise SystemExit("Usage: bin/test-adbc [--postgres]")
+
+
+@contextmanager
+def journal(tmp):
+    if not postgres:
+        yield
+        return
+    pg = Path(os.environ["PG_BIN"]).resolve()
+    home = Path(tmp)
+    secret = home / "pg-secret"
+    secret.write_text(secrets.token_hex(32))
+    secret.chmod(0o600)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    for key in list(os.environ):
+        if key.startswith("PG"):
+            del os.environ[key]
+    os.environ.update(HA_JDBC_URL=f"jdbc:postgresql://127.0.0.1:{port}/postgres",
+                      HA_DB_USER="ha", HA_DB_PASSWORD_FILE=str(secret))
+    data = home / "postgres"
+    subprocess.run([pg / "initdb", "-D", data, "-U", "ha", "-A", "scram-sha-256",
+                    "--pwfile", secret], check=True, timeout=45)
+    subprocess.run([pg / "pg_ctl", "-D", data, "-w", "start", "-l", home / "postgres.log",
+                    "-o", f"-p {port} -h 127.0.0.1 -k ''"], check=True, timeout=90)
+    try:
+        subprocess.run([root / "bin/ha", "migrate"], check=True, timeout=45)
+        def counts():
+            return subprocess.check_output([pg / "psql", "-XAt", "-h", "127.0.0.1",
+                "-p", str(port), "-U", "ha", "-d", "postgres", "-c",
+                "select (select count(*) from ha_runs),(select count(*) from ha_operations)"],
+                env=dict(os.environ, PGPASSWORD=secret.read_text()), text=True, timeout=15).strip()
+        yield counts
+    finally:
+        subprocess.run([pg / "pg_ctl", "-D", data, "-m", "immediate", "-w", "stop"],
+                       check=True, timeout=90)
+
+
+with tempfile.TemporaryDirectory() as tmp, journal(tmp) as counts:
     home = Path(tmp)
     (home / "key").write_bytes(secrets.token_bytes(32))
     token = secrets.token_hex(32)
@@ -35,7 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
         port.unlink(missing_ok=True)
         proc = subprocess.Popen(["java", "-XX:ActiveProcessorCount=2", "-Xmx1g",
                                  "@" + str(root / "bin/java17.options"), "-cp", cp,
-                                 "org.apache.spark.sql.ha.AdbcServerIT", tmp], cwd=home)
+                                 "org.apache.spark.sql.ha.AdbcServerIT", tmp,
+                                 "postgres" if postgres else "h2"], cwd=home)
         try:
             deadline = time.monotonic() + 90
             while not (port.exists() and port.stat().st_size):
@@ -61,6 +105,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         cur.execute(sql)
                         assert cur.fetchall() == [(n,) for n in range(10000)]
                 assert not list(home.glob("journal*"))
+                if postgres:
+                    assert counts() == "0|0"
                 assert not (home / "results").exists()
                 print("ADBC PROVISIONAL PASSED zero journal files and zero result objects")
             with flightsql.connect(uri, db_kwargs=options, autocommit=True) as conn:
@@ -146,12 +192,18 @@ with tempfile.TemporaryDirectory() as tmp:
                         if trial >= 3:
                             timings[mode].append([(t - begin) / 1e6 for t in (ready, delivered, done)])
         assert len(list((home / "results").rglob("*.arrow"))) == before + 23
+        if postgres:
+            # Two recovered requests, twenty-three fresh durable reads,
+            # and zero operations from any of the provisional executions.
+            assert counts() == "25|25"
+            assert not list(home.glob("journal*"))
         for mode, rows in timings.items():
             for phase, series in zip(("execute", "first_row", "complete"), zip(*rows)):
                 samples = sorted(series)
                 quantiles = {str(p): round(samples[math.ceil(p * len(samples) / 100) - 1], 3)
                              for p in (50, 95, 99, 99.9)}
                 print("ADBC LATENCY", json.dumps(dict(mode=mode, phase=phase, rows=10000,
+                                                      journal="postgres" if postgres else "h2",
                                                       trials=len(samples), ms=quantiles)))
     finally:
         for proc, _ in servers:

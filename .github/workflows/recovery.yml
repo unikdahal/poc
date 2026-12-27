@@ -211,6 +211,9 @@ jobs:
       - name: Retain the PyArrow 19 integration gate
         if: "!cancelled() && steps.gateway_build.outcome == 'success' && (matrix.suite == 'adbc' || matrix.suite == 'routed')"
         run: bin/ci-adbc "${{ matrix.suite }}" compatibility
+      - name: Measure real PostgreSQL admission, publication and cursor recovery with ADBC
+        if: "!cancelled() && steps.gateway_build.outcome == 'success' && matrix.suite == 'adbc'"
+        run: bin/ci-adbc adbc-pg pinned
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         if: matrix.suite == 'benchmark'
         with:

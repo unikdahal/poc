@@ -6,6 +6,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.types.{DataType, StructType}
 import scala.util.control.NonFatal
@@ -49,10 +51,43 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     case "celeborn" => true
     case _ => throw new IllegalArgumentException("Invalid shuffle storage")
   }
+  require(!retained || options.get("mode").contains("local"),
+    "Use archive or hybrid for shared SQL engines. Retained shuffle requires unauthenticated Celeborn")
   require(!retained || (!conf.getBoolean("spark.celeborn.client.application.unregister.enabled", true)
     && !org.apache.spark.shuffle.celeborn.SparkUtils.fromSparkConf(conf).authEnabledOnClient))
   private val inputs = options.collect { case (k, v) if k.startsWith("input.") => k.drop(6) -> v }
   require(inputs.keys.forall(_.matches("[a-z][a-z0-9_]{0,63}")))
+  // A configured catalog is a connection, not a grant. The service resolver
+  // chooses a policy for the authenticated caller on every RPC. Both grant
+  // lists enter the immutable domain, including on fetch and acknowledgement.
+  private def grants(name: String, size: Int): Set[Vector[String]] =
+    options.get(name).iterator.flatMap(_.split(",", -1).iterator).map { raw =>
+      val parts = raw.trim.split("[.]", -1).toVector
+      require(parts.size == size && parts.forall(_.matches("[a-zA-Z_][a-zA-Z0-9_-]*")) &&
+        options.get("spark.sql.catalog." + parts.head).contains(
+          classOf[org.apache.iceberg.spark.SparkCatalog].getName), s"Invalid $name grant")
+      parts
+    }.toSet
+  private val namespaces = grants("icebergReadNamespaces", 2)
+  private val tables = grants("icebergReadTables", 3)
+
+  private def authorizedInputs(plan: LogicalPlan): Vector[(String, String)] = {
+    // Authorize the entire tree, including subqueries, before doing any I/O.
+    val names = plan.collectWithSubqueries { case r: UnresolvedRelation =>
+      val parts = r.multipartIdentifier.toVector
+      require(!r.isStreaming && r.options.isEmpty && (parts.size match {
+        case 1 => inputs.contains(parts.head)
+        case 3 => tables(parts) || namespaces(parts.take(2))
+        case _ => false
+      }), "Input not authorized")
+      parts
+    }
+    names.iterator.filter(_.size == 1).map(_.head).toSet.toVector.sorted.map { name =>
+      val path = inputs(name)
+      require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
+      name -> path
+    }
+  }
   private val bypassMiB = options.getOrElse("interactiveBypassMiB", "0").toInt
   require(bypassMiB >= 0 && bypassMiB <= 1024)
   private val required = options.getOrElse("requireProtection", "false").toBoolean
@@ -138,13 +173,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       Replay.checkText(sql)
       val plan = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
         session.sessionState.sqlParser.parseQuery(sql))
-      // Open only referenced bindings. A policy may authorize many more inputs.
-      plan.collectWithSubqueries {
-        case r: org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-            if r.multipartIdentifier.size == 1 => r.multipartIdentifier.head
-      }.distinct.foreach { name =>
-        val path = inputs.getOrElse(name, throw new IllegalArgumentException("Unknown input"))
-        require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
+      authorizedInputs(plan).foreach { case (name, path) =>
         session.read.parquet(path).createOrReplaceTempView(name)
       }
       Replay.checkParsed(plan, session, inputs.keySet)
@@ -228,20 +257,22 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
           }
           session.conf.set("spark.sql.adaptive.localShuffleReader.enabled", false)
           session.conf.set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", false)
-          if (retained) shuffle.writer()
-          inputs.foreach { case (name, path) =>
-            require(new Path(path).isAbsolute && !path.exists("*?{}[]".contains(_)))
-            db.record(owner, s"snapshot/$name", Storage.manifest(path, sc.hadoopConfiguration))
-            val schema = db.read(s"schema/$name").getOrElse {
-              val json = session.read.parquet(path).schema.json
-              db.record(owner, s"schema/$name", json)
-              json
+          def prepare(plan: LogicalPlan): Unit = {
+            val bindings = authorizedInputs(plan)
+            if (retained) shuffle.writer()
+            bindings.foreach { case (name, path) =>
+              db.record(owner, s"snapshot/$name", Storage.manifest(path, sc.hadoopConfiguration))
+              val schema = db.read(s"schema/$name").getOrElse {
+                val json = session.read.parquet(path).schema.json
+                db.record(owner, s"schema/$name", json)
+                json
+              }
+              session.read.schema(DataType.fromJson(schema).asInstanceOf[StructType])
+                .parquet(path).createOrReplaceTempView(name)
             }
-            session.read.schema(DataType.fromJson(schema).asInstanceOf[StructType])
-              .parquet(path).createOrReplaceTempView(name)
           }
           RecoverySQL.execute(session, sql, "result", inputs.keySet, shuffle, db, owner,
-            options, root, required) { data =>
+            options, root, required, prepare) { data =>
             def check(): Unit = {
               Option(loss.get()).foreach(e => throw e)
               if (Thread.currentThread().isInterrupted) throw new InterruptedException()

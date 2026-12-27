@@ -123,6 +123,30 @@ class IcebergSnapshotsTest {
           spark, options.updated("icebergTagRetentionSeconds", "3600"))
         assertEquals(List(Row(11)), Dataset.ofRows(spark, transient).collect().toList)
         assertFalse(table.refs().keySet().toArray.exists(_.toString.startsWith("ha_read_")))
+        val encryption = KeyRef.admit(Files.write(dir.resolve("frame.key"), new Array[Byte](32)).toString)
+        def policy(extra: (String, String)*) = new SqlOperations(spark,
+          run => new RunStore(url, run), encryption, dir.resolve("results").toString,
+          "snapshot-tests", options.updated("input.unrelated", dir.resolve("missing").toString) ++ extra)
+        val denied = policy()
+        val exact = policy("icebergReadTables" -> "lake.sales.orders")
+        val ns = policy("icebergReadNamespaces" -> "lake.sales")
+        val request = OperationId("tenant", "reader", UUID.randomUUID())
+        // Neither a configured catalog nor a quoted, dotted name grants access.
+        assertThrows(classOf[IllegalArgumentException], () => denied.execute(request, local))
+        assertThrows(classOf[IllegalArgumentException], () =>
+          exact.stream(request, "SELECT id FROM `lake.sales.orders`", StreamMode.Ordinary)(_ => ()))
+        assertThrows(classOf[IllegalArgumentException], () =>
+          exact.stream(request, local + " WHERE id IN (SELECT id FROM lake.sales.result)",
+            StreamMode.Ordinary)(_ => ()))
+        assertThrows(classOf[IllegalArgumentException], () => policy("icebergReadTables" -> "lake.sales.*"))
+        val permitted = request.copy(handle = UUID.randomUUID())
+        assertEquals(1L, ns.stream(permitted, local, StreamMode.Ordinary)(_ => ()).rows)
+        assertEquals(1L, exact.execute(permitted, local).rows)
+        assertEquals(Vector(Row(11)), exact.rows(permitted, 0))
+        assertThrows(classOf[IllegalArgumentException], () => denied.fetch(permitted, 0))
+        assertThrows(classOf[IllegalArgumentException], () => denied.acknowledge(permitted, 0))
+        assertThrows(classOf[IllegalArgumentException], () => denied.recover(permitted))
+        assertEquals(0, exact.acknowledged(permitted))
         val bound = query(spark, first, local)
         assertEquals(List(Row(11)), query(spark, first, rest, "rest").collect().toList)
         assertFalse(spark.sparkContext.getConf.toDebugString.contains("fake-secret"))

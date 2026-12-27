@@ -6,6 +6,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.CTESubstitution
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.SQLExecution
 
 /** An opaque capability travels with Spark's execution properties into AQE. The
@@ -52,13 +53,15 @@ object RecoverySQL {
 
   private[ha] def execute[A](spark: SparkSession, query: String, step: String,
       inputs: Set[String], shuffle: DriverShuffle, db: RunStore, owner: Owner,
-      options: Map[String, String], checkpointRoot: String, required: Boolean)
+      options: Map[String, String], checkpointRoot: String, required: Boolean,
+      prepareInputs: LogicalPlan => Unit = _ => ())
       (consume: DataFrame => A): A = spark.withActive {
     Replay.checkText(query)
     val semantics = Replay.settings(spark)
     val parser = spark.sessionState.sqlParser
     parser.parsePlan(query)
     val parsed = CTESubstitution(parser.parseQuery(query))
+    prepareInputs(parsed)
     Replay.checkParsed(parsed, spark, inputs)
     val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)
     Driver.validateInputs(bound, inputs)

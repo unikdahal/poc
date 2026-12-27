@@ -13,7 +13,7 @@ import com.zaxxer.hikari.{HikariConfig, HikariDataSource}
 /** Drop the wire acknowledgement only after PostgreSQL emits CommandComplete(COMMIT).
   * The disposable local server uses SCRAM. The relay never records packet contents. */
 private[ha] object PostgresCommitLoss {
-  def apply(url: String, props: Properties, id: String)(publish: RunStore => Unit): Unit = {
+  def apply(url: String, props: Properties, id: String, state: String = "RUNNING")(publish: RunStore => Unit): Unit = {
     val endpoint = new URI(url.stripPrefix("jdbc:"))
     require(endpoint.getHost == "127.0.0.1")
     val loop = InetAddress.getByName("127.0.0.1")
@@ -65,7 +65,7 @@ private[ha] object PostgresCommitLoss {
       RunStore.use(new HikariDataSource(config)) { pool =>
         val db = new RunStore(url, id, props, Some(pool))
         try {
-          require(db.status.state == "RUNNING")
+          require(db.status.state == state)
           armed.set(true)
           val failure = Try(publish(db)).failed.get
           require(dropped.get(15, TimeUnit.SECONDS))

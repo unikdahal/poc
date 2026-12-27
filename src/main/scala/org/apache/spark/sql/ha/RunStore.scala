@@ -421,13 +421,37 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
-  private[ha] def publishResult(owner: Owner, domain: String, pages: Int, value: String): Unit =
-    owned(owner) { db =>
-      require(pages >= 0 && update(db, """update ha_operations set page_count=?
+  private[ha] def publishResult(owner: Owner, domain: String, pages: Int, value: String): Unit = {
+    require(pages >= 0)
+    if (postgres) {
+      // Do all compression before taking the owner lock. Every dependent write
+      // consumes the preceding RETURNING row. A missing row rolls back the chain.
+      val packed = RunStore.pack(value)
+      val digest = Digest(value)
+      transaction { db =>
+        val (live, published) = one(db, fence("update") + s""",
+          ready as (update ha_operations o set page_count=? from live
+            where o.run_id=live.run_id and o.domain_hash=? and o.page_count=-1 and not o.expired
+            returning o.run_id),
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,'output/arrow',?,? from ready returning run_id),
+          finished as (update ha_attempts a set ended=$clockMs,reason='succeeded' from saved
+            where a.run_id=saved.run_id and a.term=? and a.ended=0 returning a.run_id),
+          published as (update ha_runs r set state='SUCCEEDED',owner='',deadline=0 from finished
+            where r.run_id=finished.run_id returning r.run_id)
+          select exists(select 1 from live),exists(select 1 from published)""",
+          id, owner.term, owner.token, pages, domain, packed, digest, owner.term)(
+          r => r.getBoolean(1) -> r.getBoolean(2)).get
+        if (!live) throw new Fenced
+        require(published, "Operation is unavailable")
+      }
+    } else owned(owner) { db =>
+      require(update(db, """update ha_operations set page_count=?
         where run_id=? and domain_hash=? and page_count=-1 and not expired""",
         pages, id, domain) == 1, "Operation is unavailable")
       publish(db, owner, "arrow", value, last = true)
     }
+  }
 
   private[ha] def registered(domain: String): String = transaction { db =>
     one(db, """select ciphertext from ha_operations where run_id=? and domain_hash=?
@@ -438,17 +462,33 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   // Entire-page acknowledgement only. A lost reply can repeat any already
   // acknowledged index. A gap or a page beyond EOF can never advance the cursor.
   private[ha] def cursor(domain: String, ack: Option[Int]): Int = transaction { db =>
-    val lock = if (ack.isDefined) " for update" else ""
-    val (next, pages) = one(db, """select next_page,page_count from ha_operations
-      where run_id=? and domain_hash=? and page_count>=0 and not expired""" + lock,
-      id, domain)(r => (r.getInt(1), r.getInt(2))).getOrElse(
-      throw new IllegalArgumentException("No published result"))
-    ack.foreach(i => require(i >= 0 && i <= next && i < pages, "Invalid acknowledgement"))
-    if (ack.contains(next)) {
-      require(update(db, "update ha_operations set next_page=? where run_id=? and next_page=?",
-        next + 1, id, next) == 1)
-      next + 1
-    } else next
+    if (postgres && ack.isDefined) {
+      // Lock even for duplicates so a concurrent expiration cannot reopen a
+      // cursor. Duplicate ACKs never rewrite the (potentially large) row.
+      val index = ack.get
+      require(index >= 0, "Invalid acknowledgement")
+      one(db, """with current_page as materialized (
+          select run_id,next_page from ha_operations
+          where run_id=? and domain_hash=? and not expired and page_count>? and next_page>=?
+          for update),
+        advanced as (update ha_operations o set next_page=c.next_page+1 from current_page c
+          where o.run_id=c.run_id and c.next_page=? returning o.next_page)
+        select coalesce((select next_page from advanced),c.next_page) from current_page c""",
+        id, domain, index, index, index)(_.getInt(1)).getOrElse(
+        throw new IllegalArgumentException("Invalid acknowledgement"))
+    } else {
+      val lock = if (ack.isDefined) " for update" else ""
+      val (next, pages) = one(db, """select next_page,page_count from ha_operations
+        where run_id=? and domain_hash=? and page_count>=0 and not expired""" + lock,
+        id, domain)(r => (r.getInt(1), r.getInt(2))).getOrElse(
+        throw new IllegalArgumentException("No published result"))
+      ack.foreach(i => require(i >= 0 && i <= next && i < pages, "Invalid acknowledgement"))
+      if (ack.contains(next)) {
+        require(update(db, "update ha_operations set next_page=? where run_id=? and next_page=?",
+          next + 1, id, next) == 1)
+        next + 1
+      } else next
+    }
   }
 
   // A fetch checks its local elapsed time against 60 seconds. Reserve at

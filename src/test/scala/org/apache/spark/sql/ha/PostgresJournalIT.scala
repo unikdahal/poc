@@ -74,6 +74,8 @@ object PostgresJournalIT {
       val term = op.admission("statement", 60000, 2, register).get
       require(op.registered(scope) == "encrypted")
       require(Try(op.registered("other")).isFailure)
+      require(Try(op.publishResult(term, Digest("revoked"), 2, "wrong policy")).isFailure)
+      require(op.status.state == "RUNNING" && op.read("output/arrow").isEmpty)
       PostgresCommitLoss(url, props, op.id)(_.publishResult(term, scope, 2, "immutable"))
       // Retry on a fresh connection. Neither the operation nor its result can be replaced.
       require(op.admission("statement", 60000, 2, register).isEmpty)
@@ -86,10 +88,68 @@ object PostgresJournalIT {
       require(op.resultLocation(scope, pin = true)._3 == 1)
       require(Try(op.retireResult(scope, 0)).isFailure)
       require(!op.due(scope, 0, 10).contains(op.id))
-      require(op.cursor(scope, Some(1)) == 2)
+      PostgresCommitLoss(url, props, op.id, "SUCCEEDED")(_.cursor(scope, Some(1)))
+      require(op.cursor(scope, Some(1)) == 2 && op.cursor(scope, Some(0)) == 2)
       require(Try(op.cursor(scope, Some(2))).isFailure)
       op.close()
       println("JOURNAL lost COMMIT reply, one publication, 16 concurrent ACKs and reader pin verified")
+      println("JOURNAL lost ACK commit reply and repeated prior acknowledgements verified")
+
+      // Keep submit/cancel races separate from the timed workload. Either
+      // decision can win, but there can never be a half-published result.
+      (0 until 32).foreach { index =>
+        val racer = handle("racing" + index)
+        try {
+          val token = racer.admission("sql", 60000, 2, register).get
+          val barrier = new java.util.concurrent.CyclicBarrier(2)
+          val publish = workers.submit(new Callable[Boolean] {
+            def call(): Boolean = {
+              barrier.await(10, TimeUnit.SECONDS)
+              try {
+                racer.publishResult(token, scope, 1, "winner")
+                true
+              } catch { case _: Fenced => false }
+            }
+          })
+          barrier.await(10, TimeUnit.SECONDS)
+          racer.cancelOperation(scope)
+          val won = publish.get(10, TimeUnit.SECONDS)
+          require(racer.status.state == (if (won) "SUCCEEDED" else "CANCELLED"))
+          require(racer.read("output/arrow") == (if (won) Some("winner") else None))
+          require(Try(racer.cursor(scope, None)).isSuccess == won)
+          require(racer.history.size == 1 && racer.history.head.ended > 0)
+          require(Try(racer.publishResult(token, scope, 1, "stale")).failed.get.isInstanceOf[Fenced])
+        } finally racer.close()
+      }
+      println("JOURNAL 32 publication and cancellation races verified")
+
+      val warm = System.nanoTime()
+      val durations = (0 until 1024).map(i => workers.submit(new Callable[(Long, Long, Long)] {
+        def call(): (Long, Long, Long) = {
+          val store = handle("warm" + i)
+          try {
+            val begin = System.nanoTime()
+            val claim = store.admission("statement", 60000, 2, register).get
+            val admitted = System.nanoTime()
+            store.publishResult(claim, scope, 1, "result")
+            val published = System.nanoTime()
+            require(store.cursor(scope, Some(0)) == 1)
+            (admitted - begin, published - admitted, System.nanoTime() - published)
+          } finally store.close()
+        }
+      })).map(_.get(60, TimeUnit.SECONDS))
+      val seconds = (System.nanoTime() - warm) / 1e9
+      def reportLatency(phase: String, series: Seq[Long]): Unit = {
+        val sorted = series.sorted
+        val stats = Seq(500, 950, 990, 999).map { p =>
+          s"p${p / 10.0}_us=${sorted((p * sorted.size - 1) / 1000) / 1000}"
+        }
+        println(s"JOURNAL warm phase=$phase " + stats.mkString(" "))
+      }
+      reportLatency("register", durations.map(_._1))
+      reportLatency("publish", durations.map(_._2))
+      reportLatency("ack", durations.map(_._3))
+      println(s"JOURNAL warm operations=${durations.size} concurrency=16 completed_per_second=${durations.size / seconds}")
     } finally workers.shutdownNow()
   }
 }

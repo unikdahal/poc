@@ -46,11 +46,11 @@ private[ha] object NativeFrames {
       reducers: Int, ctx: TaskContext, captureBytes: Int, direct: Boolean) extends CelebornMapOutputPusher {
     private val capture = new MapCapture(captureBytes)
     private var live = !direct
-    private var held: org.apache.celeborn.client.ShuffleClient = _
-    private def client: org.apache.celeborn.client.ShuffleClient = {
-      if (held == null) held = remote.taskClient(ctx)
-      held
-    }
+    // The client starts its RPC dispatchers with the creating thread's
+    // class loader. Attached Comet workers do not inherit Spark's loader.
+    // Acquire on the task thread even if this map may never need to spill.
+    private val client = remote.taskClient(ctx)
+    private val loader = Thread.currentThread().getContextClassLoader
     private val crypto = remote.key.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
@@ -70,6 +70,14 @@ private[ha] object NativeFrames {
       push(part, ByteBuffer.wrap(bytes, 0, size))
 
     private def push(part: Int, block: ByteBuffer): Unit = synchronized {
+      val thread = Thread.currentThread()
+      val original = thread.getContextClassLoader
+      if (original ne loader) thread.setContextClassLoader(loader)
+      try pushFrame(part, block)
+      finally if (original ne loader) thread.setContextClassLoader(original)
+    }
+
+    private def pushFrame(part: Int, block: ByteBuffer): Unit = {
       require(!closed.get && !committed && !ctx.isInterrupted() && part >= 0 && part < reducers)
       val length = block.remaining()
       require(length >= 20 && length <= maxFrameBytes())
@@ -89,11 +97,10 @@ private[ha] object NativeFrames {
         }
         if (!staged) {
           live = true
-          val destination = client
           val release = new Runnable { def run(): Unit = { bytes.release(); () } }
           // pushRawData owns release on every path including exception, zero and retry.
           handedOff = true
-          require(destination.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
+          require(client.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
             "Celeborn rejected a native frame")
         }
       } finally if (!handedOff) bytes.release()
@@ -107,7 +114,7 @@ private[ha] object NativeFrames {
       sizes
     }
     override def abort(): Unit = synchronized {
-      if (closed.compareAndSet(false, true) && held != null) held.cleanup(id, map, attempt)
+      if (closed.compareAndSet(false, true) && live) client.cleanup(id, map, attempt)
     }
     def receipt: Receipt = synchronized {
       require(committed)

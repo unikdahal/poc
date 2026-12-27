@@ -254,6 +254,61 @@ def retained(master):
     assert 'spark_ha_maps_reused_total{run="retained"} 8' in metrics
 
 
+def direct_archive(master):
+    assert {"--ranges-only", "--s3", "--authenticated"} <= set(sys.argv)
+    import boto3
+    endpoint = "http://127.0.0.1:" + os.environ["HA_S3_TEST_PORT"]
+    objects = boto3.client("s3", endpoint_url=endpoint)
+
+    def packs():
+        response = objects.list_objects_v2(Bucket="ha-test", Prefix="recovery/")
+        return {o["Key"]: o["ETag"] for o in response.get("Contents", []) if o["Key"].endswith(".pack")}
+
+    def launch(name, budget):
+        cmd = job(master, name, cluster=True)
+        config = Path(cmd[-1])
+        config.write_text(config.read_text().replace("rangeMaps=2", "rangeMaps=0") +
+                          "spark.ha.directArchive=true\nspark.speculation=true\n" +
+                          f"spark.ha.inlineArchiveBytes={budget}\n")
+        return cmd, start(name + ".log", cmd)
+
+    # The cap gives each task just 16 bytes. Every nonempty native packet
+    # must go through a remote authenticated client and a real worker.
+    assert not packs()
+    _, overflow = launch("overflow", "128")
+    output = "".join(lines(overflow, "overflow.log"))
+    assert overflow.returncode == 0 and "Registered executor" in output
+    assert "spill=true" in output and "inline=false" in output and "HA INLINE_READ" not in output
+    assert "client authenticated for ha" in output and len(packs()) == 1
+    verify(output, 1)
+    print("Authenticated direct archive overflow passed", flush=True)
+
+    # Kill every process in the Spark job immediately after the direct
+    # seal. Delete the worker data and make source recomputation impossible.
+    cmd, active = launch("direct", "512k")
+    for line in lines(active, "direct.log"):
+        if line.startswith("HA SEALED"):
+            stop_group(active)
+            break
+    first = (WORK / "direct.log").read_text()
+    assert "Registered executor" in first and "format=comet-ipc" in first
+    assert "spill=false" in first and "inline=true" in first and "HA SEALED" in first
+    committed = packs()
+    assert len(committed) == 2
+    for service in SHUFFLE_SERVICES:
+        stop_group(service)
+    shutil.rmtree(WORK / "disk")
+    hide_input("direct")
+    replacement = start("direct-replacement.log", cmd)
+    result = "".join(lines(replacement, "direct-replacement.log"))
+    assert replacement.returncode == 0 and result.count("HA HIT") == 1
+    assert "source=archive format=comet-ipc" in result and "HA PRODUCE" not in result
+    assert "HA INLINE_READ" not in result and "HA CHECKPOINT" not in result
+    assert committed == packs()
+    verify(result, 2)
+    print("Direct archive recovery from S3 passed without workers, original data or driver cache", flush=True)
+
+
 def partial_and_full(master):
     cmd = job(master, "ranges", cluster=True)
     if "--hybrid" in sys.argv:
@@ -424,7 +479,9 @@ if __name__ == "__main__":
             database_outage(endpoint)
         if "--ranges-only" not in sys.argv and "--outage-only" not in sys.argv:
             retained(endpoint)
-        if "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
+        if "--direct" in sys.argv:
+            direct_archive(endpoint)
+        elif "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
             if "--ranges-only" not in sys.argv:
                 join(endpoint)
                 corruption(endpoint)

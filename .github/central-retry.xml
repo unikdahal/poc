@@ -1,0 +1,26 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+  <!-- Preserve the Central repository ID so Maven can reuse the verified
+       local artifacts, including their parent POMs, across resolution attempts. -->
+  <profiles>
+    <profile>
+      <id>central-retry</id>
+      <repositories>
+        <repository>
+          <id>central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <releases><checksumPolicy>fail</checksumPolicy></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <releases><checksumPolicy>fail</checksumPolicy></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles><activeProfile>central-retry</activeProfile></activeProfiles>
+</settings>

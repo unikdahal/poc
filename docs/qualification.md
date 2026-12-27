@@ -71,6 +71,16 @@ A separate warm phase completed 1,024 register, publish and ACK cycles at 1,706 
 
 The [test](../src/test/scala/org/apache/spark/sql/ha/PostgresJournalIT.scala) also dropped PostgreSQL replies **after** the server emitted COMMIT for publication and acknowledgement. Repeating earlier ACKs preserved the cursor. Thirty-two concurrent cancellation and publication races ended in one complete result or a cancellation without a visible manifest. The same run checked concurrent duplicate range seals and stale-owner rejection. Repeat with production-size payloads and synchronous replicas before setting capacity.
 
+## Delivery storage and dependency review
+
+The [S3A drill at 555d543](https://github.com/unikdahal/poc/actions/runs/52040567386/job/160908186889) published three pages in one Arrow pack. Three independent reads recorded three metadata requests and three stream opens. Reading the same bytes through the Flight delivery cursor recorded one metadata request and one stream open. The test compared every page, rejected a stale offset after acknowledgement and stopped a resumed reader after one page. These are Hadoop client counters on a loopback service. Actual HTTP requests can include retries.
+
+The following review covers specific project advisories and runtime assumptions. Production admission still requires a current inventory and scan of transitive libraries, shaded dependencies, native libraries, wheels and container images.
+
+* The [pgJDBC security record](https://jdbc.postgresql.org/security/) includes 42.7.13 in affected releases for authentication policy and short stream handling. `799c7ad` pins [42.7.15](https://jdbc.postgresql.org/changelogs/2026-11-23-42.7.15-release/) including the later JDBC escape parsing fix. This is dependency hardening. The review did not establish exposure of these journal statements.
+* The [Apache Arrow advisory list](https://security.apache.org/projects/arrow/) covers C++ IPC file prefetch and Parquet KMS handling in older distributions. The delivery helper uses Flight streams. It does not open IPC files or configure Parquet decryption. `e4388ce` pins PyArrow 26.0.0 for the packaged Python client and preserves 19.0.1 only as a separate CI compatibility check. The Python lock covers CPython 3.12 on x86-64 Linux. It does not change Spark's JVM Arrow version.
+* [Spark's security model](https://spark.apache.org/security.html) does not isolate untrusted users inside a shared driver. Operation capabilities protect the gateway's supported API. Separate engine identities, namespaces and data permissions remain necessary where tenants are mutually untrusted.
+
 ## Implementation and remaining acceptance gates
 
 Commit references are on `spark-driver-ha-3.5.8`. Each production gate below remains open until it is verified in the intended environment.

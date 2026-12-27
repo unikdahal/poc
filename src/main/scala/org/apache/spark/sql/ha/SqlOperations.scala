@@ -227,6 +227,12 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
               }
             }
           }, leaseMs / 4, leaseMs / 4, TimeUnit.MILLISECONDS)
+          // The shared engine keeps its production Comet shuffle policy for
+          // unscoped statements. Only this private session needs Spark exchanges
+          // for Protect to replace before the native Comet writer runs.
+          if (conf.getBoolean("spark.comet.enabled", false) ||
+              session.conf.getOption("spark.comet.shuffle.enabled").isDefined)
+            session.conf.set("spark.comet.shuffle.enabled", false)
           if (required) {
             session.conf.set("spark.sql.autoBroadcastJoinThreshold", -1L)
             session.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", -1L)

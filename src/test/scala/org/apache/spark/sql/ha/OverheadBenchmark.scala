@@ -13,11 +13,13 @@ import org.apache.spark.sql.SparkSession
 object OverheadBenchmark {
   def main(args: Array[String]): Unit = {
     val Array(mode, master, directory, count, warmups, repeats) = args
-    val stock = mode == "stock" || mode.endsWith("-tuned")
+    val ordinary = mode == "ordinary"
+    val stock = mode == "stock" || mode.endsWith("-tuned") || ordinary
+    val shared = mode == "concurrent"
     val rows = count.toLong
     val spill = mode == "direct-spill"
     val direct = mode == "direct" || spill
-    val extensions = (if (stock) "" else classOf[HAExtensions].getName + ",") +
+    val extensions = (if (stock && !ordinary) "" else classOf[HAExtensions].getName + ",") +
       "org.apache.comet.CometSparkSessionExtensions"
     val conf = new SparkConf(false).setMaster("local[2]").setAppName("ha-benchmark-" + mode)
       .set("spark.sql.extensions", extensions)
@@ -25,16 +27,16 @@ object OverheadBenchmark {
       .set("spark.shuffle.manager", "org.apache.spark.sql.comet.execution.shuffle.CometCelebornShuffleManager")
       .set("spark.celeborn.master.endpoints", "127.0.0.1:" + master)
       .set("spark.celeborn.client.shuffle.compression.codec", "NONE")
-      .set("spark.celeborn.client.application.unregister.enabled", stock.toString)
+      .set("spark.celeborn.client.application.unregister.enabled", (stock || shared).toString)
       .set("spark.comet.enabled", "true").set("spark.comet.exec.enabled", "true")
       .set("spark.comet.nativeLoadRequired", "true")
-      .set("spark.comet.shuffle.mode", "native").set("spark.comet.shuffle.enabled", stock.toString)
+      .set("spark.comet.shuffle.mode", "native").set("spark.comet.shuffle.enabled", (stock || shared).toString)
       .set("spark.memory.offHeap.enabled", "true").set("spark.memory.offHeap.size", "512m")
       .set("spark.sql.shuffle.partitions", "8").set("spark.sql.files.maxPartitionBytes", "4194304")
       .set("spark.sql.adaptive.localShuffleReader.enabled", "false").set("spark.ui.enabled", "false")
       .set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", "false")
       .set("spark.sql.warehouse.dir", directory + "/warehouse")
-    if (mode.endsWith("-tuned"))
+    if (mode.endsWith("-tuned") || ordinary || shared)
       conf.set("spark.celeborn.client.push.limit.inFlight.sleepInterval", "1ms")
     if (direct) conf.set("spark.ha.directArchive", "true")
     if (spill) conf.set("spark.ha.inlineArchiveBytes", "8k")
@@ -67,6 +69,8 @@ object OverheadBenchmark {
         val out = RecoveryMetrics.timed("collect")(df.collect())
         val tree = df.queryExecution.executedPlan.treeString
         require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
+        require(!tree.contains("ProtectedExchange") && RecoveryMetrics.journalCalls.sum() == calls &&
+          RecoveryMetrics.producedMaps.sum() == produced && RecoveryMetrics.archivedBytes.sum() == stored)
         out
       } else {
         val db = new RunStore(url, UUID.randomUUID().toString, creds)
@@ -131,20 +135,34 @@ object OverheadBenchmark {
           "benchmark", Map("shuffleStorage" -> "hybrid", "rangeMaps" -> "2",
             "input.bench" -> path, "requireProtection" -> "true"))
         val handle = UUID.randomUUID()
-        val pool = Executors.newFixedThreadPool(2)
-        val barrier = new CyclicBarrier(2)
-        try { (0 to 1).map { i =>
-          pool.submit(new Callable[Unit] {
-            def call(): Unit = {
-              val id = OperationId("tenant" + i, "alice", handle)
-              barrier.await(30, TimeUnit.SECONDS)
-              val result = ops.execute(id, sql.replace("sum(id)", s"sum(id) + $i AS s") + " ORDER BY k DESC")
-              val records = result.pages.indices.flatMap(index => ops.rows(id, index))
-              require(records.map(_.getLong(0)) == (4095L to 0L by -1L))
-              require(records.map(_.getLong(1)).sum == rows * (rows - 1) / 2 + 4096 * i)
-            }
-          })
-        }.foreach(_.get(180, TimeUnit.SECONDS)) } finally pool.shutdownNow()
+        val pool = Executors.newFixedThreadPool(3)
+        val barrier = new CyclicBarrier(3)
+        val unscoped = pool.submit(new Callable[Unit] {
+          def call(): Unit = {
+            barrier.await(30, TimeUnit.SECONDS)
+            val data = spark.sql(sql)
+            val result = data.collect()
+            val tree = data.queryExecution.executedPlan.treeString
+            require(tree.contains("CometNativeShuffle") && !tree.contains("ProtectedExchange"), tree)
+            require(result.length == 4096 && result.map(_.getLong(1)).sum == rows * (rows - 1) / 2)
+          }
+        })
+        try {
+          (0 to 1).map { i =>
+            pool.submit(new Callable[Unit] {
+              def call(): Unit = {
+                val id = OperationId("tenant" + i, "alice", handle)
+                barrier.await(30, TimeUnit.SECONDS)
+                val result = ops.execute(id, sql.replace("sum(id)", s"sum(id) + $i AS s") + " ORDER BY k DESC")
+                val records = result.pages.indices.flatMap(index => ops.rows(id, index))
+                require(records.map(_.getLong(0)) == (4095L to 0L by -1L))
+                require(records.map(_.getLong(1)).sum == rows * (rows - 1) / 2 + 4096 * i)
+              }
+            })
+          }.foreach(_.get(180, TimeUnit.SECONDS))
+          unscoped.get(180, TimeUnit.SECONDS)
+          require(spark.conf.get("spark.comet.shuffle.enabled") == "true")
+        } finally pool.shutdownNow()
         val broadcast = OperationId("tenant0", "alice", UUID.randomUUID())
         val result = ops.execute(broadcast,
           "SELECT /*+ BROADCAST(b) */ count(*) AS n FROM bench a " +

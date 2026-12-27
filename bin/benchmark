@@ -40,7 +40,7 @@ try:
     if not args.concurrent:
         modes.append("stock-tuned")
     if args.reference:
-        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned"]
+        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned", "ordinary"]
         if args.rows >= 100000:
             modes.append("direct-spill")
     statistics_by_mode = {}
@@ -83,7 +83,7 @@ try:
             print((work / name).read_text()[-5000:])
             raise RuntimeError(f"{mode} failed. See {work / name}")
         log = (work / name).read_text()
-        if mode not in ("stock", "stock-tuned", "reference-tuned"):
+        if mode not in ("stock", "stock-tuned", "reference-tuned", "ordinary"):
             assert "format=comet-ipc" in log
         if mode == "direct-spill":
             assert "DIRECT SPILL PASSED" in log and "spill=true" in log and "inline=false" in log
@@ -101,7 +101,7 @@ try:
                if line.startswith("BENCH ")][args.warmups:]
         peak = re.search(r"PEAK VmHWM:\s+(\d+)", log)
         retry = [line.split() for line in log.splitlines() if line.startswith("RETRY ")]
-        if mode not in ("stock", "stock-tuned", "reference-tuned") and args.repeats >= 5:
+        if mode not in ("stock", "stock-tuned", "reference-tuned", "ordinary") and args.repeats >= 5:
             assert len(retry) == 5 and all(int(v[4]) == int(v[5]) > 0 for v in retry)
             recovery = statistics.median(float(v[2]) for v in retry)
             setup = statistics.median(float(v[3]) for v in retry)
@@ -145,7 +145,7 @@ try:
         for reference, control in statistics_by_mode.items():
             if reference != "stock" and not reference.endswith("-tuned"):
                 continue
-            for mode in ("celeborn", "archive", "hybrid", "direct"):
+            for mode in ("celeborn", "archive", "hybrid", "direct", "ordinary"):
                 if mode not in statistics_by_mode:
                     continue
                 changes = {k: 100.0 * (statistics_by_mode[mode][k] / control[k] - 1.0)

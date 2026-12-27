@@ -208,6 +208,7 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
   // Only the fenced database allocator assigns IDs inside a shared run namespace.
   val app = if (retained) run else s"${run}t$term"
   private var manager: Option[LifecycleManager] = None
+  private var spill: Option[ArchiveSpill] = None
 
   private var closed = false
   private def endpoint(lm: LifecycleManager): Endpoint = {
@@ -224,6 +225,15 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
     endpoint(manager.get)
   }
 
+  def deferred(): (Endpoint, Option[SpillTicket]) = synchronized {
+    require(!closed && !retained)
+    if (manager.isDefined) reader() -> None
+    else {
+      if (spill.isEmpty) spill = Some(new ArchiveSpill(() => writer()))
+      reader() -> spill.map(_.handle)
+    }
+  }
+
   def reader(): Endpoint = synchronized {
     require(!closed, "Closed shuffle manager")
     // All ranges may have been sealed by the prior term. A retained-only read
@@ -234,6 +244,13 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
 
   def close(): Unit = synchronized {
     closed = true
+    try spill.foreach(_.close()) finally {
+      spill = None
+      closeManager()
+    }
+  }
+
+  private def closeManager(): Unit = {
     manager.foreach { lm =>
       try Endpoint.release(endpoint(lm))
       finally { manager = None; lm.stop() }

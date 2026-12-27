@@ -83,7 +83,9 @@ object OverheadBenchmark {
               RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
                 Map("shuffleStorage" -> (if (direct) "archive" else mode)), directory, required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
-                if (publish) db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
+                if (publish) RecoveryMetrics.timed("publish") {
+                  db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
+                }
                 else db.retry(owner, "benchmark_before_publication")
                 out
               }

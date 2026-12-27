@@ -292,7 +292,7 @@ def direct_archive(master):
             break
     first = (WORK / "direct.log").read_text()
     assert "Registered executor" in first and "format=comet-ipc" in first
-    assert "spill=false" in first and "inline=true" in first and "HA SEALED" in first
+    assert "spill=false manager=false" in first and "inline=true" in first and "HA SEALED" in first
     committed = packs()
     assert len(committed) == 2
     for service in SHUFFLE_SERVICES:

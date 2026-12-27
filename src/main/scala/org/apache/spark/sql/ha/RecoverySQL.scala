@@ -77,8 +77,11 @@ object RecoverySQL {
       s"$checkpointRoot/${shuffle.run}", required)
     QueryScopes.within(spark, recovery) {
       try {
-        val plan = data.queryExecution.executedPlan
-        recovery.pinRoots(plan, required)
+        val plan = RecoveryMetrics.timed("physical") {
+          val executed = data.queryExecution.executedPlan
+          recovery.pinRoots(executed, required)
+          executed
+        }
         if (options.get("mode").contains("local")) println(s"HA PLAN step=$step\n${plan.treeString}")
         SQLExecution.withNewExecutionId(data.queryExecution, Some(s"ha-$step")) {
           // Internal readers consume this exact QueryExecution via toRdd or collect.

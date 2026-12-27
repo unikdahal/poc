@@ -30,9 +30,9 @@ private[ha] object NativeFrames {
       maps, reducers, heapRelease) > 0, "Celeborn rejected a deferred frame")
 
   def write(writer: RecoveryWriter, planId: Int, captureBytes: Int, direct: Boolean,
-      remote: Endpoint, id: Int, first: Int, maps: Int,
+      remote: Endpoint, ticket: Option[SpillTicket], id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
-    val pusher = new Pusher(remote, id, first, maps, reducers, ctx, captureBytes, direct)
+    val pusher = new Pusher(remote, ticket, id, first, maps, reducers, ctx, captureBytes, direct)
     try {
       writer.write(ctx, input, planId, pusher)
       pusher.receipt
@@ -42,15 +42,24 @@ private[ha] object NativeFrames {
   /** Comet invokes this callback from native worker threads. Never consult Spark's
     * task thread-local state here. A complete block is signed, encrypted and handed
     * to the client before releasing the borrowed native frame. */
-  private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
+  private final class Pusher(remote: Endpoint, ticket: Option[SpillTicket], id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, captureBytes: Int, direct: Boolean) extends CelebornMapOutputPusher {
     private val capture = new MapCapture(captureBytes)
     private var live = !direct
     // The client starts its RPC dispatchers with the creating thread's
     // class loader. Attached Comet workers do not inherit Spark's loader.
-    // Acquire on the task thread even if this map may never need to spill.
-    private val client = remote.taskClient(ctx)
+    // Normal maps acquire on the task thread. A direct overflow runs under
+    // this same loader inside push(), with the explicit Spark task context.
     private val loader = Thread.currentThread().getContextClassLoader
+    private var held = if (direct) null else remote.taskClient(ctx)
+    private def client: org.apache.celeborn.client.ShuffleClient = {
+      if (held == null) {
+        require(direct && !ctx.isInterrupted())
+        val endpoint = ticket.fold(remote)(_.resolve(remote))
+        held = endpoint.taskClient(ctx)
+      }
+      held
+    }
     private val crypto = remote.key.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
@@ -97,10 +106,11 @@ private[ha] object NativeFrames {
         }
         if (!staged) {
           live = true
+          val destination = client
           val release = new Runnable { def run(): Unit = { bytes.release(); () } }
           // pushRawData owns release on every path including exception, zero and retry.
           handedOff = true
-          require(client.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
+          require(destination.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
             "Celeborn rejected a native frame")
         }
       } finally if (!handedOff) bytes.release()
@@ -114,7 +124,7 @@ private[ha] object NativeFrames {
       sizes
     }
     override def abort(): Unit = synchronized {
-      if (closed.compareAndSet(false, true) && live) client.cleanup(id, map, attempt)
+      if (closed.compareAndSet(false, true) && held != null) held.cleanup(id, map, attempt)
     }
     def receipt: Receipt = synchronized {
       require(committed)

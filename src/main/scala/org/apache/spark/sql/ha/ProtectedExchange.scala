@@ -266,11 +266,13 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
           hit
         case None =>
-          val remote = RecoveryMetrics.timed("manager")(shuffle.writer())
           val count = spec.count(first)
           val perMap = InlineArchive.perMap(captureLimit, maxResult, count, spec.reducers, spec.starts.size)
           val direct = allowDirect && perMap > 0
-          val (committed, inline) = pipeline.produce {
+          val (remote, ticket) = RecoveryMetrics.timed("manager") {
+            if (direct) shuffle.deferred() else (shuffle.writer(), Option.empty[SpillTicket])
+          }
+          val (committed, inline, sourceEndpoint) = pipeline.produce {
             val id = if (first == 0) reserved.getOrElse(store.allocate(owner)) else store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
             // For direct archives the first overflow registers the shuffle
@@ -288,7 +290,8 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 val planId = input.context.newShuffleId()
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                    NativeFrames.write(writer, planId, perMap, direct, remote, id, first, count, reducers, ctx, blocks),
+                    NativeFrames.write(writer, planId, perMap, direct, remote, ticket, id, first,
+                      count, reducers, ctx, blocks),
                   first until (first + count), receipts.accept _)
               } else {
                 rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
@@ -297,21 +300,22 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                   first until (first + count), receipts.accept _)
               }
             }
+            val active = if (ticket.isDefined && receipts.inline.isEmpty) shuffle.writer() else remote
             val committed = RecoveryMetrics.timed("commit") {
-              receipts.commit(remote, id, first)
+              receipts.commit(active, id, first)
             }
-            committed -> receipts.inline
+            (committed, receipts.inline, active)
           }
           val id = committed.shuffle
           val fields = if (native) NativeFrames.Block else attrs.size
           val seal = if (shuffle.retained) committed
             else pipeline.archive {
               RecoveryMetrics.timed("checkpoint") {
-                Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes, inline)
+                Archive.persist(rdd.context, sourceEndpoint, base, committed, fields, policy.packBytes, inline)
               }
             }
           val published = if (shuffle.retained || policy.hybrid) seal else seal.durable
-          if (direct) println(s"HA DIRECT shuffle=$id spill=${inline.isEmpty}")
+          if (direct) println(s"HA DIRECT shuffle=$id spill=${inline.isEmpty} manager=${shuffle.reader().port > 0}")
           if (seal.locations.isEmpty) published.validate(layout.numPartitions)
           val data = Codec.encode(published)
           val item = s"seal/$key/$first"
@@ -454,7 +458,7 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
       // A parent has the same computation whether its input has already been sealed,
       // is still a Spark exchange, or was re-planned as an adaptive query stage.
       val keys = new java.util.IdentityHashMap[ShuffleExchangeExec, String]()
-      def keyFor(e: ShuffleExchangeExec): String = Option(keys.get(e)).getOrElse {
+      def keyFor(e: ShuffleExchangeExec): String = Option(keys.get(e)).getOrElse(RecoveryMetrics.timed("fingerprint") {
         val child = e.child.transformDown {
           case nested: ShuffleExchangeExec if eligible(nested) && recovery.worthwhile(nested) =>
             RetainedInput(keyFor(nested), nested.output)
@@ -477,7 +481,7 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
         val key = Digest(Codec.encode((recovery.step, tree, columns, expressions, sources)))
         keys.put(e, key)
         key
-      }
+      })
 
       // A hint may force a broadcast despite the required-coverage thresholds.
       // Materialize its build input before collecting the broadcast. Rebuild the

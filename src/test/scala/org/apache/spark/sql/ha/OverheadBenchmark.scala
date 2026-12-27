@@ -15,11 +15,12 @@ object OverheadBenchmark {
     val Array(mode, master, directory, count, warmups, repeats) = args
     val ordinary = mode == "ordinary"
     val stock = mode == "stock" || mode.endsWith("-tuned") || ordinary
-    val shared = mode == "concurrent"
+    val paired = mode == "paired"
+    val shared = mode == "concurrent" || paired
     val rows = count.toLong
     val inlineRead = mode.endsWith("-inline")
     val spill = mode == "direct-spill"
-    val direct = mode == "direct" || spill
+    val direct = mode == "direct" || spill || paired
     val extensions = (if (stock && !ordinary) "" else classOf[HAExtensions].getName + ",") +
       "org.apache.comet.CometSparkSessionExtensions"
     val conf = new SparkConf(false).setMaster("local[2]").setAppName("ha-benchmark-" + mode)
@@ -56,7 +57,8 @@ object OverheadBenchmark {
     val sql = "SELECT k, sum(id), count(*) FROM bench" + filter + " GROUP BY k"
     val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
       .asInstanceOf[com.sun.management.OperatingSystemMXBean]
-    def measured(restore: Boolean = false): Unit = {
+    val protectedSession = if (paired) spark.newSession() else spark
+    def measured(restore: Boolean = false, control: Boolean = stock): Unit = {
       val before = RecoveryMetrics.nanos
       val calls = RecoveryMetrics.journalCalls.sum()
       val produced = RecoveryMetrics.producedMaps.sum()
@@ -66,7 +68,7 @@ object OverheadBenchmark {
       var setup = 0.0
       var maps = 0L
       var reused = 0L
-      val result = if (stock) {
+      val result = if (control) {
         val df = RecoveryMetrics.timed("planning")(spark.sql(sql))
         val out = RecoveryMetrics.timed("collect")(df.collect())
         val tree = df.queryExecution.executedPlan.treeString
@@ -82,7 +84,7 @@ object OverheadBenchmark {
             val remote = new DriverShuffle(db.applicationId, owner.term, conf, key, mode == "celeborn")
             try {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
-              RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
+              RecoverySQL.execute(protectedSession, sql, "result", Set("bench"), remote, db, owner,
                 Map("shuffleStorage" -> (if (direct) "archive" else mode.stripSuffix("-inline"))), directory, required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
                 if (publish) RecoveryMetrics.timed("publish") {
@@ -114,7 +116,7 @@ object OverheadBenchmark {
       if (!restore) {
         val phases = RecoveryMetrics.nanos.map { case (k, v) => k -> ((v - before(k)) / 1e6) }
         println("PHASES " + Codec.encode(phases + ("transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
-        if (!stock) {
+        if (!control) {
           require(RecoveryMetrics.producedMaps.sum() > produced, "Fresh query did not produce protected maps")
           require((RecoveryMetrics.archivedBytes.sum() > stored) == (mode != "celeborn"))
         }
@@ -128,13 +130,27 @@ object OverheadBenchmark {
           row.getLong(1) == n * k + n * (n - 1) / 2 * 4096 + last * (rows - 1))
       }
       if (restore) println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
-      else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
+      else if (paired) {
+        val label = if (control) "off" else "direct"
+        println(f"PAIR $label $elapsed%.3f $cpuMillis%.3f")
+      } else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
     }
     try {
       if (!Files.exists(Paths.get(path))) spark.range(0, rows, 1, 8)
         .selectExpr("id", "id % 4096 AS k").write.parquet(path)
       spark.read.parquet(path).createOrReplaceTempView("bench")
-      if (mode == "concurrent") {
+      if (paired) {
+        // Compare two pre-bound sessions on one already running engine.
+        // Alternate order to limit drift and exercise cross-query isolation.
+        protectedSession.conf.set("spark.comet.shuffle.enabled", false)
+        protectedSession.read.parquet(path).createOrReplaceTempView("bench")
+        for (n <- 0 until warmups.toInt + repeats.toInt) {
+          measured(control = n % 2 == 0)
+          measured(control = n % 2 != 0)
+          require(spark.conf.get("spark.comet.shuffle.enabled") == "true")
+          require(QueryScopes.current(spark).isEmpty && QueryScopes.current(protectedSession).isEmpty)
+        }
+      } else if (mode == "concurrent") {
         val ops = new SqlOperations(spark, id => new RunStore(url, id, creds), key, directory,
           "benchmark", Map("shuffleStorage" -> "hybrid", "rangeMaps" -> "2",
             "input.bench" -> path, "requireProtection" -> "true"))

@@ -42,7 +42,7 @@ try:
         modes.append("stock-tuned")
     if args.reference:
         modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned", "ordinary"]
-        modes.extend(["archive-inline", "hybrid-inline"])
+        modes.extend(["archive-inline", "hybrid-inline", "paired"])
         if args.rows >= 100000:
             modes.append("direct-spill")
     statistics_by_mode = {}
@@ -98,6 +98,28 @@ try:
         log = (work / name).read_text()
         if mode not in ("stock", "stock-tuned", "reference-tuned", "ordinary"):
             assert "format=comet-ipc" in log
+        if mode == "paired":
+            count = args.warmups + args.repeats
+            results = [line.split()[1:] for line in log.splitlines() if line.startswith("PAIR ")]
+            expected = ["off", "direct", "direct", "off"] * ((count + 1) // 2)
+            assert [r[0] for r in results] == expected[:2 * count]
+            assert log.count("HA SEALED ") == count and "HA HIT " not in log
+            if args.max_overhead_percent is not None and args.rows == 1000000:
+                assert log.count("spill=false manager=false") == count
+                assert log.count("HA INLINE_READ ") >= count
+            summary = {}
+            for variant in ("off", "direct"):
+                samples = [float(t) for label, t, _ in results if label == variant][args.warmups:]
+                cpu = [float(t) for label, _, t in results if label == variant][args.warmups:]
+                assert len(samples) == args.repeats and min(samples) > 0
+                summary[variant] = {"median": statistics.median(samples), "mean": statistics.mean(samples),
+                                    "p95": sorted(samples)[math.ceil(len(samples) * .95) - 1], "max": max(samples)}
+                print("PAIRED", json.dumps(dict(mode=variant, sample_ms=samples,
+                      cpu_median_ms=statistics.median(cpu), **summary[variant])), flush=True)
+            overhead = {k: round(100 * (summary["direct"][k] / v - 1), 2)
+                        for k, v in summary["off"].items()}
+            print("PAIRED_OVERHEAD_PERCENT", json.dumps(overhead), flush=True)
+            continue
         if mode == "direct-spill":
             assert "DIRECT SPILL PASSED" in log and "spill=true" in log and "inline=false" in log
             assert re.search(r"HA SPILL maps=\d+ pending=[1-9]\d* nonempty=[1-9]\d*", log)

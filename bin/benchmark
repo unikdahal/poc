@@ -18,10 +18,18 @@ parser.add_argument("--postgres", action="store_true")
 parser.add_argument("--concurrent", action="store_true", help="also test two simultaneous hybrid queries")
 parser.add_argument("--planner-only", action="store_true", help="verify AQE skew and dynamic partition pruning")
 parser.add_argument("--reference", type=Path, help="Original client.jar and dist for same-run stock comparison")
+parser.add_argument("--max-overhead-percent", type=float,
+                    help="Fail if any protected mean, median, p95 or max exceeds the original stock budget")
 parser.add_argument("--keep", action="store_true")
 args = parser.parse_args()
 if args.rows < 4096 or args.warmups < 0 or args.repeats < 1:
     parser.error("Expected rows >= 4096, warmups >= 0, repeats >= 1")
+if args.max_overhead_percent is not None:
+    if not math.isfinite(args.max_overhead_percent) or args.max_overhead_percent < 0:
+        parser.error("Expected a non-negative finite overhead limit")
+    if (not args.reference or args.concurrent or args.planner_only or not args.postgres
+            or args.warmups < 3 or args.repeats < 20):
+        parser.error("The performance gate requires --reference, --postgres, >=3 warmups and >=20 trials")
 lab = runpy.run_path(str(Path(__file__).resolve().with_name("integration-test")))
 work = lab["WORK"]
 print("Logs in", work, flush=True)
@@ -33,7 +41,7 @@ try:
         modes.append("stock-tuned")
     if args.reference:
         modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "stock-tuned"]
-    medians = {}
+    statistics_by_mode = {}
     if args.planner_only:
         modes = []
         process = lab["start"]("planner.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
@@ -115,17 +123,28 @@ try:
                 "stored_bytes_all_trials": sum(int(v[0]) for v in counters),
                 "qps_serial": 1000.0 / statistics.mean(samples)}
         print("PERFORMANCE", json.dumps(cost), flush=True)
-        medians[mode] = median
+        statistics_by_mode[mode] = {"median": median, "mean": statistics.mean(samples),
+                                    "p95": latency["95"], "max": values[-1]}
         if mode == "stock":
             baseline = median
         print(f"{mode} median_ms={median:.3f} overhead={median / baseline - 1:+.1%} samples_ms={samples}",
               flush=True)
-    if "stock-tuned" in medians:
-        for reference in (k for k in medians if k == "stock" or k.endswith("-tuned")):
+    if "stock-tuned" in statistics_by_mode:
+        target = args.max_overhead_percent if args.max_overhead_percent is not None else 10.0
+        violations = []
+        for reference, control in statistics_by_mode.items():
+            if reference != "stock" and not reference.endswith("-tuned"):
+                continue
             for mode in ("celeborn", "archive", "hybrid"):
-                diff = medians[mode] / medians[reference] - 1.0
-                print(f"BUDGET {reference} {mode} overhead={diff:+.2%} target=10% "
-                      f"met={diff <= 0.10}", flush=True)
+                changes = {k: 100.0 * (statistics_by_mode[mode][k] / control[k] - 1.0)
+                           for k in control}
+                over = [k for k, pct in changes.items() if pct > target]
+                display = " ".join(f"{k}={pct:+.2f}%" for k, pct in changes.items())
+                print(f"BUDGET {reference} {mode} {display} target={target:g}% met={not over}", flush=True)
+                if reference == "stock":
+                    violations.extend(mode + "/" + k for k in over)
+        if args.max_overhead_percent is not None and violations:
+            raise SystemExit("Original stock overhead budget exceeded for " + ", ".join(violations))
 finally:
     for process in reversed(lab["CHILDREN"]):
         if process.poll() is None:

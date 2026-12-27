@@ -219,7 +219,7 @@ jobs:
       - if: matrix.suite == 'benchmark'
         run: |
           (cd reference && sha256sum --quiet -c SHA256SUMS)
-          bin/benchmark --reference reference --postgres --rows 1000000 --warmups 3 --repeats 20
+          bin/benchmark --reference reference --postgres --rows 1000000 --warmups 5 --repeats 40 --max-overhead-percent 10
       - if: matrix.suite == 'concurrent'
         run: bin/benchmark --postgres --rows 100000 --warmups 0 --repeats 1 --concurrent
       - if: matrix.suite == 'polaris'

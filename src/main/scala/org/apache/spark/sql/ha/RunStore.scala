@@ -491,8 +491,32 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
-  def publish(owner: Owner, step: String, output: String, last: Boolean): Unit = owned(owner) { db =>
-    publish(db, owner, step, output, last)
+  def publish(owner: Owner, step: String, output: String, last: Boolean): Unit = {
+    val item = s"output/$step"
+    if (!postgres) owned(owner)(db => publish(db, owner, step, output, last))
+    else if (!last) record(owner, item, output)
+    else {
+      val packed = RunStore.pack(output)
+      val digest = Digest(output)
+      transaction { db =>
+        val (live, inserted, done) = one(db, fence("update") + s""",
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
+          finished as (update ha_attempts a set ended=$clockMs,reason='succeeded' from live
+            where a.run_id=live.run_id and a.term=live.term and a.ended=0 returning a.run_id),
+          published as (update ha_runs r set state='SUCCEEDED',owner='',deadline=0 from finished
+            where r.run_id=finished.run_id returning r.run_id)
+          select exists(select 1 from live),exists(select 1 from saved),exists(select 1 from published)""",
+          id, owner.term, owner.token, item, packed, digest) { r =>
+          (r.getBoolean(1), r.getBoolean(2), r.getBoolean(3))
+        }.get
+        if (!live) throw new Fenced
+        require(done, "Missing or closed journal attempt")
+        // A collision may have waited for another commit. Check its full
+        // value in a fresh statement before committing either state change.
+        if (!inserted) require(get(db, item).contains(output), s"Conflicting value for $item")
+      }
+    }
   }
 
   private def publish(db: Connection, owner: Owner, step: String, output: String, last: Boolean): Unit = {

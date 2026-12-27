@@ -84,6 +84,12 @@ object PostgresJournalIT {
       require(Try(db.reserveLayout(owner, Digest("stale"), "stale")).failed.get.isInstanceOf[Fenced])
       require(db.read("layout/" + Digest("stale")).isEmpty)
       require(db.allocate(replacement) == 34)
+      db.publish(replacement, "done", "ok", last = false)
+      require(Try(db.publish(owner, "done", "ok", last = true)).failed.get.isInstanceOf[Fenced])
+      require(Try(db.publish(replacement, "done", "wrong", last = true)).failed.get
+        .isInstanceOf[IllegalArgumentException])
+      require(db.status.state == "RUNNING" && db.history.last.ended == 0)
+      require(db.read("output/done").contains("ok"))
       db.publish(replacement, "done", "ok", last = true)
       require(db.admit("same", 60000, 3).isEmpty)
       require(db.read("output/done").contains("ok"))

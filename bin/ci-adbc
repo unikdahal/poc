@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Each client version uses a disposable venv and a fresh process fixture.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "$1" in
+  adbc) test_command=bin/test-adbc ;;
+  routed) test_command=bin/test-routed-adbc ;;
+  *) exit 2 ;;
+esac
+case "$2" in
+  pinned) requirements=clients/requirements-linux-py312.txt ;;
+  compatibility) requirements=.github/adbc-compatibility.txt ;;
+  *) exit 2 ;;
+esac
+env_dir=$(mktemp -d "${RUNNER_TEMP:?}/flight.XXXXXXXX")
+trap 'rm -rf "$env_dir"' EXIT
+python3.12 -m venv "$env_dir"
+"$env_dir/bin/python" -m pip install --require-hashes --only-binary=:all: -r "$requirements"
+"$env_dir/bin/python" "$test_command"

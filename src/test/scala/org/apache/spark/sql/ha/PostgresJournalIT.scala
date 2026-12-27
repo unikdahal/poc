@@ -103,6 +103,9 @@ object PostgresJournalIT {
       // Retry on a fresh connection. Neither the operation nor its result can be replaced.
       require(op.admission("statement", 60000, 2, register).isEmpty)
       require(op.read("output/arrow").contains("immutable") && op.history.size == 1)
+      // No resultLocation call yet. The first fetch lease is part of publication.
+      require(Try(op.retireResult(scope, 0)).isFailure)
+      require(!op.due(scope, 0, 10).contains(op.id))
       require(Try(op.cursor(scope, Some(1))).isFailure)
       val acks = (1 to 16).map(_ => workers.submit(new Callable[Int] {
         override def call(): Int = op.cursor(scope, Some(0))

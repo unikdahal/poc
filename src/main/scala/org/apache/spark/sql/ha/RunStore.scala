@@ -508,11 +508,14 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     if (postgres) {
       // Do all compression before taking the owner lock. Every dependent write
       // consumes the preceding RETURNING row. A missing row rolls back the chain.
+      // Include the first reader lease with nonempty results. Immediate fetches
+      // still check domain, expiry and cursor but no longer have to write WAL.
       val packed = RunStore.pack(value)
       val digest = Digest(value)
       transaction { db =>
         val (live, published) = one(db, fence("update") + s""",
-          ready as (update ha_operations o set page_count=? from live
+          ready as (update ha_operations o set page_count=?,
+            reader_until=case when ? > 0 then $clockMs+125000 else 0 end from live
             where o.run_id=live.run_id and o.domain_hash=? and o.page_count=-1 and not o.expired
             returning o.run_id),
           saved as (insert into ha_artifacts (run_id,item,payload,digest)
@@ -522,7 +525,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
           published as (update ha_runs r set state='SUCCEEDED',owner='',deadline=0 from finished
             where r.run_id=finished.run_id returning r.run_id)
           select exists(select 1 from live),exists(select 1 from published)""",
-          id, owner.term, owner.token, pages, domain, packed, digest, owner.term)(
+          id, owner.term, owner.token, pages, pages, domain, packed, digest, owner.term)(
           r => r.getBoolean(1) -> r.getBoolean(2)).get
         if (!live) throw new Fenced
         require(published, "Operation is unavailable")

@@ -308,6 +308,9 @@ object CelebornIO {
       }
       while (!buffers.isEmpty) flush(buffers.keySet().iterator().next())
       authorize(context)
+      // A nonempty push waits for registration. Empty maps must explicitly
+      // cross the same barrier before MapperEnd, including on other executors.
+      if (sequence == 0) client.getPartitionLocation(shuffle, maps, reducers)
       client.mapperEnd(shuffle, map, attempt, maps, reducers)
       Receipt(map, attempt, totals)
     } finally client.cleanup(shuffle, map, attempt)

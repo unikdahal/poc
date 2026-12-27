@@ -126,7 +126,10 @@ private[ha] object NativeFrames {
     override def finish(): Array[Long] = synchronized {
       require(!closed.get && !committed && !ctx.isInterrupted())
       CelebornIO.authorize(ctx)
-      if (live) client.mapperEnd(id, map, attempt, maps, reducers)
+      if (live) {
+        if (sequence == 0) client.getPartitionLocation(id, maps, reducers)
+        client.mapperEnd(id, map, attempt, maps, reducers)
+      }
       committed = true
       sizes
     }
@@ -227,7 +230,7 @@ private[ha] object NativeFrames {
         // Carry only this task's reducer packets, never the full exchange in
         // the RDD closure. Task retries always reopen the committed pack.
         warm.fold(partition) { pack =>
-          require(seals.size == 1 && seals.head.locations.isEmpty && seals.head.archive.isDefined)
+          require(seals.size == 1 && seals.head.archive.exists(_.app == remote.app))
           val slices = partition.slices(seals).map { case (_, r) => r -> pack.slice(r) }.toMap
           partition.copy(packets = slices)
         }

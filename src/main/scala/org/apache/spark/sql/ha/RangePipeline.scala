@@ -75,7 +75,42 @@ private[ha] object RangePipeline {
   private val workers = new ThreadPoolExecutor(64, 64, 60L, TimeUnit.SECONDS,
     new ArrayBlockingQueue[Runnable](256, true), ThreadUtils.namedThreadFactory("ha-range"))
   workers.allowCoreThreadTimeOut(true)
-  private val maps = new Capacity("produce", 16)
+  private val MapSlots = 16
+  private val maps = new Capacity("produce", MapSlots)
+  // A producer holds a map permit until the registration RPC also drains.
+  // Never use the range or AQE pools for work they might themselves await.
+  private val registrations = new ThreadPoolExecutor(MapSlots, MapSlots, 60L, TimeUnit.SECONDS,
+    new ArrayBlockingQueue[Runnable](MapSlots), ThreadUtils.namedThreadFactory("ha-registration"))
+  registrations.allowCoreThreadTimeOut(true)
+
+  private[ha] def registered[A](overlap: Boolean)(register: => Unit)(produce: => A): A = {
+    if (!overlap) {
+      register
+      return produce
+    }
+    val loader = Thread.currentThread().getContextClassLoader
+    val pending = registrations.submit(new Callable[Unit] {
+      override def call(): Unit = {
+        val thread = Thread.currentThread()
+        val previous = thread.getContextClassLoader
+        try {
+          thread.setContextClassLoader(loader)
+          register
+        } finally thread.setContextClassLoader(previous)
+      }
+    })
+    // A cancelled job may still have a live client RPC. Join on every exit
+    // before cleanup can release that client. Preserve the original failure.
+    val barrier = new AutoCloseable {
+      override def close(): Unit = {
+        try com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(pending)
+        catch { case failed: ExecutionException => throw failed.getCause }
+        if (Thread.currentThread().isInterrupted) throw new InterruptedException()
+      }
+    }
+    RunStore.use(barrier)(_ => produce)
+  }
+
   private val copies = new Capacity("archive", 8)
   private final class Capacity(name: String, max: Int) {
     private val slots = new Semaphore(max, true)

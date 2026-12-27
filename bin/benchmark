@@ -137,9 +137,9 @@ try:
             if args.max_overhead_percent is not None and args.rows == 1000000:
                 assert inline == len(counters) and "spill=true" not in log
                 assert log.count("spill=false") == (inline if mode == "direct" else 0)
+                assert log.count("HA INLINE_READ ") >= inline
                 if mode == "direct":
                     assert log.count("spill=false manager=false") == inline
-                    assert log.count("HA INLINE_READ ") >= inline
                 else:
                     assert "HA INLINE_READ " not in log
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),

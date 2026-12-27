@@ -255,11 +255,14 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     val format = if (native) "comet-ipc" else "spark-row"
     val source = if (policy.hybrid) "hybrid" else if (shuffle.retained) "celeborn" else "archive"
     val sc = SparkSession.active.sparkContext
+    val settings = sc.getConf
     val captureLimit = if (!native || shuffle.retained) 0L
-      else sc.getConf.getSizeAsBytes("spark.ha.inlineArchiveBytes", "512k")
+      else settings.getSizeAsBytes("spark.ha.inlineArchiveBytes", "512k")
     val allowDirect = !policy.hybrid && !shuffle.retained &&
-      sc.getConf.getBoolean("spark.ha.directArchive", false)
-    val maxResult = sc.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+      settings.getBoolean("spark.ha.directArchive", false)
+    val maxResult = settings.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+    val overlap = settings.getBoolean("spark.ha.overlapRegistration", true)
+    val inlineRead = settings.getBoolean("spark.ha.inlineRead", true)
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
@@ -277,12 +280,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
             // For direct archives the first overflow registers the shuffle
             // with the complete mapper count. Empty maps still send receipts.
-            if (!direct) RecoveryMetrics.timed("register") {
-              remote.client.getPartitionLocation(id, count, layout.numPartitions)
-            }
             val receipts = new Receipts(count, layout.numPartitions, perMap, direct)
             val reducers = layout.numPartitions
-            RecoveryMetrics.timed("producer") {
+            def produce(): Unit = RecoveryMetrics.timed("producer") {
               if (native) {
                 val (input, writer) = work
                 // Comet caches prepared scan data by Spark shuffle ID in each
@@ -300,6 +300,13 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                   first until (first + count), receipts.accept _)
               }
             }
+            if (direct) produce()
+            else RangePipeline.registered(overlap) {
+              RecoveryMetrics.timed("register") {
+                remote.client.getPartitionLocation(id, count, reducers)
+                ()
+              }
+            }(produce())
             val active = if (ticket.isDefined && receipts.inline.isEmpty) shuffle.writer() else remote
             val committed = RecoveryMetrics.timed("commit") {
               receipts.commit(active, id, first)
@@ -322,7 +329,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           RecoveryMetrics.timed("seal") {
             store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
           }
-          if (direct && seal.locations.isEmpty) remember(id, inline.get)
+          if (inlineRead && seal.archive.isDefined) inline.foreach(pack => remember(id, pack))
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, if (seal.locations.isEmpty) published else seal, Digest(data))
       }

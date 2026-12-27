@@ -175,14 +175,18 @@ class IcebergSnapshotsTest {
         assertThrows(classOf[Fenced], () => query(spark, first, local))
         val db = DriverManager.getConnection(url)
         try {
-          val remove = db.prepareStatement("DELETE FROM ha_artifacts WHERE item=?")
+          val remove = db.prepareStatement("DELETE FROM ha_artifacts WHERE item=? AND run_id=?")
           remove.setString(1, key)
+          remove.setString(2, store.id)
           assertEquals(1, remove.executeUpdate())
         } finally db.close()
         val missing = assertThrows(classOf[IllegalArgumentException],
           () => query(replacement, retry, local))
         assertTrue(missing.getMessage.contains("Missing Iceberg pin"))
         assertTrue(store.read(key).isEmpty)
+        val independent = new RunStore(url, permitted.run)
+        try assertEquals(Some(Codec.encode(pin)), independent.read(key))
+        finally independent.close()
         store.record(retry, key, Codec.encode(pin))
         Seq("lake.sales.orders.snapshots", "lake.sales.orders VERSION AS OF 1",
           "sales.orders", "other.sales.orders", "IDENTIFIER('lake.sales.orders')").foreach { source =>

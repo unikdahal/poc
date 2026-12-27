@@ -194,7 +194,7 @@ private[ha] object Storage {
   /** Hash a sorted set of fixed-size entry digests. No data pages are read on restart.
     * The storage system must enforce immutability for the supplied snapshot paths.
     */
-  def manifest(path: String, conf: Configuration): String = {
+  def manifest(path: String, conf: Configuration): String = RecoveryMetrics.timed("manifest") {
     val root = new Path(path)
     if (root.toUri.getScheme != "s3a") requireFileOrHdfs(conf, root)
     val files = root.getFileSystem(conf).listFiles(root, true)

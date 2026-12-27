@@ -120,7 +120,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     admission(request, leaseMs, maxAttempts, None)
 
   private[ha] def admission(request: String, leaseMs: Long, maxAttempts: Int,
-      registration: Option[(String, String)]): Option[Owner] = {
+      registration: Option[(String, String)]): Option[Owner] = RecoveryMetrics.timed("admission") {
     require(leaseMs > 0 && maxAttempts > 0)
     if (!postgres) init(request)
     val app = application()

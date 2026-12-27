@@ -15,6 +15,8 @@ object OverheadBenchmark {
     val Array(mode, master, directory, count, warmups, repeats) = args
     val stock = mode == "stock" || mode.endsWith("-tuned")
     val rows = count.toLong
+    val spill = mode == "direct-spill"
+    val direct = mode == "direct" || spill
     val extensions = (if (stock) "" else classOf[HAExtensions].getName + ",") +
       "org.apache.comet.CometSparkSessionExtensions"
     val conf = new SparkConf(false).setMaster("local[2]").setAppName("ha-benchmark-" + mode)
@@ -34,6 +36,8 @@ object OverheadBenchmark {
       .set("spark.sql.warehouse.dir", directory + "/warehouse")
     if (mode.endsWith("-tuned"))
       conf.set("spark.celeborn.client.push.limit.inFlight.sleepInterval", "1ms")
+    if (direct) conf.set("spark.ha.directArchive", "true")
+    if (spill) conf.set("spark.ha.inlineArchiveBytes", "8k")
     val spark = SparkSession.builder().config(conf).getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     val key = KeyRef.admit(sys.env("HA_KEY_FILE"))
@@ -44,7 +48,8 @@ object OverheadBenchmark {
       creds.setProperty("password", Files.readString(Paths.get(sys.env("HA_DB_PASSWORD_FILE"))).trim)
     }
     val path = directory + "/input"
-    val sql = "SELECT k, sum(id), count(*) FROM bench GROUP BY k"
+    val filter = if (spill) s" WHERE id < ${rows / 3} OR id = ${rows - 1}" else ""
+    val sql = "SELECT k, sum(id), count(*) FROM bench" + filter + " GROUP BY k"
     val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
       .asInstanceOf[com.sun.management.OperatingSystemMXBean]
     def measured(restore: Boolean = false): Unit = {
@@ -72,7 +77,7 @@ object OverheadBenchmark {
             try {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
               RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
-                Map("shuffleStorage" -> mode), directory, required = true) { frame =>
+                Map("shuffleStorage" -> (if (direct) "archive" else mode)), directory, required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
                 if (publish) db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
                 else db.retry(owner, "benchmark_before_publication")
@@ -109,8 +114,10 @@ object OverheadBenchmark {
       require(result.length == 4096 && result.map(_.getLong(0)).distinct.length == 4096)
       result.foreach { row =>
         val k = row.getLong(0)
-        val n = (rows - 1 - k) / 4096 + 1
-        require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
+        val n = ((if (spill) rows / 3 else rows) - 1 - k) / 4096 + 1
+        val last = if (spill && (rows - 1) % 4096 == k) 1L else 0L
+        require(row.getLong(2) == n + last &&
+          row.getLong(1) == n * k + n * (n - 1) / 2 * 4096 + last * (rows - 1))
       }
       if (restore) println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
       else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
@@ -145,6 +152,9 @@ object OverheadBenchmark {
         require(result.rows == 1 && ops.rows(broadcast, 0).head.getLong(0) ==
           3L * (rows / 4096) + math.min(3L, rows % 4096))
         println("CONCURRENT PASSED")
+      } else if (spill) {
+        measured(restore = true)
+        println("DIRECT SPILL PASSED")
       } else {
         (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())
         if (!stock && repeats.toInt >= 5) {

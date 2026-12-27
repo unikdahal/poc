@@ -14,16 +14,28 @@ private[ha] final class MapCapture(limit: Int) {
   private var remaining = limit
   private var blocks = if (limit == 0) None else Some(ArrayBuffer.empty[CapturedBlock])
 
-  def add(reducer: Int, packet: ByteBuffer): Unit = blocks.foreach { list =>
-    val size = packet.remaining()
-    if (size > remaining || list.length >= 256) blocks = None
-    else {
-      val bytes = new Array[Byte](size)
-      packet.duplicate().get(bytes)
-      list += CapturedBlock(reducer, bytes)
-      remaining -= size
-    }
+  def add(reducer: Int, packet: ByteBuffer): Unit = {
+    offer(reducer, packet)(_ => ())
+    ()
   }
+
+  // On the first overflow hand off the entire retained prefix before the
+  // caller sends the current packet. Subsequent packets bypass capture.
+  def offer(reducer: Int, packet: ByteBuffer)(spill: CapturedBlock => Unit): Boolean =
+    blocks.exists { list =>
+      val size = packet.remaining()
+      if (size > remaining || list.length >= 256) {
+        blocks = None
+        list.foreach(spill)
+        false
+      } else {
+        val bytes = new Array[Byte](size)
+        packet.duplicate().get(bytes)
+        list += CapturedBlock(reducer, bytes)
+        remaining -= size
+        true
+      }
+    }
 
   def result: Option[Array[CapturedBlock]] = blocks.map(_.toArray)
 }
@@ -48,7 +60,7 @@ private[ha] final class InlineArchive(maps: Int, reducers: Int, perMap: Int) {
   private var count = 0
   private var complete = true
 
-  def accept(receipt: Receipt): Unit = if (complete) {
+  def accept(receipt: Receipt): Unit = {
     receipt.blocks match {
       case None =>
         complete = false
@@ -57,7 +69,7 @@ private[ha] final class InlineArchive(maps: Int, reducers: Int, perMap: Int) {
         require(blocks.length <= 256 && blocks.iterator.map(_.packet.length.toLong).sum <= perMap)
         blocks.foreach { block =>
           require(block.reducer >= 0 && block.reducer < reducers && block.packet.nonEmpty)
-          packets(block.reducer) += block.packet
+          if (complete) packets(block.reducer) += block.packet
         }
         count += 1
     }

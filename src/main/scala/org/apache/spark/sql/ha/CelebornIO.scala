@@ -106,7 +106,11 @@ case class Receipt(map: Int, attempt: Int, reducers: Array[Proof],
 
 /** Spark invokes the result handler once per accepted map. Fold each vector immediately
   * so that retained state scales with maps + reducers plus one capped encrypted pack. */
-private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0) {
+private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0, direct: Boolean = false) {
+  require(!direct || perMap > 0)
+  // Reference the same ciphertext. Retain neither the per-map proof vectors
+  // nor any copies of packets from speculative losers.
+  private val pending = scala.collection.mutable.ArrayBuffer.empty[(Int, Array[CapturedBlock])]
   private val capture = if (perMap > 0) Some(new InlineArchive(maps, reducers, perMap)) else None
   def inline: Option[InlineArchive] = capture.filter(_.ready)
   val attempts: Array[Int] = Array.fill(maps)(-1)
@@ -116,6 +120,7 @@ private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0) {
     require(index == receipt.map && attempts(index) == -1 && receipt.attempt >= 0)
     require(receipt.reducers.length == totals.length)
     capture.foreach(_.accept(receipt))
+    if (direct) receipt.blocks.foreach(blocks => pending += ((index, blocks)))
     attempts(index) = receipt.attempt
     var r = 0
     while (r < totals.length) {
@@ -123,6 +128,33 @@ private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0) {
       r += 1
     }
   }
+  /** A small map made no worker submission. Once a sibling spills, finish
+    * those accepted maps in the same physical shuffle before normal sealing.
+    * A failed handoff abandons the generation. No producer is resubmitted. */
+  def commit(endpoint: Endpoint, id: Int, first: Int): Seal = {
+    require(attempts.forall(_ >= 0))
+    if (direct && inline.isDefined) {
+      require(pending.size == maps)
+      // No remote file group exists. This seal may only be consumed after
+      // Archive.persist has authenticated every frame and attached a pack.
+      Seal(id, first, attempts, totals, Array.empty)
+    } else {
+      if (pending.nonEmpty) {
+        println(s"HA SPILL maps=$maps pending=${pending.size} nonempty=${pending.count(_._2.nonEmpty)}")
+        val client = endpoint.client
+        client.getPartitionLocation(id, maps, reducers)
+        pending.foreach { case (map, blocks) =>
+          val attempt = attempts(map)
+          try {
+            blocks.foreach(block => NativeFrames.sendCaptured(client, id, map, attempt, maps, reducers, block))
+            client.mapperEnd(id, map, attempt, maps, reducers)
+          } finally client.cleanup(id, map, attempt)
+        }
+      }
+      CelebornIO.seal(endpoint, id, first, reducers, this)
+    }
+  }
+
   def verify(winners: Array[Int]): Unit = {
     require(attempts.forall(_ >= 0) && java.util.Arrays.equals(attempts, winners),
       "Celeborn winners differ from Spark's accepted map attempts")

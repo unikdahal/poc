@@ -247,6 +247,8 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     val sc = SparkSession.active.sparkContext
     val captureLimit = if (!native || shuffle.retained) 0L
       else sc.getConf.getSizeAsBytes("spark.ha.inlineArchiveBytes", "512k")
+    val allowDirect = !policy.hybrid && !shuffle.retained &&
+      sc.getConf.getBoolean("spark.ha.directArchive", false)
     val maxResult = sc.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
@@ -257,13 +259,16 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           val remote = RecoveryMetrics.timed("manager")(shuffle.writer())
           val count = spec.count(first)
           val perMap = InlineArchive.perMap(captureLimit, maxResult, count, spec.reducers, spec.starts.size)
+          val direct = allowDirect && perMap > 0
           val (committed, inline) = pipeline.produce {
             val id = if (first == 0) reserved.getOrElse(store.allocate(owner)) else store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
-            // Register even if every mapper is empty. The remote manager must know the expected
-            // number of maps before it can distinguish empty output from an unknown shuffle.
-            RecoveryMetrics.timed("register")(remote.client.getPartitionLocation(id, count, layout.numPartitions))
-            val receipts = new Receipts(count, layout.numPartitions, perMap)
+            // For direct archives the first overflow registers the shuffle
+            // with the complete mapper count. Empty maps still send receipts.
+            if (!direct) RecoveryMetrics.timed("register") {
+              remote.client.getPartitionLocation(id, count, layout.numPartitions)
+            }
+            val receipts = new Receipts(count, layout.numPartitions, perMap, direct)
             val reducers = layout.numPartitions
             RecoveryMetrics.timed("producer") {
               if (native) {
@@ -273,7 +278,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 val planId = input.context.newShuffleId()
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                    NativeFrames.write(writer, planId, perMap, remote, id, first, count, reducers, ctx, blocks),
+                    NativeFrames.write(writer, planId, perMap, direct, remote, id, first, count, reducers, ctx, blocks),
                   first until (first + count), receipts.accept _)
               } else {
                 rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
@@ -283,7 +288,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
               }
             }
             val committed = RecoveryMetrics.timed("commit") {
-              CelebornIO.seal(remote, id, first, reducers, receipts)
+              receipts.commit(remote, id, first)
             }
             committed -> receipts.inline
           }
@@ -295,13 +300,16 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes, inline)
               }
             }
-          val data = Codec.encode(if (shuffle.retained || policy.hybrid) seal else seal.durable)
+          val published = if (shuffle.retained || policy.hybrid) seal else seal.durable
+          if (direct) println(s"HA DIRECT shuffle=$id spill=${inline.isEmpty}")
+          if (seal.locations.isEmpty) published.validate(layout.numPartitions)
+          val data = Codec.encode(published)
           val item = s"seal/$key/$first"
           RecoveryMetrics.timed("seal") {
             store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
           }
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
-          SavedRange(item, seal, Digest(data))
+          SavedRange(item, if (seal.locations.isEmpty) published else seal, Digest(data))
       }
       used.put(saved.seal.shuffle, saved)
       saved.seal

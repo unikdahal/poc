@@ -40,7 +40,9 @@ try:
     if not args.concurrent:
         modes.append("stock-tuned")
     if args.reference:
-        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "stock-tuned"]
+        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned"]
+        if args.rows >= 100000:
+            modes.append("direct-spill")
     statistics_by_mode = {}
     if args.planner_only:
         modes = []
@@ -83,6 +85,11 @@ try:
         log = (work / name).read_text()
         if mode not in ("stock", "stock-tuned", "reference-tuned"):
             assert "format=comet-ipc" in log
+        if mode == "direct-spill":
+            assert "DIRECT SPILL PASSED" in log and "spill=true" in log and "inline=false" in log
+            assert re.search(r"HA SPILL maps=\d+ pending=[1-9]\d* nonempty=[1-9]\d*", log)
+            print("Direct archive mixed spill, empty maps and replacement recovery passed")
+            continue
         if mode == "concurrent":
             assert "CONCURRENT PASSED" in log and "format=spark-row" in log
             print("Concurrent hybrid range recovery and isolation passed")
@@ -113,8 +120,11 @@ try:
         counters = re.findall(r"HA CHECKPOINT .*?bytes=(\d+) files=(\d+) ms=(\d+)", log)
         inline = sum("inline=true" in line for line in log.splitlines()
                      if line.startswith("HA CHECKPOINT "))
-        if mode in ("archive", "hybrid"):
+        if mode in ("archive", "hybrid", "direct"):
             assert len(counters) == args.repeats + args.warmups + len(retry)
+            if args.max_overhead_percent is not None and args.rows == 1000000:
+                assert inline == len(counters) and "spill=true" not in log
+                assert log.count("spill=false") == (inline if mode == "direct" else 0)
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
                 "cpu_median_ms": statistics.median(cpu), "peak_rss_kib": int(peak[1]) if peak else None,
                 "quantile_ms": latency, "sample_ms": samples,
@@ -135,7 +145,9 @@ try:
         for reference, control in statistics_by_mode.items():
             if reference != "stock" and not reference.endswith("-tuned"):
                 continue
-            for mode in ("celeborn", "archive", "hybrid"):
+            for mode in ("celeborn", "archive", "hybrid", "direct"):
+                if mode not in statistics_by_mode:
+                    continue
                 changes = {k: 100.0 * (statistics_by_mode[mode][k] / control[k] - 1.0)
                            for k in control}
                 over = [k for k, pct in changes.items() if pct > target]

@@ -21,9 +21,18 @@ private[ha] object NativeFrames {
   val Block = -1
   private val Overhead = 16 + 4 + 32
 
-  def write(writer: RecoveryWriter, planId: Int, captureBytes: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
+  // Heap packets are immutable, and the transport retains a ByteBuffer view
+  // until final release. No native handle or pooled buffer is involved here.
+  private val heapRelease = new Runnable { def run(): Unit = () }
+  def sendCaptured(client: org.apache.celeborn.client.ShuffleClient, id: Int, map: Int,
+      attempt: Int, maps: Int, reducers: Int, block: CapturedBlock): Unit =
+    require(client.pushRawData(id, map, attempt, block.reducer, ByteBuffer.wrap(block.packet),
+      maps, reducers, heapRelease) > 0, "Celeborn rejected a deferred frame")
+
+  def write(writer: RecoveryWriter, planId: Int, captureBytes: Int, direct: Boolean,
+      remote: Endpoint, id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
-    val pusher = new Pusher(remote, id, first, maps, reducers, ctx, captureBytes)
+    val pusher = new Pusher(remote, id, first, maps, reducers, ctx, captureBytes, direct)
     try {
       writer.write(ctx, input, planId, pusher)
       pusher.receipt
@@ -34,9 +43,14 @@ private[ha] object NativeFrames {
     * task thread-local state here. A complete block is signed, encrypted and handed
     * to the client before releasing the borrowed native frame. */
   private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
-      reducers: Int, ctx: TaskContext, captureBytes: Int) extends CelebornMapOutputPusher {
+      reducers: Int, ctx: TaskContext, captureBytes: Int, direct: Boolean) extends CelebornMapOutputPusher {
     private val capture = new MapCapture(captureBytes)
-    private val client = remote.taskClient(ctx)
+    private var live = !direct
+    private var held: org.apache.celeborn.client.ShuffleClient = _
+    private def client: org.apache.celeborn.client.ShuffleClient = {
+      if (held == null) held = remote.taskClient(ctx)
+      held
+    }
     private val crypto = remote.key.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
@@ -65,27 +79,35 @@ private[ha] object NativeFrames {
       try {
         val packet = bytes.nioBuffer(0, capacity)
         val proof = crypto.encodeBlock(block, map, part, ctx.taskAttemptId(), sequence, packet)
-        capture.add(part, packet)
         totals(part) = totals(part) + proof
         sizes(part) = Math.addExact(sizes(part), length.toLong)
         sequence = Math.incrementExact(sequence)
-        val release = new Runnable { def run(): Unit = { bytes.release(); () } }
-        // pushRawData owns release on every path including exception, zero and retry.
-        handedOff = true
-        require(client.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
-          "Celeborn rejected a native frame")
+        if (!direct) capture.add(part, packet)
+        val staged = direct && capture.offer(part, packet) { saved =>
+          live = true
+          sendCaptured(client, id, map, attempt, maps, reducers, saved)
+        }
+        if (!staged) {
+          live = true
+          val destination = client
+          val release = new Runnable { def run(): Unit = { bytes.release(); () } }
+          // pushRawData owns release on every path including exception, zero and retry.
+          handedOff = true
+          require(destination.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
+            "Celeborn rejected a native frame")
+        }
       } finally if (!handedOff) bytes.release()
     }
 
     override def finish(): Array[Long] = synchronized {
       require(!closed.get && !committed && !ctx.isInterrupted())
       CelebornIO.authorize(ctx)
-      client.mapperEnd(id, map, attempt, maps, reducers)
+      if (live) client.mapperEnd(id, map, attempt, maps, reducers)
       committed = true
       sizes
     }
     override def abort(): Unit = synchronized {
-      if (closed.compareAndSet(false, true)) client.cleanup(id, map, attempt)
+      if (closed.compareAndSet(false, true) && held != null) held.cleanup(id, map, attempt)
     }
     def receipt: Receipt = synchronized {
       require(committed)

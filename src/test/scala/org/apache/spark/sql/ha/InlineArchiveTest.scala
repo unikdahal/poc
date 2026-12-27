@@ -39,6 +39,22 @@ class InlineArchiveTest {
     assertTrue(receipts.inline.isEmpty)
   }
 
+  @Test def overflowHandsOffTheEntirePrefixExactlyOnce(): Unit = {
+    val c = new MapCapture(8)
+    val flushed = scala.collection.mutable.ArrayBuffer.empty[(Int, Int)]
+    def send(b: CapturedBlock): Unit = {
+      flushed += ((b.reducer, ByteBuffer.wrap(b.packet).getInt()))
+    }
+    def packet(n: Int) = ByteBuffer.allocate(4).putInt(0, n)
+    assertTrue(c.offer(2, packet(10))(send))
+    assertTrue(c.offer(1, packet(20))(send))
+    assertTrue(flushed.isEmpty)
+    assertFalse(c.offer(2, packet(30))(send))
+    assertFalse(c.offer(3, packet(40))(send))
+    assertEquals(Vector(2 -> 10, 1 -> 20), flushed.toVector)
+    assertTrue(c.result.isEmpty)
+  }
+
   @Test def onlyCompleteAuthenticatedWinnerBytesReachThePack(): Unit = {
     val root = Files.createTempDirectory("ha-inline")
     val conf = new Configuration()

@@ -13,7 +13,7 @@ import org.apache.spark.sql.SparkSession
 object OverheadBenchmark {
   def main(args: Array[String]): Unit = {
     val Array(mode, master, directory, count, warmups, repeats) = args
-    val stock = mode == "stock" || mode == "stock-tuned"
+    val stock = mode == "stock" || mode.endsWith("-tuned")
     val rows = count.toLong
     val extensions = (if (stock) "" else classOf[HAExtensions].getName + ",") +
       "org.apache.comet.CometSparkSessionExtensions"
@@ -32,7 +32,7 @@ object OverheadBenchmark {
       .set("spark.sql.adaptive.localShuffleReader.enabled", "false").set("spark.ui.enabled", "false")
       .set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", "false")
       .set("spark.sql.warehouse.dir", directory + "/warehouse")
-    if (mode == "stock-tuned")
+    if (mode.endsWith("-tuned"))
       conf.set("spark.celeborn.client.push.limit.inFlight.sleepInterval", "1ms")
     val spark = SparkSession.builder().config(conf).getOrCreate()
     spark.sparkContext.setLogLevel("WARN")

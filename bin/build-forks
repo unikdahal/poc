@@ -8,7 +8,14 @@ root=${HA_FORK_DIR:-"$HOME/.cache/batch-ha/forks"}
 mkdir -p "$root"
 root=$(cd "$root" && pwd)
 comet=c0ed423ffd07b9965703b1af94740c71b31dab10
-celeborn=3a696bb4af49fc6d3adfdc750969e839e05e6e03
+celeborn=1d79f64de4ca4aa78b6e590f370ba6b5a710f9dc
+
+case "${1:-}" in
+  "") ;;
+  --reference) celeborn=3a696bb4af49fc6d3adfdc750969e839e05e6e03 ;;
+  --celeborn-only) ;;
+  *) echo "Expected --reference or --celeborn-only" >&2; exit 2 ;;
+esac
 
 checkout_source() {
   local repo=$1 branch=$2 sha=$3 dir=$4
@@ -30,7 +37,6 @@ install_fork() {
 
 cd "$root"
 checkout_source celeborn release-0.7.0-zero-copy "$celeborn" "$root/celeborn"
-checkout_source datafusion-comet release-1.2.0-celeborn-zero-copy "$comet" "$root/comet"
 (
   cd celeborn
   mvn -B -ntp -Pspark-3.5 -pl client-spark/spark-3-shaded,master,worker -am \
@@ -57,6 +63,8 @@ done
 echo "$celeborn" > "$dist/REVISION"
 ln -sfn "$dist" "$root/dist"
 
+if [[ ${1:-} == --celeborn-only ]]; then exit 0; fi
+checkout_source datafusion-comet release-1.2.0-celeborn-zero-copy "$comet" "$root/comet"
 profile=${HA_COMET_PROFILE:-release}
 (
   cd comet/native

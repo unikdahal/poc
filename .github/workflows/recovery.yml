@@ -29,6 +29,9 @@ jobs:
         id: cache
         with:
           key: release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('bin/build-forks') }}
+          # Reuse the exact original control stack, including optimized Comet.
+          restore-keys: |
+            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-84f6d90c7fdb29c977982a898b0441fb7d287733e390003b63ec640ac8ce6365
           path: fork-bundle
       - name: Build optimized native and JVM libraries from pinned sources
         if: steps.cache.outputs.cache-hit != 'true'
@@ -36,23 +39,75 @@ jobs:
           HA_COMET_PROFILE: release
           CARGO_BUILD_JOBS: 3
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler libssl-dev
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          bin/build-forks
-          mkdir fork-bundle
-          cp -LR "$HOME/.cache/batch-ha/forks/dist" fork-bundle/dist
-          cp -R "$HOME/.m2/repository/io/github/unikdahal/forks" fork-bundle/forks
+          lib="$HOME/.m2/repository/io/github/unikdahal/forks"
+          if [[ ! -f fork-bundle/SHA256SUMS ]]; then
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler libssl-dev
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            HA_FORK_DIR="$RUNNER_TEMP/original" bin/build-forks --reference
+            mkdir fork-bundle
+            cp -LR "$RUNNER_TEMP/original/dist" fork-bundle/dist
+            cp -R "$lib" fork-bundle/forks
+          else
+            (cd fork-bundle && sha256sum --quiet -c SHA256SUMS)
+          fi
+          test "$(cat fork-bundle/dist/REVISION)" = 3a696bb4af49fc6d3adfdc750969e839e05e6e03
+          test -s fork-bundle/forks/comet-spark-spark3.5_2.12/1.2.0-zero-copy-c0ed423f/*.jar
+          mkdir fork-bundle/reference
+          mv fork-bundle/dist fork-bundle/reference/
+          client=celeborn-client-spark-3-shaded_2.12
+          cp fork-bundle/forks/"$client"/0.7.0-zero-copy-3a696bb4/*.jar fork-bundle/reference/client.jar
+          rm -rf "fork-bundle/forks/$client"
+          HA_FORK_DIR="$RUNNER_TEMP/current" bin/build-forks --celeborn-only
+          cp -LR "$RUNNER_TEMP/current/dist" fork-bundle/dist
+          version=$(cut -c1-8 fork-bundle/dist/REVISION)
+          mkdir -p "fork-bundle/forks/$client"
+          cp -R "$lib/$client/0.7.0-zero-copy-$version" "fork-bundle/forks/$client/"
           cd fork-bundle
           find dist forks -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          (cd reference && find dist client.jar -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
       - run: cd fork-bundle && sha256sum --quiet -c SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: forks-${{ github.sha }}
-          path: fork-bundle/
+          path: |
+            fork-bundle/
+            !fork-bundle/reference/
           compression-level: 0
           retention-days: 2
           if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: reference-${{ github.sha }}
+          path: fork-bundle/reference/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+  celeborn-rpc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17.0.21+2'
+          cache: maven
+      - name: Test RPC completion and endpoint verification from the pinned source
+        run: |
+          sha=$(sed -n 's/^celeborn=//p' bin/build-forks)
+          git clone --single-branch -b release-0.7.0-zero-copy https://github.com/unikdahal/celeborn.git "$RUNNER_TEMP/celeborn"
+          cd "$RUNNER_TEMP/celeborn"
+          git merge-base --is-ancestor "$sha" HEAD
+          git checkout --detach "$sha"
+          "$GITHUB_WORKSPACE/bin/ci-maven" -pl client -am -Pspark-3.5 \
+            -Dscalastyle.skip=true -Dspotless.check.skip=true \
+            -DwildcardSuites=org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
+            -Dtest=RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+          grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt
+          grep 'NettyRpcEnvSuite' common/target/surefire-reports/TestSuite.txt
   validate:
     needs: forks
     runs-on: ubuntu-24.04
@@ -142,8 +197,15 @@ jobs:
       - name: Retain the PyArrow 19 integration gate
         if: "!cancelled() && steps.gateway_build.outcome == 'success' && (matrix.suite == 'adbc' || matrix.suite == 'routed')"
         run: bin/ci-adbc "${{ matrix.suite }}" compatibility
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        if: matrix.suite == 'benchmark'
+        with:
+          name: reference-${{ github.sha }}
+          path: reference
       - if: matrix.suite == 'benchmark'
-        run: bin/benchmark --postgres --rows 1000000 --warmups 3 --repeats 20
+        run: |
+          (cd reference && sha256sum --quiet -c SHA256SUMS)
+          bin/benchmark --reference reference --postgres --rows 1000000 --warmups 3 --repeats 20
       - if: matrix.suite == 'concurrent'
         run: bin/benchmark --postgres --rows 100000 --warmups 0 --repeats 1 --concurrent
       - if: matrix.suite == 'polaris'
@@ -190,7 +252,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   qualify:
-    needs: validate
+    needs: [validate, celeborn-rpc]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53

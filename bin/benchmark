@@ -17,6 +17,7 @@ parser.add_argument("--repeats", type=int, default=5)
 parser.add_argument("--postgres", action="store_true")
 parser.add_argument("--concurrent", action="store_true", help="also test two simultaneous hybrid queries")
 parser.add_argument("--planner-only", action="store_true", help="verify AQE skew and dynamic partition pruning")
+parser.add_argument("--reference", type=Path, help="Original client.jar and dist for same-run stock comparison")
 parser.add_argument("--keep", action="store_true")
 args = parser.parse_args()
 if args.rows < 4096 or args.warmups < 0 or args.repeats < 1:
@@ -30,6 +31,8 @@ try:
     modes = ["stock", "celeborn", "archive", "hybrid"] + (["concurrent"] if args.concurrent else [])
     if not args.concurrent:
         modes.append("stock-tuned")
+    if args.reference:
+        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "stock-tuned"]
     medians = {}
     if args.planner_only:
         modes = []
@@ -45,7 +48,23 @@ try:
         print((work / "diff.log").read_text()[-5000:])
         if status:
             raise RuntimeError("Replay differential failed")
+    current_port = port
+    current_cp = cp
+    if args.reference:
+        original = args.reference.resolve()
+        assert (original / "dist/REVISION").read_text().strip() == "3a696bb4af49fc6d3adfdc750969e839e05e6e03"
+        before = [j for j in cp.split(os.pathsep) if Path(j).name.startswith("celeborn-client-spark-")]
+        assert len(before) == 1 and (original / "client.jar").is_file()
+        cp = cp.replace(before[0], str(original / "client.jar"))
+        port = lab["port"]()
+        first = len(lab["SHUFFLE_SERVICES"])
+        (work / "reference").mkdir()
+        lab["shuffle_services"](port, original / "dist", work / "reference", "reference-")
     for mode in modes:
+        if args.reference and mode == "celeborn":
+            for service in reversed(lab["SHUFFLE_SERVICES"][first:]):
+                lab["stop_group"](service)
+            cp, port = current_cp, current_port
         name = mode + ".log"
         process = lab["start"](name, [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
             "org.apache.spark.sql.ha.OverheadBenchmark", mode, str(port), str(work),
@@ -54,7 +73,7 @@ try:
             print((work / name).read_text()[-5000:])
             raise RuntimeError(f"{mode} failed. See {work / name}")
         log = (work / name).read_text()
-        if mode not in ("stock", "stock-tuned"):
+        if mode not in ("stock", "stock-tuned", "reference-tuned"):
             assert "format=comet-ipc" in log
         if mode == "concurrent":
             assert "CONCURRENT PASSED" in log and "format=spark-row" in log
@@ -67,7 +86,7 @@ try:
                if line.startswith("BENCH ")][args.warmups:]
         peak = re.search(r"PEAK VmHWM:\s+(\d+)", log)
         retry = [line.split() for line in log.splitlines() if line.startswith("RETRY ")]
-        if mode not in ("stock", "stock-tuned") and args.repeats >= 5:
+        if mode not in ("stock", "stock-tuned", "reference-tuned") and args.repeats >= 5:
             assert len(retry) == 5 and all(int(v[4]) == int(v[5]) > 0 for v in retry)
             recovery = statistics.median(float(v[2]) for v in retry)
             setup = statistics.median(float(v[3]) for v in retry)
@@ -98,7 +117,7 @@ try:
         print(f"{mode} median_ms={median:.3f} overhead={median / baseline - 1:+.1%} samples_ms={samples}",
               flush=True)
     if "stock-tuned" in medians:
-        for reference in ("stock", "stock-tuned"):
+        for reference in (k for k in medians if k == "stock" or k.endswith("-tuned")):
             for mode in ("celeborn", "archive", "hybrid"):
                 diff = medians[mode] / medians[reference] - 1.0
                 print(f"BUDGET {reference} {mode} overhead={diff:+.2%} target=10% "

@@ -105,9 +105,22 @@ def services():
     else:
         start("db.log", [JAVA, "-Xmx128m", "-cp", CP, "org.h2.tools.Server",
                          "-tcp", "-tcpPort", str(db), "-ifNotExists"])
-    disk = WORK / "disk"
+    shuffle_services(master, CE, WORK)
+    if POSTGRES:
+        launcher = os.environ.get("HA_TEST_LAUNCHER", str(ROOT / "bin/ha"))
+        for _ in range(2):
+            subprocess.run([launcher, "migrate"], timeout=45, check=True)
+        if __name__ == "__main__":
+            subprocess.run([JAVA, OPENS, "-Xmx512m", "-cp",
+                            f"{TARGET}/test-classes:{TARGET}/batch-ha-0.1.0.jar:{CP}",
+                            "org.apache.spark.sql.ha.PostgresJournalIT"], timeout=120, check=True)
+    return master
+
+
+def shuffle_services(master, home, directory, prefix=""):
+    disk = directory / "disk"
     disk.mkdir()
-    settings = WORK / "celeborn.conf"
+    settings = directory / "celeborn.conf"
     settings.write_text(f"""celeborn.master.host 127.0.0.1
 celeborn.master.port {master}
 celeborn.master.endpoints 127.0.0.1:{master}
@@ -128,28 +141,19 @@ celeborn.internal.port.enabled true
 celeborn.master.internal.endpoints 127.0.0.1:{internal}
 celeborn.master.internal.port {internal}
 """)
-    logging = WORK / "log4j2.xml"
+    logging = directory / "log4j2.xml"
     logging.write_text("""<Configuration><Appenders><Console name="stdout">
 <PatternLayout pattern="%level %msg%n"/></Console></Appenders>
 <Loggers><Root level="info"><AppenderRef ref="stdout"/></Root></Loggers></Configuration>""")
     for role in ["master", "worker"]:
-        process = start(role + ".log", [
+        process = start(prefix + role + ".log", [
             JAVA, "-Xmx512m", OPENS, f"-Dlog4j.configurationFile={logging}",
-            "-cp", str(CE / (role + "-jars") / "*"),
+            "-cp", str(home / (role + "-jars") / "*"),
             f"org.apache.celeborn.service.deploy.{role}.{role.title()}",
             "--properties-file", str(settings)])
         SHUFFLE_SERVICES.append(process)
-    if not any("Register worker successfully" in line for line in lines(process, "worker.log", 60)):
+    if not any("Register worker successfully" in line for line in lines(process, prefix + "worker.log", 60)):
         raise RuntimeError("Celeborn worker failed to register")
-    if POSTGRES:
-        launcher = os.environ.get("HA_TEST_LAUNCHER", str(ROOT / "bin/ha"))
-        for _ in range(2):
-            subprocess.run([launcher, "migrate"], timeout=45, check=True)
-        if __name__ == "__main__":
-            subprocess.run([JAVA, OPENS, "-Xmx512m", "-cp",
-                            f"{TARGET}/test-classes:{TARGET}/batch-ha-0.1.0.jar:{CP}",
-                            "org.apache.spark.sql.ha.PostgresJournalIT"], timeout=120, check=True)
-    return master
 
 
 def job(master, name, sql=None, cluster=False):

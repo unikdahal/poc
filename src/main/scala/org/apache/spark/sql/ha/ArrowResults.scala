@@ -85,8 +85,16 @@ private[ha] final case class PackedResult(schema: String, packs: Vector[ArrowPac
 }
 
 private[ha] final case class ArrowRange(start: Long, slice: ArrowSlice)
+/** The internal length word is part of the authenticated plaintext. Flight
+  * can consume the IPC range without copying a second page on the heap. */
+private[ha] final class VerifiedPage(private val frame: Array[Byte]) {
+  def length: Int = frame.length - 4
+  def stream: java.io.ByteArrayInputStream = new java.io.ByteArrayInputStream(frame, 4, length)
+  def copyIpc(): Array[Byte] = java.util.Arrays.copyOfRange(frame, 4, frame.length)
+}
+
 private[ha] final case class ResultIndex(result: ArrowResult, ranges: Vector[ArrowRange]) {
-  def fetch(cursor: Storage.ResultCursor, key: KeyRef, index: Int): Array[Byte] = {
+  def fetch(cursor: Storage.ResultCursor, key: KeyRef, index: Int): VerifiedPage = {
     val obj = result.pages(index).obj
     val range = ranges(index)
     val end = range.start + range.slice.length
@@ -96,9 +104,11 @@ private[ha] final case class ResultIndex(result: ArrowResult, ranges: Vector[Arr
       in.mark(4)
       require(in.readInt() == range.slice.length, "Invalid Arrow frame length")
       in.reset()
-      val bytes = key.cipher("arrow/" + obj.file, 1).decode(in, in.readUnsignedByte(), 0)
-      require(in.read() == -1 && bytes.length + 36 == range.slice.length)
-      bytes.drop(4)
+      val size = range.slice.length - FrameCipher.Overhead
+      val bytes = key.cipher("arrow/" + obj.file, 1)
+        .decodeFrame(in, in.readUnsignedByte(), 0, size, None, None)
+      require(in.read() == -1 && bytes.length == size)
+      new VerifiedPage(bytes)
     }
   }
 }
@@ -150,14 +160,15 @@ private[ha] object ArrowResults {
       super.write(bytes, offset, n)
     }
     def begin(): Unit = { count = prefix }
-    def finish(): Array[Byte] = {
-      if (framed) ByteBuffer.wrap(buf).putInt(count)
-      toByteArray
+    def encrypted(cipher: FrameCipher, sequence: Int): Array[Byte] = {
+      require(framed)
+      ByteBuffer.wrap(buf).putInt(count)
+      cipher.encodePage(buf, count, sequence)
     }
   }
 
   private def encodePages(rows: Iterator[InternalRow], format: Format, limits: ResultLimits,
-      framed: Boolean)(consume: (Long, Array[Byte]) => Unit): Unit = {
+      framed: Boolean)(consume: (Long, PageBuffer) => Unit): Unit = {
     val schema = ArrowUtils.toArrowSchema(format.schema, format.zone, false, false)
     val nativeLimit = math.max(1024L * 1024, 4L * limits.pageBytes)
     val target = math.min(4L * 1024 * 1024, limits.pageBytes / 2L)
@@ -188,7 +199,7 @@ private[ha] object ArrowResults {
             stream.end()
           }
           remaining = remaining.remaining(n, buffer.size() - (if (framed) 4 else 0), 1)
-          consume(n, buffer.finish())
+          consume(n, buffer)
           writer.reset()
         }
       }
@@ -204,9 +215,9 @@ private[ha] object ArrowResults {
     val slices = Vector.newBuilder[ArrowSlice]
     var sequence = 0
     val obj = Storage.writeObject(conf, path) { out =>
-      encodePages(rows, format, limits, framed = true) { (n, bytes) =>
+      encodePages(rows, format, limits, framed = true) { (n, buffer) =>
         // A fresh UUID file derives a distinct key even for speculative task attempts.
-        val packet = cipher.encode(bytes, 0, 0L, sequence, encodedBlock = true)
+        val packet = buffer.encrypted(cipher, sequence)
         out.write(packet)
         slices += ArrowSlice(n, packet.length, HexFormat.of().formatHex(sha.digest(packet)))
         sequence += 1
@@ -256,8 +267,8 @@ private[ha] object ArrowResults {
       // or failed attempt, and never prefetch while the synchronous callback is blocked.
       val batches = input.context.runJob(input, (rows: Iterator[InternalRow]) => {
         val pages = Vector.newBuilder[(Long, Array[Byte])]
-        if (rows.hasNext) encodePages(rows, format, budget, framed = false) { (n, bytes) =>
-          pages += ((n, bytes))
+        if (rows.hasNext) encodePages(rows, format, budget, framed = false) { (n, buffer) =>
+          pages += ((n, buffer.toByteArray))
         }
         pages.result()
       }, Seq(partition)).head

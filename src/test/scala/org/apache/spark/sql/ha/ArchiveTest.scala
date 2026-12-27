@@ -41,6 +41,23 @@ class ArchiveTest {
     } finally Files.delete(file)
   }
 
+  @Test def pageEncryptionIgnoresUnusedCapacityAndIsWireCompatible(): Unit = {
+    val secret = new javax.crypto.spec.SecretKeySpec(new Array[Byte](32), "AES")
+    val plain = java.nio.ByteBuffer.allocate(12).putInt(12).putLong(1234L).array()
+    val buffer = plain ++ Array.fill[Byte](500)(42)
+    val expected = new FrameCipher(secret).encode(plain, 0, 0L, 3, encodedBlock = true)
+    val wire = new FrameCipher(secret).encodePage(buffer, plain.length, 3)
+    java.util.Arrays.fill(buffer, 0.toByte)
+    assertArrayEquals(expected, wire)
+    val in = new DataInputStream(new ByteArrayInputStream(wire))
+    val result = new VerifiedPage(new FrameCipher(secret).decode(in, in.readUnsignedByte(), 0))
+    assertEquals(8, result.length)
+    assertArrayEquals(plain.drop(4), result.stream.readAllBytes())
+    assertArrayEquals(result.stream.readAllBytes(), result.copyIpc())
+    assertThrows(classOf[IllegalArgumentException], () =>
+      new FrameCipher(secret).encodePage(buffer, plain.length, 4))
+  }
+
   @Test def localPacksPreserveHadoopChecksumsPermissionsAndExclusiveCreation(): Unit = {
     import java.nio.file.attribute.PosixFilePermissions
     import org.apache.hadoop.fs.{LocalFileSystem, Path, RawLocalFileSystem}

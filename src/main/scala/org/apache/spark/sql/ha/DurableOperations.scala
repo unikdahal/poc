@@ -73,10 +73,14 @@ abstract class DurableOperations private[ha] (hadoop: Configuration, store: Stri
   def fetch(id: OperationId, index: Int): Array[Byte] = readPage(id, index, deliveryOnly = false)
 
   private[ha] def readPage(id: OperationId, index: Int, deliveryOnly: Boolean): Array[Byte] =
-    RunStore.use(new Storage.ResultCursor(hadoop))(cursor => readPage(id, index, deliveryOnly, cursor))
+    RunStore.use(new Storage.ResultCursor(hadoop))(cursor => readPage(id, index, deliveryOnly, cursor).copyIpc())
 
   private[ha] def streamPages(id: OperationId, first: Int, end: Int, ready: () => Boolean)
       (send: (Int, Array[Byte]) => Unit): Unit =
+    streamVerified(id, first, end, ready)((page, frame) => send(page, frame.copyIpc()))
+
+  private[ha] def streamVerified(id: OperationId, first: Int, end: Int, ready: () => Boolean)
+      (send: (Int, VerifiedPage) => Unit): Unit =
     RunStore.use(new Storage.ResultCursor(hadoop)) { cursor =>
       var page = first
       while (page < end && ready()) {
@@ -87,7 +91,7 @@ abstract class DurableOperations private[ha] (hadoop: Configuration, store: Stri
     }
 
   private def readPage(id: OperationId, index: Int, deliveryOnly: Boolean,
-      cursor: Storage.ResultCursor): Array[Byte] = withStore(id) { db =>
+      cursor: Storage.ResultCursor): VerifiedPage = withStore(id) { db =>
       val start = System.nanoTime()
       val (result, next) = this.index(db, pin = true)
       require(!deliveryOnly || index >= next, "Stale delivery cursor")

@@ -96,8 +96,21 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     }
     val length = if (encodedBlock) plain.length else Math.toIntExact(
       Zstd.compressByteArray(compressed, 0, compressed.length, plain, 0, plain.length, 1))
+    encrypt(compressed, length, if (encodedBlock) -plain.length else plain.length, reducer, attempt, sequence)
+  }
+
+  // A page writer reuses its backing array. Only the initialized prefix is
+  // encrypted, synchronously, before the next Arrow batch resets the buffer.
+  def encodePage(buffer: Array[Byte], length: Int, sequence: Int): Array[Byte] = {
+    require(length >= 4 && length <= Max && length <= buffer.length && sequence >= 0)
+    require(ByteBuffer.wrap(buffer).getInt(0) == length)
+    encrypt(buffer, length, -length, 0, 0L, sequence)
+  }
+
+  private def encrypt(compressed: Array[Byte], length: Int, raw: Int, reducer: Int,
+      attempt: Long, sequence: Int): Array[Byte] = {
     val size = Overhead + length
-    val bytes = ByteBuffer.allocate(size).putInt(size).putInt(if (encodedBlock) -plain.length else plain.length)
+    val bytes = ByteBuffer.allocate(size).putInt(size).putInt(raw)
       .putLong(attempt).putInt(sequence).array()
     setup(Cipher.ENCRYPT_MODE, bytes, reducer)
     require(cipher.doFinal(compressed, 0, length, bytes, Header) == size - Header)

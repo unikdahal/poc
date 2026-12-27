@@ -123,9 +123,9 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
       if (listener.isCancelled) return
       listener.start(root)
       def check(): Unit = if (!ready.awaitReady()) throw CallStatus.CANCELLED.toRuntimeException
-      def send(page: Array[Byte], rows: Long): Unit = {
+      def send(page: ByteArrayInputStream, rows: Long): Unit = {
         check()
-        val in = new ReadChannel(Channels.newChannel(new ByteArrayInputStream(page)))
+        val in = new ReadChannel(Channels.newChannel(page))
         try {
           require(MessageSerializer.deserializeSchema(in) == root.getSchema)
           val batch = MessageSerializer.deserializeRecordBatch(in, allocator)
@@ -143,14 +143,14 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
         case Some(data) =>
           ops match {
             case local: SqlOperations =>
-              local.deliver(id, data, () => check())(batch => send(batch.ipc, batch.rows))
+              local.deliver(id, data, () => check())(batch => send(new ByteArrayInputStream(batch.ipc), batch.rows))
             case _ => throw CallStatus.UNAVAILABLE.toRuntimeException
           }
         case None =>
           val pages = result.get.pages
           val end = if (read.mode == Legacy) read.first + 1 else pages.size
-          ops.streamPages(id, read.first, end, () => ready.awaitReady()) { (index, bytes) =>
-            send(bytes, pages(index).rows)
+          ops.streamVerified(id, read.first, end, () => ready.awaitReady()) { (index, bytes) =>
+            send(bytes.stream, pages(index).rows)
           }
       }
     } finally root.close()

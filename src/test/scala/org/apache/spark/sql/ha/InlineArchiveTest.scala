@@ -39,6 +39,26 @@ class InlineArchiveTest {
     assertTrue(receipts.inline.isEmpty)
   }
 
+  @Test def directCiphertextUsesTheReceiptArrayAndSpillsOnce(): Unit = {
+    val c = new MapCapture(5)
+    val sent = scala.collection.mutable.ArrayBuffer.empty[CapturedBlock]
+    def spill(block: CapturedBlock): Unit = { sent += block }
+    val slot = c.reserve(7, 5)(spill).get
+    slot.putInt(42).put(1.toByte)
+    assertSame(slot.array(), c.result.get.head.packet)
+    assertTrue(c.reserve(8, 1)(spill).isEmpty)
+    assertTrue(c.reserve(8, 1)(spill).isEmpty)
+    assertTrue(c.result.isEmpty)
+    assertEquals(1, sent.size)
+    assertEquals(7, sent.head.reducer)
+    assertSame(slot.array(), sent.head.packet)
+    assertArrayEquals(Array[Byte](0, 0, 0, 42, 1), sent.head.packet)
+    val many = new MapCapture(512)
+    (1 to 256).foreach(_ => assertTrue(many.reserve(0, 1)(spill).isDefined))
+    assertTrue(many.reserve(0, 1)(spill).isEmpty)
+    assertEquals(257, sent.size)
+  }
+
   @Test def overflowHandsOffTheEntirePrefixExactlyOnce(): Unit = {
     val c = new MapCapture(8)
     val flushed = scala.collection.mutable.ArrayBuffer.empty[(Int, Int)]

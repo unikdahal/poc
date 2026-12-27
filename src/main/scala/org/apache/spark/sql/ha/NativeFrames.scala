@@ -90,29 +90,36 @@ private[ha] object NativeFrames {
       require(!closed.get && !committed && !ctx.isInterrupted() && part >= 0 && part < reducers)
       val length = block.remaining()
       require(length >= 20 && length <= maxFrameBytes())
-      val capacity = length + Overhead + 36
+      val capacity = length + Overhead + FrameCipher.Overhead
+      def encode(packet: ByteBuffer): Unit = {
+        val proof = crypto.encodeBlock(block, map, part, ctx.taskAttemptId(), sequence, packet)
+        require(packet.remaining() == capacity)
+        totals(part) = totals(part) + proof
+        sizes(part) = Math.addExact(sizes(part), length.toLong)
+        sequence = Math.incrementExact(sequence)
+      }
+      if (!live) {
+        val slot = capture.reserve(part, capacity) { saved =>
+          sendCaptured(client, id, map, attempt, maps, reducers, saved)
+        }
+        if (slot.isDefined) {
+          encode(slot.get)
+          return
+        }
+        live = true
+      }
       val bytes = io.netty.buffer.PooledByteBufAllocator.DEFAULT.directBuffer(capacity, capacity)
       var handedOff = false
       try {
         val packet = bytes.nioBuffer(0, capacity)
-        val proof = crypto.encodeBlock(block, map, part, ctx.taskAttemptId(), sequence, packet)
-        totals(part) = totals(part) + proof
-        sizes(part) = Math.addExact(sizes(part), length.toLong)
-        sequence = Math.incrementExact(sequence)
+        encode(packet)
         if (!direct) capture.add(part, packet)
-        val staged = direct && capture.offer(part, packet) { saved =>
-          live = true
-          sendCaptured(client, id, map, attempt, maps, reducers, saved)
-        }
-        if (!staged) {
-          live = true
-          val destination = client
-          val release = new Runnable { def run(): Unit = { bytes.release(); () } }
-          // pushRawData owns release on every path including exception, zero and retry.
-          handedOff = true
-          require(destination.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
-            "Celeborn rejected a native frame")
-        }
+        val destination = client
+        val release = new Runnable { def run(): Unit = { bytes.release(); () } }
+        // pushRawData owns release on every path including exception, zero and retry.
+        handedOff = true
+        require(destination.pushRawData(id, map, attempt, part, packet, maps, reducers, release) > 0,
+          "Celeborn rejected a native frame")
       } finally if (!handedOff) bytes.release()
     }
 
@@ -141,6 +148,8 @@ private[ha] object NativeFrames {
     private var frames: CelebornIO.Frames = _
     private var block = ByteBuffer.allocate(0)
     private var id = 0
+    private var previous: Seal = _
+    private var key: FrameCipher = _
     private var archive = false
     private var closed = false
 
@@ -160,7 +169,12 @@ private[ha] object NativeFrames {
           val retry = ctx.attemptNumber() > 0 || ctx.stageAttemptNumber() > 0
           val packets = if (retry) None else cached.get(reducer)
           archive = packets.isEmpty && seal.useArchive(remote.app, retry)
-          val key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
+          // AQE can place multiple adjacent reducers of one generation in
+          // this task. Keep exactly one decryptor, local to this stream.
+          if (previous ne seal) {
+            key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
+            previous = seal
+          }
           val source = packets match {
             case Some(blocks) => InlineArchive.open(blocks.iterator)
             case None if archive => seal.archive.get.open(cursor, reducer)

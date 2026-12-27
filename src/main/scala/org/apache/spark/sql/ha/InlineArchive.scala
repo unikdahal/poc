@@ -19,23 +19,30 @@ private[ha] final class MapCapture(limit: Int) {
     ()
   }
 
-  // On the first overflow hand off the entire retained prefix before the
-  // caller sends the current packet. Subsequent packets bypass capture.
   def offer(reducer: Int, packet: ByteBuffer)(spill: CapturedBlock => Unit): Boolean =
-    blocks.exists { list =>
-      val size = packet.remaining()
+    reserve(reducer, packet.remaining())(spill).exists { target =>
+      target.put(packet.duplicate())
+      true
+    }
+
+  // A direct writer can encrypt straight into its result array. There is
+  // one producer under the pusher lock. Only a successful finish publishes
+  // these bytes. On first overflow hand off the entire completed prefix.
+  def reserve(reducer: Int, size: Int)(spill: CapturedBlock => Unit): Option[ByteBuffer] = {
+    require(size > 0)
+    blocks.flatMap { list =>
       if (size > remaining || list.length >= 256) {
         blocks = None
         list.foreach(spill)
-        false
+        None
       } else {
         val bytes = new Array[Byte](size)
-        packet.duplicate().get(bytes)
         list += CapturedBlock(reducer, bytes)
         remaining -= size
-        true
+        Some(ByteBuffer.wrap(bytes))
       }
     }
+  }
 
   def result: Option[Array[CapturedBlock]] = blocks.map(_.toArray)
 }

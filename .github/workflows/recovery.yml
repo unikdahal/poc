@@ -61,7 +61,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [release, kubernetes, gateways, benchmark, promotion, adbc, routed, planner, kyuubi, polaris, image, s3, hybrid, concurrent]
+        suite: [release, kubernetes, s3, routed, gateways, benchmark, promotion, adbc, planner, kyuubi, polaris, image, hybrid, concurrent]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -158,13 +158,32 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+      - name: Verify and package the gateway implementation and delivery client
+        if: success() && (matrix.suite == 'gateways' || matrix.suite == 'adbc' || matrix.suite == 'kyuubi' || matrix.suite == 'routed')
+        run: |
+          mkdir target/gateway
+          cp target/batch-ha-0.1.0.jar target/gateway/batch-ha-gateways-0.1.0.jar
+          cp clients/flight_recovery.py docs/sql.md target/gateway/
+          jar tf target/gateway/batch-ha-gateways-0.1.0.jar > target/gateway.classes
+          grep -Fx 'org/apache/spark/sql/ha/RecoveryFlightProducer.class' target/gateway.classes
+          grep -Fx 'org/apache/spark/sql/ha/KyuubiFlightOperations.class' target/gateway.classes
+          grep -Fx 'org/apache/kyuubi/engine/spark/operation/RecoveringBackendService.class' target/gateway.classes
+          (cd target/gateway && sha256sum *.jar flight_recovery.py sql.md > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cp target/gateway/SHA256SUMS "${{ matrix.suite }}.digest"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: success() && matrix.suite == 'gateways'
+        with:
+          name: batch-ha-gateways-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/gateway/
+          if-no-files-found: error
+          retention-days: 7
       - name: Record independent distribution digest
         if: success() && (matrix.suite == 'image' || matrix.suite == 'release' || matrix.suite == 'kubernetes')
         run: |
           sha256sum -c target/batch-ha-0.1.0.tar.gz.sha256
           cp target/batch-ha-0.1.0.tar.gz.sha256 "${{ matrix.suite }}.digest"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: success() && (matrix.suite == 'image' || matrix.suite == 'release' || matrix.suite == 'kubernetes')
+        if: success() && (matrix.suite == 'image' || matrix.suite == 'release' || matrix.suite == 'kubernetes' || matrix.suite == 'gateways' || matrix.suite == 'adbc' || matrix.suite == 'kyuubi' || matrix.suite == 'routed')
         with:
           name: release-proof-${{ matrix.suite }}-${{ github.sha }}
           path: '*.digest'
@@ -183,3 +202,9 @@ jobs:
           cat release.digest image.digest kubernetes.digest
           cmp release.digest image.digest
           cmp release.digest kubernetes.digest
+      - name: Require identical gateway bytes on the API and three process test runners
+        run: |
+          cat gateways.digest adbc.digest kyuubi.digest routed.digest
+          cmp gateways.digest adbc.digest
+          cmp gateways.digest kyuubi.digest
+          cmp gateways.digest routed.digest

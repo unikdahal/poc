@@ -7,6 +7,18 @@ import org.junit.Assert._
 import org.junit.Test
 
 class QueryTest {
+  @Test def remoteShuffleRequiresAuthentication(): Unit = {
+    Seq("spark://example.org:7077", "k8s://https://kubernetes.default.svc:443").foreach { master =>
+      val conf = new org.apache.spark.SparkConf(false).setMaster(master)
+        .set("spark.celeborn.client.application.unregister.enabled", "false")
+      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = false))
+      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = true))
+      conf.set("spark.celeborn.auth.enabled", "true")
+      assertTrue(Batch.shuffleSettings(conf, retained = false).authEnabledOnClient)
+      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = true))
+    }
+  }
+
   @Test def requireBoundInputs(): Unit = {
     def validate(sql: String): Unit =
       Driver.validateInputs(CatalystSqlParser.parseQuery(sql), Set("source"))

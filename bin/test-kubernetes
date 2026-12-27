@@ -69,6 +69,10 @@ cat >/tmp/celeborn.conf <<CONF
 celeborn.master.host $POD_IP
 celeborn.master.port 9097
 celeborn.master.endpoints $POD_IP:9097
+celeborn.auth.enabled true
+celeborn.internal.port.enabled true
+celeborn.master.internal.endpoints $POD_IP:19097
+celeborn.master.internal.port 19097
 celeborn.worker.host $POD_IP
 celeborn.worker.storage.dirs /tmp/disk:capacity=2g
 celeborn.worker.storage.disk.reserve.size 32m
@@ -104,6 +108,7 @@ def job(ip):
     props = (Path(__file__).resolve().parents[1] / "examples/rollup.properties").read_text()
     config = dict(line.split("=", 1) for line in props.splitlines() if line and not line.startswith("#"))
     config.update({"mode": "production", "spark.master": "k8s://https://kubernetes.default.svc:443",
+                   "spark.celeborn.auth.enabled": "true",
                    "leaseSeconds": "20", "spark.celeborn.master.endpoints": ip + ":9097",
                    "spark.kubernetes.container.image.pullPolicy": "Never", "sharedFileSystem": "true",
                    "output": "/shared/" + NS, "spark.executor.instances": "1",

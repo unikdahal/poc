@@ -51,8 +51,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   }
   require(!retained || options.get("mode").contains("local"),
     "Use archive or hybrid for shared SQL engines. Retained shuffle requires unauthenticated Celeborn")
-  require(!retained || (!conf.getBoolean("spark.celeborn.client.application.unregister.enabled", true)
-    && !org.apache.spark.shuffle.celeborn.SparkUtils.fromSparkConf(conf).authEnabledOnClient))
+  Batch.shuffleSettings(conf, retained)
   private val inputs = options.collect { case (k, v) if k.startsWith("input.") => k.drop(6) -> v }
   require(inputs.keys.forall(_.matches("[a-z][a-z0-9_]{0,63}")))
   // A configured catalog is a connection, not a grant. The service resolver

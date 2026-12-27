@@ -146,9 +146,7 @@ private[ha] final class Batch(config: String, val id: String) {
     IcebergSnapshots.configure(conf, options)
     if (kubernetes) KubernetesDriver.configure(conf)
     if (retained) conf.set("spark.celeborn.client.application.unregister.enabled", "false")
-    val ce = SparkUtils.fromSparkConf(conf)
-    require(!retained || (!ce.applicationUnregisterEnabled && !ce.authEnabledOnClient),
-      "Retained locations require a private Celeborn deployment without client authentication")
+    val ce = Batch.shuffleSettings(conf, retained)
     require(!ce.clientShuffleIntegrityCheckEnabled,
       "The retained reader uses its own end-to-end proofs and cannot call a previous manager")
     conf
@@ -156,6 +154,20 @@ private[ha] final class Batch(config: String, val id: String) {
 }
 
 private[ha] object Batch {
+  /** The pinned manager cannot transfer an application secret between terms.
+    * A remote cluster must never silently fall back to anonymous retained reads.
+    * Only Spark's in-process and local-cluster test masters can use that mode. */
+  def shuffleSettings(conf: SparkConf, retained: Boolean): org.apache.celeborn.common.CelebornConf = {
+    val ce = SparkUtils.fromSparkConf(conf)
+    val master = conf.get("spark.master")
+    val local = master == "local" || master.startsWith("local[") || master.startsWith("local-cluster[")
+    require(local || ce.authEnabledOnClient,
+      "Distributed recovery requires an authenticated Celeborn deployment and spark.celeborn.auth.enabled=true")
+    require(!retained || (local && !ce.applicationUnregisterEnabled && !ce.authEnabledOnClient),
+      "Retained-only shuffle is restricted to isolated local recovery tests")
+    ce
+  }
+
   def queries(settings: Map[String, String]): Map[String, String] = {
     require(Seq("steps", "sql", "sqlFile").count(settings.contains) == 1,
       "Supply exactly one of sql, sqlFile or steps")
@@ -193,9 +205,7 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
   def writer(): Endpoint = synchronized {
     require(!closed, "Closed shuffle manager")
     if (manager.isEmpty) {
-      val settings = SparkUtils.fromSparkConf(conf)
-      require(!retained || (!settings.applicationUnregisterEnabled && !settings.authEnabledOnClient),
-        "Retained reads require an isolated persistent application")
+      val settings = Batch.shuffleSettings(conf, retained)
       manager = Some(new LifecycleManager(app, settings))
     }
     endpoint(manager.get)

@@ -21,9 +21,9 @@ private[ha] object NativeFrames {
   val Block = -1
   private val Overhead = 16 + 4 + 32
 
-  def write(writer: RecoveryWriter, planId: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
+  def write(writer: RecoveryWriter, planId: Int, captureBytes: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
-    val pusher = new Pusher(remote, id, first, maps, reducers, ctx)
+    val pusher = new Pusher(remote, id, first, maps, reducers, ctx, captureBytes)
     try {
       writer.write(ctx, input, planId, pusher)
       pusher.receipt
@@ -34,7 +34,8 @@ private[ha] object NativeFrames {
     * task thread-local state here. A complete block is signed, encrypted and handed
     * to the client before releasing the borrowed native frame. */
   private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
-      reducers: Int, ctx: TaskContext) extends CelebornMapOutputPusher {
+      reducers: Int, ctx: TaskContext, captureBytes: Int) extends CelebornMapOutputPusher {
+    private val capture = new MapCapture(captureBytes)
     private val client = remote.taskClient(ctx)
     private val crypto = remote.key.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
@@ -64,6 +65,7 @@ private[ha] object NativeFrames {
       try {
         val packet = bytes.nioBuffer(0, capacity)
         val proof = crypto.encodeBlock(block, map, part, ctx.taskAttemptId(), sequence, packet)
+        capture.add(part, packet)
         totals(part) = totals(part) + proof
         sizes(part) = Math.addExact(sizes(part), length.toLong)
         sequence = Math.incrementExact(sequence)
@@ -87,7 +89,7 @@ private[ha] object NativeFrames {
     }
     def receipt: Receipt = synchronized {
       require(committed)
-      Receipt(map, attempt, totals)
+      Receipt(map, attempt, totals, capture.result)
     }
   }
 

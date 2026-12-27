@@ -229,57 +229,69 @@ private[ha] object Archive {
     packs.result()
   }
 
-  /** An independent Spark job streams the committed Celeborn data directly into immutable
-    * shared files. A failed task leaves an unreferenced file. Only successful attempts'
-    * paths are eligible for the fenced seal transaction. No shuffle rows reach the driver.
-    */
+  // Both paths authenticate every packet against the winning attempt, verify
+  // the full reducer proof and hash exactly the bytes written to storage.
+  private[ha] def writePack(conf: Configuration, endpoint: Endpoint, base: String,
+      seal: Seal, fields: Int, first: Int, end: Int)(sourceFor: Int => InputStream): Pack = {
+    val path = Storage.uniquePath(new Path(base, seal.shuffle.toString), ".pack")
+    val offsets = new Array[Long](end - first + 1)
+    val digests = new Array[String](end - first)
+    val crypto = endpoint.key.cipher(endpoint.app, seal.shuffle)
+    val length = Storage.writeFile(conf, path) { raw =>
+      val sha = MessageDigest.getInstance("SHA-256")
+      val output = new BufferedOutputStream(new DigestOutputStream(raw, sha), 64 * 1024)
+      (first until end).foreach { reducer =>
+        if (seal.totals(reducer).bytes > 0) {
+          val source = sourceFor(reducer)
+          val tee = new FilterInputStream(source) {
+            override def read(): Int = {
+              val b = super.read()
+              if (b >= 0) output.write(b)
+              b
+            }
+            override def read(bytes: Array[Byte], off: Int, len: Int): Int = {
+              val n = super.read(bytes, off, len)
+              if (n > 0) output.write(bytes, off, n)
+              n
+            }
+          }
+          val rows = new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto),
+            reducer, Some(seal.winners))
+          Utils.tryWithSafeFinally(rows.verifyRemaining())(rows.close())
+          output.flush()
+        }
+        offsets(reducer - first + 1) = raw.getPos
+        digests(reducer - first) = java.util.HexFormat.of().formatHex(sha.digest())
+      }
+    }
+    require(length == offsets.last, "Checkpoint offset mismatch")
+    Pack(first, path.toString, offsets, digests)
+  }
+
   def persist(sc: SparkContext, endpoint: Endpoint, base: String, seal: Seal, fields: Int,
-      target: Long): Seal = {
+      target: Long, inline: Option[InlineArchive]): Seal = {
     val start = System.nanoTime()
     val groups = grouping(seal.totals, target)
-    val conf = new SerializableConfiguration(sc.hadoopConfiguration)
-    val packs = sc.parallelize(groups, groups.length).map { case (first, end) =>
-      val ctx = TaskContext.get()
-      val path = Storage.uniquePath(new Path(base, seal.shuffle.toString), ".pack")
-      val offsets = new Array[Long](end - first + 1)
-      val digests = new Array[String](end - first)
-      lazy val client = endpoint.taskClient(ctx)
-      val crypto = endpoint.key.cipher(endpoint.app, seal.shuffle)
-      val length = Storage.writeFile(conf.value, path) { raw =>
-        val sha = MessageDigest.getInstance("SHA-256")
-        val output = new BufferedOutputStream(new DigestOutputStream(raw, sha), 64 * 1024)
-        (first until end).foreach { reducer =>
-          if (seal.totals(reducer).bytes > 0) {
-            val source = CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
-            val tee = new FilterInputStream(source) {
-              override def read(): Int = {
-                val b = super.read()
-                if (b >= 0) output.write(b)
-                b
-              }
-              override def read(bytes: Array[Byte], off: Int, len: Int): Int = {
-                val n = super.read(bytes, off, len)
-                if (n > 0) output.write(bytes, off, n)
-                n
-              }
-            }
-            val rows = new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto),
-              reducer, Some(seal.winners))
-            Utils.tryWithSafeFinally(rows.verifyRemaining())(rows.close())
-            output.flush()
+    val packs = inline match {
+      case Some(capture) =>
+        require(fields == NativeFrames.Block && groups.size == 1 && capture.ready)
+        Array(writePack(sc.hadoopConfiguration, endpoint, base, seal, fields, 0,
+          seal.totals.length)(capture.open))
+      case None =>
+        val conf = new SerializableConfiguration(sc.hadoopConfiguration)
+        sc.parallelize(groups, groups.length).map { case (first, end) =>
+          val ctx = TaskContext.get()
+          lazy val client = endpoint.taskClient(ctx)
+          writePack(conf.value, endpoint, base, seal, fields, first, end) { reducer =>
+            CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
           }
-          offsets(reducer - first + 1) = raw.getPos
-          digests(reducer - first) = java.util.HexFormat.of().formatHex(sha.digest())
-        }
-      }
-      require(length == offsets.last, "Checkpoint offset mismatch")
-      Pack(first, path.toString, offsets, digests)
-    }.collect()
+        }.collect()
+    }
     val archive = Archive(endpoint.app, packs)
     archive.validate(seal.totals)
     val elapsed = (System.nanoTime() - start) / 1000000L
     println(s"HA CHECKPOINT shuffle=${seal.shuffle} bytes=${packs.map(_.offsets.last).sum} " +
-      s"files=${packs.length} ms=$elapsed")
+      s"files=${packs.length} ms=$elapsed inline=${inline.isDefined}")
     seal.copy(archive = Some(archive))
   }
 }

@@ -101,17 +101,21 @@ case class Proof(bytes: Long = 0, rows: Long = 0, high: Long = 0, low: Long = 0)
     Math.addExact(rows, that.rows), high + that.high, low + that.low)
 }
 
-case class Receipt(map: Int, attempt: Int, reducers: Array[Proof])
+case class Receipt(map: Int, attempt: Int, reducers: Array[Proof],
+    blocks: Option[Array[CapturedBlock]] = None)
 
 /** Spark invokes the result handler once per accepted map. Fold each vector immediately
-  * so that retained driver state is proportional to maps + reducers. */
-private[ha] final class Receipts(maps: Int, reducers: Int) {
+  * so that retained state scales with maps + reducers plus one capped encrypted pack. */
+private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0) {
+  private val capture = if (perMap > 0) Some(new InlineArchive(maps, reducers, perMap)) else None
+  def inline: Option[InlineArchive] = capture.filter(_.ready)
   val attempts: Array[Int] = Array.fill(maps)(-1)
   val totals: Array[Proof] = Array.fill(reducers)(Proof())
 
   def accept(index: Int, receipt: Receipt): Unit = {
     require(index == receipt.map && attempts(index) == -1 && receipt.attempt >= 0)
     require(receipt.reducers.length == totals.length)
+    capture.foreach(_.accept(receipt))
     attempts(index) = receipt.attempt
     var r = 0
     while (r < totals.length) {

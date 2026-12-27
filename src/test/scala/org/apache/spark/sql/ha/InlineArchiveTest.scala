@@ -1,0 +1,84 @@
+package org.apache.spark.sql.ha
+
+import java.nio.{ByteBuffer, ByteOrder}
+import java.nio.file.Files
+import javax.crypto.AEADBadTagException
+
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
+import org.junit.Assert._
+import org.junit.Test
+
+class InlineArchiveTest {
+  @Test def capsAreIndependentOfShuffleSize(): Unit = {
+    val max = InlineArchive.Max
+    def allowance(maps: Int = 8, reducers: Int = 8, ranges: Int = 1, limit: Long = max,
+        result: Long = 1024L * max): Int =
+      InlineArchive.perMap(limit, result, maps, reducers, ranges)
+    assertEquals(max / 8, allowance())
+    assertEquals(max / 8, allowance(result = 0))
+    assertEquals(0, allowance(result = max))
+    assertEquals(0, allowance(limit = 0))
+    assertEquals(0, allowance(maps = 65))
+    assertEquals(0, allowance(reducers = 129))
+    assertEquals(0, allowance(ranges = 2))
+    assertThrows(classOf[IllegalArgumentException], () => allowance(limit = max + 1))
+    val capture = new MapCapture(4)
+    val direct = ByteBuffer.allocateDirect(8).putLong(42L)
+    direct.flip()
+    direct.position(4)
+    capture.add(0, direct)
+    assertEquals(4, direct.position())
+    assertEquals(42, ByteBuffer.wrap(capture.result.get.head.packet).getInt())
+    capture.add(0, direct)
+    assertTrue(capture.result.isEmpty)
+    val receipts = new Receipts(2, 1, 4)
+    receipts.accept(0, Receipt(0, 5, Array(Proof()), Some(Array.empty)))
+    receipts.accept(1, Receipt(1, 6, Array(Proof()), capture.result))
+    receipts.verify(Array(5, 6))
+    assertTrue(receipts.inline.isEmpty)
+  }
+
+  @Test def onlyCompleteAuthenticatedWinnerBytesReachThePack(): Unit = {
+    val root = Files.createTempDirectory("ha-inline")
+    val conf = new Configuration()
+    val secret = root.resolve("key")
+    Files.write(secret, new Array[Byte](32))
+    val ep = Endpoint("producer", "", 0, "", "", KeyRef.admit(secret.toString))
+    val crypto = ep.key.cipher(ep.app, 2)
+    val accepted = new Receipts(2, 2, 512)
+    try {
+      // Task result delivery order need not be map order.
+      for (i <- Seq(1, 0)) {
+        val block = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+        block.putLong(16).putLong(1).putLong(i.toLong)
+        block.flip()
+        val packet = ByteBuffer.allocateDirect(128)
+        val proof = crypto.encodeBlock(block, i, 1, 40L + i, 0, packet)
+        val copy = new MapCapture(512)
+        copy.add(1, packet)
+        packet.put(0, 99.toByte)
+        accepted.accept(i, Receipt(i, 40 + i, Array(Proof(), proof), copy.result))
+      }
+      accepted.verify(Array(40, 41))
+      val seal = Seal(2, 0, accepted.attempts, accepted.totals, Array(Array.empty[String], Array("live")))
+      val inline = accepted.inline.get
+      def write(s: Seal, open: Int => java.io.InputStream) =
+        Archive.writePack(conf, ep, root.toString, s, NativeFrames.Block, 0, 2)(open)
+      val pack = write(seal, inline.open)
+      val archive = Archive(ep.app, Array(pack))
+      archive.validate(seal.totals)
+      val frames = new CelebornIO.Frames(archive.open(conf, 1), NativeFrames.Block, seal.totals(1),
+        Some(ep.key.cipher(ep.app, 2)), 1, Some(seal.winners))
+      assertEquals(1L, frames.nextBlock().getLong(16))
+      assertEquals(0L, frames.nextBlock().getLong(16))
+      assertFalse(frames.hasNext)
+      assertThrows(classOf[IllegalArgumentException], () =>
+        write(seal.copy(winners = Array(40, 42)), inline.open))
+      val bytes = inline.open(1).readAllBytes()
+      bytes(38) = (bytes(38) ^ 1).toByte
+      assertThrows(classOf[AEADBadTagException], () =>
+        write(seal, _ => new java.io.ByteArrayInputStream(bytes)))
+    } finally new Path(root.toUri).getFileSystem(conf).delete(new Path(root.toUri), true)
+  }
+}

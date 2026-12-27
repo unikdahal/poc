@@ -233,6 +233,10 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }
     val format = if (native) "comet-ipc" else "spark-row"
     val source = if (policy.hybrid) "hybrid" else if (shuffle.retained) "celeborn" else "archive"
+    val sc = SparkSession.active.sparkContext
+    val captureLimit = if (!native || shuffle.retained) 0L
+      else sc.getConf.getSizeAsBytes("spark.ha.inlineArchiveBytes", "512k")
+    val maxResult = sc.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
@@ -241,13 +245,14 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
         case None =>
           val remote = RecoveryMetrics.timed("manager")(shuffle.writer())
           val count = spec.count(first)
-          val committed = pipeline.produce {
+          val perMap = InlineArchive.perMap(captureLimit, maxResult, count, spec.reducers, spec.starts.size)
+          val (committed, inline) = pipeline.produce {
             val id = store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
             // Register even if every mapper is empty. The remote manager must know the expected
             // number of maps before it can distinguish empty output from an unknown shuffle.
             RecoveryMetrics.timed("register")(remote.client.getPartitionLocation(id, count, layout.numPartitions))
-            val receipts = new Receipts(count, layout.numPartitions)
+            val receipts = new Receipts(count, layout.numPartitions, perMap)
             val reducers = layout.numPartitions
             RecoveryMetrics.timed("producer") {
               if (native) {
@@ -257,7 +262,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 val planId = input.context.newShuffleId()
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                    NativeFrames.write(writer, planId, remote, id, first, count, reducers, ctx, blocks),
+                    NativeFrames.write(writer, planId, perMap, remote, id, first, count, reducers, ctx, blocks),
                   first until (first + count), receipts.accept _)
               } else {
                 rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],
@@ -266,17 +271,24 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                   first until (first + count), receipts.accept _)
               }
             }
-            RecoveryMetrics.timed("commit")(CelebornIO.seal(remote, id, first, reducers, receipts))
+            val committed = RecoveryMetrics.timed("commit") {
+              CelebornIO.seal(remote, id, first, reducers, receipts)
+            }
+            committed -> receipts.inline
           }
           val id = committed.shuffle
           val fields = if (native) NativeFrames.Block else attrs.size
           val seal = if (shuffle.retained) committed
             else pipeline.archive {
-              RecoveryMetrics.timed("checkpoint")(Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes))
+              RecoveryMetrics.timed("checkpoint") {
+                Archive.persist(rdd.context, remote, base, committed, fields, policy.packBytes, inline)
+              }
             }
           val data = Codec.encode(if (shuffle.retained || policy.hybrid) seal else seal.durable)
           val item = s"seal/$key/$first"
-          RecoveryMetrics.timed("seal")(store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum)))
+          RecoveryMetrics.timed("seal") {
+            store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
+          }
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, seal, Digest(data))
       }
@@ -293,7 +305,6 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     counters("mapsReused").set(reused)
     counters("archiveBytes").set(stored)
     counters("materializationTime").set((System.nanoTime() - start) / 1000000L)
-    val sc = SparkSession.active.sparkContext
     SQLMetrics.postDriverMetricUpdates(sc, sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
       counters.values.toSeq)
     finished

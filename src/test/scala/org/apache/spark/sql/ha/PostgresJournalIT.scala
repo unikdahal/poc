@@ -17,7 +17,8 @@ object PostgresJournalIT {
         stmt.execute("revoke create on schema public from public")
         stmt.execute(s"grant usage on schema public to $role")
         stmt.execute(s"grant select on ha_schema_versions to $role")
-        stmt.execute(s"grant select,insert,update,delete on ha_runs,ha_attempts,ha_quarantine,ha_artifacts,ha_operations to $role")
+        stmt.execute(s"grant select,insert,update on ha_runs to $role")
+        stmt.execute(s"grant select,insert,update,delete on ha_attempts,ha_quarantine,ha_artifacts,ha_operations to $role")
       }
     }
     val props = new Properties

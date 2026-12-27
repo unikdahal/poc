@@ -23,6 +23,10 @@ The [migration runner](../src/main/scala/org/apache/spark/sql/ha/JournalMigratio
 
 ## Publication and cursor consistency
 
+The built-in pool uses the implicit PostgreSQL transaction for first-term artifact inserts, lease renewal, counter allocation, status and single-item reads. Each is one complete statement. A first-term insert collision changes nothing. The caller reacquires the owner lock, verifies the lease again and compares the full winning value and digest. Later terms keep the lock across the insert and comparison. External pools retain explicit transactions for transaction-local timeouts and durability settings. A connection loss after a write still has an ambiguous outcome.
+
+Final publication of a batch result, an append receipt or a shuffle-only stream digest uses one fenced PostgreSQL statement. The attempt must still be open. When the output key already exists, the transaction compares the stored digest and full content in a fresh read under the same lock. A conflict rolls back the attempted status change. Non-final steps keep the attempt open.
+
 For a durable Arrow result the engine compresses and hashes the manifest before locking the owner. A single PostgreSQL statement verifies the live term after acquiring its lock, sets the page count, inserts the manifest, finishes the attempt and marks the run successful. Each write consumes the previous write’s returned row. Missing prerequisites abort the transaction. Cancellation uses the same run lock. An uncertain commit is resolved by looking up the original immutable request.
 
 A separate statement locks the operation row and advances only the contiguous page. Repeating a committed page returns the current position without rewriting it. A gap, post-expiry ACK or index past the final page fails. The [journal measurements](qualification.md#postgresql-cost-and-contention) include cold and warm behavior and the lost-commit tests.

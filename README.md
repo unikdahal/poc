@@ -42,7 +42,7 @@ flowchart LR
 | `shuffleStorage` | What is persisted | Failure coverage |
 | --- | --- | --- |
 | `archive` (default) | Verified encrypted packs indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. [Direct archives](docs/architecture.md#direct-archive-for-small-native-aggregations) can omit worker pushes for bounded native results. |
-| `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
+| `hybrid` | Full worker descriptors and verified encrypted packs | Live reads or optional verified receipts on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
 Distributed Spark engines require authenticated Celeborn with archive or hybrid. Each term uses a fresh application identity. Only local Spark fixtures can use retained-only recovery. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Retained-only recovery cannot transfer authenticated credentials in the pinned server and is unsuitable for a shared production deployment. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.

@@ -293,7 +293,7 @@ object Driver {
       val step = batch.steps.head
       val intent = RecoverySQL.execute(spark, batch.options(s"sql.$step"), step,
         batch.inputs.keySet, shuffle, db, owner, batch.options, batch.checkpoints,
-        batch.requireProtection.contains(step))(sink.get.stage)
+        batch.requireProtection.contains(step), writer = true)(sink.get.stage)
       sink.get.publish(intent)
       return
     }
@@ -311,7 +311,7 @@ object Driver {
         case None => journal.adopt().getOrElse {
           RecoverySQL.execute(spark, batch.options(s"sql.$step"), step,
             batch.inputs.keySet ++ batch.steps.take(index), shuffle, db, owner,
-            batch.options, batch.checkpoints, batch.requireProtection.contains(step)) { data =>
+            batch.options, batch.checkpoints, batch.requireProtection.contains(step), writer = true) { data =>
             val output = journal.intent(data.schema.json)
             data.write.mode("errorifexists").parquet(output.path)
             journal.complete(output)

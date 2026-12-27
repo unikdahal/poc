@@ -54,7 +54,7 @@ object RecoverySQL {
   private[ha] def execute[A](spark: SparkSession, query: String, step: String,
       inputs: Set[String], shuffle: DriverShuffle, db: RunStore, owner: Owner,
       options: Map[String, String], checkpointRoot: String, required: Boolean,
-      prepareInputs: LogicalPlan => Unit = _ => ())
+      prepareInputs: LogicalPlan => Unit = _ => (), writer: Boolean = false)
       (consume: DataFrame => A): A = spark.withActive {
     val data = RecoveryMetrics.timed("planning") {
       Replay.checkText(query)
@@ -81,9 +81,11 @@ object RecoverySQL {
         recovery.pinRoots(plan, required)
         if (options.get("mode").contains("local")) println(s"HA PLAN step=$step\n${plan.treeString}")
         SQLExecution.withNewExecutionId(data.queryExecution, Some(s"ha-$step")) {
-          // Bind consumers to this exact physical plan. A second optimization
-          // by DataFrameWriter or a fetch limit must not change the admitted roots.
-          consume(spark.internalCreateDataFrame(data.queryExecution.toRdd, data.schema))
+          // Internal readers consume this exact QueryExecution via toRdd or collect.
+          // Only DataFrameWriter needs a separate RDD leaf to prevent it from
+          // reoptimizing the already admitted query inside the write command.
+          if (writer) consume(spark.internalCreateDataFrame(data.queryExecution.toRdd, data.schema))
+          else consume(data)
         }
       } catch {
         case NonFatal(e) => RunStore.preserve(e)(recovery.invalidate(e)); throw e

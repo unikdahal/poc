@@ -41,13 +41,13 @@ flowchart LR
 
 | `shuffleStorage` | What is persisted | Failure coverage |
 | --- | --- | --- |
-| `archive` (default) | Verified, encrypted packs copied by executors and indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. New pushes still need Celeborn. |
+| `archive` (default) | Verified encrypted packs indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. New pushes still need Celeborn. |
 | `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
 Distributed Spark engines require authenticated Celeborn with archive or hybrid. Each term uses a fresh application identity. Only local Spark fixtures can use retained-only recovery. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Retained-only recovery cannot transfer authenticated credentials in the pinned server and is unsuitable for a shared production deployment. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
 
-On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. The writer encrypts a borrowed IPC buffer into pooled direct memory and hands it to Celeborn. Encryption providers and the recovery decoder can still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
+On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. The writer encrypts a borrowed IPC buffer into pooled direct memory and hands it to Celeborn. Small single-range native exchanges may also return up to 512 KiB of ciphertext in winning map receipts so the driver can verify and archive them without another Spark job. See the [limits and opt-out](docs/architecture.md#latency-controls). Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
 
 ## Build the pinned forks
 

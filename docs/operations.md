@@ -31,6 +31,7 @@ The [Kubernetes example](../deploy/kubernetes/job.properties) uses HDFS. Provide
 | `strict` | `true` | Check protected root identity and pause on recognized retained or archive read failure. Conservative operator intervention is the default. |
 | `rangeMaps` | `256` | Maximum maps per stable file range. Set 0 to disable splitting. Other exchanges form one generation. |
 | `rangeConcurrency` | `2` | Maximum concurrent producer jobs per query, 1–16. |
+| `spark.ha.inlineArchiveBytes` | `512k` | Maximum accepted encrypted map payload per eligible native exchange for driver-side pack verification. Use `0` to require executor verification. [Limits and capacity](architecture.md#latency-controls). |
 | `archiveConcurrency` | `1` | Maximum concurrent archive jobs per query, 1–16. |
 | `asyncCheckpoint` | `true` | Admit extra ranges while the archive slots are busy. For fully serial execution also set `rangeConcurrency=1`. |
 | `adaptiveRanges` | `false` | Size the first layout from cluster parallelism, bounded by `rangeMaps`. Persist the choice for partial takeover. |

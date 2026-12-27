@@ -267,12 +267,15 @@ sequenceDiagram
     D->>D: Match winners and reducer totals
     alt Retain in Celeborn
       D->>D: Keep descriptors and winners, zero checkpoint bytes
-    else Durable archive
+    else Small native exchange with all winning packets
+      D->>D: Authenticate ciphertext and verify reducer proofs
+      D->>FS: Write one immutable pack
+    else Distributed archive
       D->>V: Parallel checkpoint job
-    C-->>V: Committed encrypted bytes
-    V->>V: Decrypt, verify and check completeness
-    V->>FS: Stream original ciphertext to unique files
-    V-->>D: Successful pack paths, offsets and digests
+      C-->>V: Committed encrypted bytes
+      V->>V: Decrypt, verify and check completeness
+      V->>FS: Stream original ciphertext to unique files
+      V-->>D: Successful pack paths, offsets and digests
     end
     D->>DB: One fenced insert of seal and counters
     DB-->>D: Commit acknowledged
@@ -282,7 +285,7 @@ sequenceDiagram
 1. The driver persists the layout before launch. It allocates an ID from a database counter and registers even a range whose maps might all be empty. Abandoned IDs are never reassigned.
 2. Comet-native producers evaluate their partition expressions in DataFusion. On the row path [CelebornIO](../src/main/scala/org/apache/spark/sql/ha/CelebornIO.scala) evaluates Spark's own hash partition expression and converts rows into `UnsafeRow`. Each push has a range-local map ID and the exact Spark task attempt ID. Overflow in the 32-bit Celeborn attempt representation fails the producer.
 3. Spark's accepted results are folded into one winner vector and one array of reducer totals. Duplicates, gaps, conflicting winners, failed-batch exclusions or a nonempty reducer without file locations fail acceptance. A lone `mapperEnd` acknowledgment is insufficient.
-4. In archive and hybrid modes [Archive.persist](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) schedules a separate distributed job. Each task reads committed reducer files, validates the bytes and writes one immutable pack with a unique task-attempt suffix. Pack boundaries follow estimated plaintext bytes or 128 reducers. A single reducer can exceed the target. The driver receives paths and offsets, never row payloads.
+4. For a small native exchange, [InlineArchive](../src/main/scala/org/apache/spark/sql/ha/InlineArchive.scala) copies the encrypted packets into bounded Spark map receipts before handing the direct buffers to Celeborn. Once the committed attempts match, the driver can verify the winning data and write one pack. It sees decrypted IPC during verification. One oversized or incomplete receipt discards the optimization for the entire exchange. [Archive.persist](../src/main/scala/org/apache/spark/sql/ha/Archive.scala) otherwise schedules a distributed job to read committed reducer files and write immutable packs. Both paths check the authenticated map, attempt, reducer, sequence, frame hash, total bytes and completeness. Invalid proofs fail the exchange. Neither path publishes a partial pack.
 5. After the selected policy completes, `RunStore.seal` checks ownership and commits the seal and byte/map counters together. The archive record retains a digest of the original locations and the successful pack descriptors. A retained seal includes full locations. A hybrid seal contains both descriptors. Neither path calls the old lifecycle manager.
 
 | Crash boundary | What a successor may do |
@@ -294,7 +297,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The first driver generates a run-specific Celeborn application identity in the fenced run record. Each Spark application has a new Spark application ID. In `shuffleStorage=celeborn` the private HA lifecycle manager in each application uses the same stored Celeborn namespace and resumes heartbeats before catalog validation. Every new physical shuffle ID comes from `RunStore.allocate`, even after an ambiguous commit. A delayed task from an old term can write only to the ID it received. No driver asks a fresh lifecycle manager to reconstruct accepted attempts.
+The first driver generates a run-specific Celeborn application identity in the fenced run record. Each Spark application has a new Spark application ID. In `shuffleStorage=celeborn` the private HA lifecycle manager in each application uses the same stored Celeborn namespace and resumes heartbeats before catalog validation. Every physical shuffle ID comes from the fenced run counter through `reserveLayout` or `allocate`. A replacement uses a fresh ID for unsealed work, including after ambiguous commits. A delayed task from an old term can write only to the ID it received. No driver asks a fresh lifecycle manager to reconstruct accepted attempts.
 
 ```mermaid
 sequenceDiagram
@@ -457,19 +460,27 @@ A run UUID is distinct from the operator's ID and the Spark application ID. The 
 
 ### Cost model
 
-For `M` maps, `R` reducers and a stable file range of width `W`, an exchange requires `ceil(M / W)` independently schedulable generations. Each generation schedules the producer. Archive mode adds a distributed verification job. Reducing W lowers potential lost map work but raises scheduler and metadata overhead. W controls the first eligible file exchange only. A non-file exchange can still repeat as a whole.
+For `M` maps, `R` reducers and a stable file range of width `W`, an exchange requires `ceil(M / W)` independently schedulable generations. Each generation schedules the producer. Archive and hybrid add a distributed verification job when the exchange exceeds the inline limits. Reducing W lowers potential lost map work but raises scheduler and metadata overhead. W controls the first eligible file exchange only. A non-file exchange can still repeat as a whole.
 
 - Map tasks have a bounded set of row buffers. The default payload budget is 64 MiB per task. Producers target 128 KiB frames regardless of reducer count. On memory pressure the writer flushes the largest of a sample of cold buffers. Individual rows can temporarily require more memory.
 - Spark delivers one receipt vector of size `O(R)` per accepted map. The driver folds receipts online and retains `O(W + R)` proof state for that generation. Network transfer and Spark's aggregate result-size accounting can still grow with `W × R`.
 - The PostgreSQL prefix index uses `varchar_pattern_ops`. The store tries Zstandard compression for larger artifacts, keeps the shorter representation and checks a digest over the original content. GC retains a run tombstone and the committed result, then prunes intermediate records and older attempts.
 - Durable metadata retains all winner IDs, reducer proof arrays, pack paths and offsets. Across many generations this is `O(M + R × generations)` plus paths. A very large descriptor can hit Spark result, broadcast, Jackson or PostgreSQL size limits. Size partitions and ranges before admitting a new workload.
-- Archive mode pays a Celeborn push, a verification read and a durable write in addition to the downstream fetch. The archive is compressed before encryption. A recovery read trades source scans, joins and producer tasks for reads of the archived slices. Use `HA CHECKPOINT` records to measure actual bytes and elapsed milliseconds. File pack size is based on plaintext, so compressed sizes will differ.
+- Archive mode pays a Celeborn push and a durable write in addition to the downstream fetch. A bounded winning receipt replaces the worker verification read only when every packet fits. The archive is compressed before encryption. A recovery read trades source scans, joins and producer tasks for reads of the archived slices. Use `HA CHECKPOINT` records to measure actual bytes and elapsed milliseconds. File pack size is based on plaintext, so compressed sizes will differ.
 - Retained mode avoids the entire archive job but stores worker descriptors in the run database. Bound the number of physical generations, worker replicas and split locations per reducer. Check maximum serialized seal sizes with real partition counts.
 - Native producers avoid converting each shuffled row. They still need memory for encoded IPC, frame protection and the Celeborn transport. Monitor native memory, spill and peak JVM heap with the intended batch size.
+
+### Latency controls
+
+The pinned Celeborn release wakes slot reservation, endpoint lookup and worker commit processing on RPC completion. Outstanding work is still checked periodically against the original deadline. The driver and executor HA clients default to a 1 ms check for in-flight push acknowledgements. Explicit client settings take precedence. This can increase wakeups under congestion. Worker commit, mapper acknowledgement and proof validation remain mandatory.
+
+The per-exchange inline limit is `spark.ha.inlineArchiveBytes=512k`. Set it to zero to keep all verification on executors. The maximum is 1 MiB. Admission requires one range, at most 64 maps and 128 reducers, and a Spark driver result limit of at least 16 MiB or unlimited. Each task gets an equal share and at most 256 packets. The limit bounds accepted ciphertext only. Budget separately for task serialization, speculative attempts, proof arrays, temporary decryption and concurrent exchanges. The driver must have write access to the checkpoint root. Setting this to zero changes the transport path only. Pack format, term-specific encryption, recovery and the time of publication stay the same.
 
 ### Normal-path measurement
 
 [bin/benchmark](../bin/benchmark) runs the [same keyed aggregate](../src/test/scala/org/apache/spark/sql/ha/OverheadBenchmark.scala) in a fresh JVM per mode. Each mode uses Spark 3.5.8, Comet 1.2.0, the pinned Celeborn manager, the same eight Parquet input files, eight shuffle partitions, one million rows and 4,096 keys. It checks every count and sum. The stock plan must contain both `CometNativeScan` and `CometNativeShuffle`. HA plans must produce Comet IPC. Use `bin/benchmark --postgres --concurrent` to repeat after packaging. Run `bin/benchmark --planner-only` for the separate [adaptive planning drill](../src/test/scala/org/apache/spark/sql/ha/PlannerRecoveryIT.scala). It checks Spark's executed plan for skewed reads and dynamic pruning, verifies each sum and then repeats the query under a new owner with zero new maps.
+
+The release gate uses `--postgres --reference reference --rows 1000000 --warmups 5 --repeats 40 --max-overhead-percent 10`. The reference directory contains the original shaded client and the matching master and worker from `3a696bb4`. Each protected mode must stay within 10% of the same run's original stock mean, median, p95 and maximum. The maximum compares sample maxima, which can vary substantially on shared runners. The report also compares the original build at 1 ms polling and the updated stack without HA at 1 ms polling. The latter isolates the additional cost of recovery more closely. Gains from tuning common code can mask this cost in a comparison against the old stack.
 
 The [qualification report](qualification.md) contains optimized measurements, method and interpretation. The benchmark times setup, admission, source fingerprinting, query execution, publication and shuffle client shutdown. It excludes JVM startup, input generation, and final client transport. Fresh statements do not reuse results. Each warm retry creates a second ownership term after collect and before publication, verifies the result against the first term, and requires zero new maps. The retry measurement includes history lookup and output comparison. JVM startup, failure detection and rescheduling are separate costs. Never add the transport baseline to these numbers without measuring the combined client path.
 

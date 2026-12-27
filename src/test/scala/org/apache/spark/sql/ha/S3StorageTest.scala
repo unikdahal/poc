@@ -110,6 +110,55 @@ class S3StorageTest {
       assertEquals(out.path, adopted.path)
       assertEquals(1000L, spark.read.parquet(adopted.path).count())
       assertEquals("SUCCEEDED", db.status.state)
+
+      // Compare identical bytes and physical S3A metadata and stream opens.
+      // VM-local counters are sampled only after all Spark writes have finished.
+      import org.apache.hadoop.fs.s3a.{S3AFileSystem, Statistic}
+      val keyPath = Files.createTempFile("ha-arrow", ".key")
+      try {
+        val key = KeyRef.admit(Files.write(keyPath, new Array[Byte](32)).toString)
+        val service = new SqlOperations(spark, name => new RunStore(
+          "jdbc:h2:mem:s3output;DB_CLOSE_DELAY=-1", name), key, root, "s3-read",
+          config.updated("mode", "local"))
+        val id = OperationId("test", "reader", java.util.UUID.randomUUID())
+        val result = service.execute(id, "SELECT id FROM range(0,10000,1,1)")
+        assertEquals(3, result.pages.size)
+        assertEquals(1, result.pages.map(_.obj.file).distinct.size)
+        val stats = new Path(root).getFileSystem(spark.sparkContext.hadoopConfiguration)
+          .asInstanceOf[S3AFileSystem].getInstrumentation
+        def heads = stats.getCounterValue(Statistic.OBJECT_METADATA_REQUESTS)
+        def opens = stats.getCounterValue(Statistic.STREAM_READ_OPENED)
+        val h0 = heads
+        val o0 = opens
+        val reference = result.pages.indices.map(i => service.fetch(id, i)).toVector
+        val h1 = heads
+        val o1 = opens
+        var delivered = 0
+        service.streamPages(id, 0, 3, () => true) { (page, bytes) =>
+          assertEquals(delivered, page)
+          assertArrayEquals(reference(page), bytes)
+          delivered += 1
+        }
+        assertEquals(3, delivered)
+        val h2 = heads
+        val o2 = opens
+        println(s"S3A RESULT pages=3 independent_heads=${h1-h0} independent_opens=${o1-o0} " +
+          s"stream_heads=${h2-h1} stream_opens=${o2-o1}")
+        assertEquals(3L, h1 - h0)
+        assertEquals(3L, o1 - o0)
+        assertEquals(1L, h2 - h1)
+        assertEquals(1L, o2 - o1)
+        assertEquals(1, service.acknowledge(id, 0))
+        assertThrows(classOf[IllegalArgumentException], () =>
+          service.streamPages(id, 0, 3, () => true)((_, _) => fail("stale read")))
+        var requests = 0
+        service.streamPages(id, 1, 3, () => requests < 1) { (page, bytes) =>
+          assertEquals(1, page)
+          assertArrayEquals(reference(page), bytes)
+          requests += 1
+        }
+        assertEquals(1, requests)
+      } finally Files.deleteIfExists(keyPath)
     } finally {
       db.close()
       spark.stop()

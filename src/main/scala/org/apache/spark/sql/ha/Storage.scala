@@ -77,14 +77,43 @@ private[ha] object Storage {
   def openRange(conf: Configuration, path: Path, length: Long, start: Long, end: Long,
       sha256: String): InputStream = {
     require(0L <= start && start <= end && end <= length, "Invalid checkpoint bounds")
-    val fs = checkpointFs(conf, path)
-    val status = checkLength(fs, path, length)
-    val input = fs.openFile(path).withFileStatus(status).build().get()
+    val input = openChecked(conf, path, length)
     try {
       input.seek(start)
       new Slice(input, end - start, sha256)
     } catch {
       case t: Throwable => input.close(); throw t
+    }
+  }
+
+  private def openChecked(conf: Configuration, path: Path, length: Long) = {
+    val fs = checkpointFs(conf, path)
+    val status = checkLength(fs, path, length)
+    fs.openFile(path).withFileStatus(status).build().get()
+  }
+
+  /** One reader per Flight stream, never shared across identities or retries.
+    * Bound retained storage connections to one per active reader. A failed
+    * page invalidates the stream and the next RPC opens and checks it afresh.
+    */
+  final class ResultCursor(conf: Configuration) extends AutoCloseable {
+    private var current: CheckpointObject = _
+    private var input: org.apache.hadoop.fs.FSDataInputStream = _
+    def open(obj: CheckpointObject, start: Long, end: Long, sha256: String): InputStream = {
+      require(start >= 0 && start < end && end <= obj.length, "Invalid result bounds")
+      if (obj != current) {
+        close()
+        input = openChecked(conf, new Path(obj.file), obj.length)
+        current = obj
+      }
+      if (input.getPos != start) input.seek(start)
+      new Slice(input, end - start, sha256, closeInput = false)
+    }
+    override def close(): Unit = if (input != null) {
+      val stream = input
+      current = null
+      input = null
+      stream.close()
     }
   }
 

@@ -149,10 +149,8 @@ final class RecoveryFlightProducer(resolve: String => RecoveryFlightProducer.Ses
         case None =>
           val pages = result.get.pages
           val end = if (read.mode == Legacy) read.first + 1 else pages.size
-          var index = read.first
-          while (index < end && ready.awaitReady()) {
-            send(ops.readPage(id, index, deliveryOnly = true), pages(index).rows)
-            index += 1
+          ops.streamPages(id, read.first, end, () => ready.awaitReady()) { (index, bytes) =>
+            send(bytes, pages(index).rows)
           }
       }
     } finally root.close()

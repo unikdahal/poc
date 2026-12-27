@@ -73,11 +73,25 @@ abstract class DurableOperations private[ha] (hadoop: Configuration, store: Stri
   def fetch(id: OperationId, index: Int): Array[Byte] = readPage(id, index, deliveryOnly = false)
 
   private[ha] def readPage(id: OperationId, index: Int, deliveryOnly: Boolean): Array[Byte] =
-    withStore(id) { db =>
+    RunStore.use(new Storage.ResultCursor(hadoop))(cursor => readPage(id, index, deliveryOnly, cursor))
+
+  private[ha] def streamPages(id: OperationId, first: Int, end: Int, ready: () => Boolean)
+      (send: (Int, Array[Byte]) => Unit): Unit =
+    RunStore.use(new Storage.ResultCursor(hadoop)) { cursor =>
+      var page = first
+      while (page < end && ready()) {
+        val bytes = readPage(id, page, deliveryOnly = true, cursor = cursor)
+        send(page, bytes)
+        page += 1
+      }
+    }
+
+  private def readPage(id: OperationId, index: Int, deliveryOnly: Boolean,
+      cursor: Storage.ResultCursor): Array[Byte] = withStore(id) { db =>
       val start = System.nanoTime()
       val (result, next) = this.index(db, pin = true)
       require(!deliveryOnly || index >= next, "Stale delivery cursor")
-      val bytes = result.fetch(hadoop, key, index)
+      val bytes = result.fetch(cursor, key, index)
       if (System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(60))
         throw new TimeoutException("Read lease expired")
       RecoveryMetrics.deliveredBytes.add(bytes.length.toLong)

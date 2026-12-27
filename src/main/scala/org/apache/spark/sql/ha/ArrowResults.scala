@@ -86,12 +86,11 @@ private[ha] final case class PackedResult(schema: String, packs: Vector[ArrowPac
 
 private[ha] final case class ArrowRange(start: Long, slice: ArrowSlice)
 private[ha] final case class ResultIndex(result: ArrowResult, ranges: Vector[ArrowRange]) {
-  def fetch(conf: Configuration, key: KeyRef, index: Int): Array[Byte] = {
+  def fetch(cursor: Storage.ResultCursor, key: KeyRef, index: Int): Array[Byte] = {
     val obj = result.pages(index).obj
     val range = ranges(index)
     val end = range.start + range.slice.length
-    val source = Storage.openRange(conf, new Path(obj.file), obj.length, range.start, end,
-      range.slice.sha256)
+    val source = cursor.open(obj, range.start, end, range.slice.sha256)
     RunStore.use(new DataInputStream(new BufferedInputStream(source, 4))) { in =>
       // A corrupted frame header must not cause a larger allocation than the admitted page.
       in.mark(4)

@@ -11,6 +11,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.celeborn.client.LifecycleManager
+import org.apache.celeborn.common.protocol.RetainedApplication
 
 private[ha] case class Output(path: String, schema: String, term: Long, manifest: String = "")
 
@@ -41,7 +42,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("batch-ha-v5/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/da7886c20a9a0dc6fa13e6f17b4d5cc035291606",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/da7886c20a9a0dc6fa13e6f17b4d5cc035291606",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -56,15 +57,11 @@ private[ha] final class Batch(config: String, val id: String) {
     "Supply distinct lowercase input and step names and one SELECT per step")
   val icebergOutput = options.get("icebergOutput")
   require(icebergOutput.isEmpty || steps.size == 1, "An Iceberg append accepts one SELECT")
-  val root: String = options.getOrElse("output", {
-    require(icebergOutput.isDefined, "Specify output or icebergOutput")
-    options("checkpointRoot").stripSuffix("/") + "/_reserved"
-  }).stripSuffix("/")
-  require(new Path(root).isAbsolute, "The output root must be absolute")
+  require(icebergOutput.isDefined || options.contains("output"), "Specify output or icebergOutput")
+  val root: String = options.getOrElse("output", "").stripSuffix("/")
+  require(icebergOutput.isDefined || new Path(root).isAbsolute, "The output root must be absolute")
   require(inputs.values.forall(p => new Path(p).isAbsolute && !p.exists("*?{}[]".contains(_))),
     "Inputs must be absolute snapshot paths without globs")
-  val checkpoints: String = options.getOrElse("checkpointRoot", root + "/_checkpoints").stripSuffix("/")
-  require(new Path(checkpoints).isAbsolute && checkpoints != root)
   private val policy = RecoveryPolicy(options)
   val maxAttempts: Int = options.getOrElse("maxAttempts", "3").toInt
   val leaseMs: Long = seconds("leaseSeconds", 30)
@@ -76,25 +73,20 @@ private[ha] final class Batch(config: String, val id: String) {
   val limits = Deadlines(seconds("launchTimeoutSeconds", 180), seconds("heartbeatTimeoutSeconds", 60),
     seconds("progressTimeoutSeconds", 1800), seconds("attemptTimeoutSeconds", 86400))
   val retention = seconds("retentionSeconds", 86400)
-  val retained: Boolean = options.getOrElse("shuffleStorage", "archive") match {
-    case "archive" | "hybrid" => false
-    case "celeborn" =>
-      require(!production || seconds("celebornRetentionSeconds", 1) >
-        leaseMs + limits.launch + limits.heartbeat +
-          (if (kubernetes) 300000L + seconds("podSchedulingSeconds", 300) else 0L),
-        "Attest the Celeborn application timeout covers lease, launch and heartbeat deadlines")
-      true
-    case _ => throw new IllegalArgumentException("Expected shuffleStorage=archive, hybrid or celeborn")
-  }
+  if (production) require(seconds("celebornRetentionSeconds", 1) >
+    leaseMs + limits.launch + limits.heartbeat +
+      (if (kubernetes) 300000L + seconds("podSchedulingSeconds", 300) else 0L),
+    "Set celebornRetentionSeconds to the master timeout covering failover and scheduling")
   require(maxAttempts >= 1 && maxAttempts <= 100 && leaseMs >= 3000 && leaseMs <= 600000)
   require(limits.heartbeat >= 4000 && (!production || leaseMs >= 20000))
-  require(!production || retention >= 3600000L, "Keep checkpoints for at least an hour in production")
-  require(!production || options.get("sharedFileSystem").contains("true") ||
-    (Seq("hdfs://", "s3a://").exists(root.startsWith) && Seq("hdfs://", "s3a://").exists(checkpoints.startsWith)),
-    "Use HDFS or explicitly attest a shared, strongly consistent POSIX mount")
-  Storage.validatePaths(inputs.values.toSeq, root, checkpoints)
-  S3.validate(root, options, production)
-  S3.validate(checkpoints, options, production)
+  require(!production || retention >= 3600000L, "Keep run metadata for at least an hour in production")
+  if (icebergOutput.isEmpty) {
+    require(!production || options.get("sharedFileSystem").contains("true") ||
+      Seq("hdfs://", "s3a://").exists(root.startsWith),
+      "Use HDFS, S3A or explicitly attest a shared, strongly consistent POSIX mount")
+    Storage.validatePaths(inputs.values.toSeq, root)
+    S3.validate(root, options, production)
+  }
   val db = new RunStore(sys.env("HA_JDBC_URL"), id, credentials)
 
   def sparkConf: SparkConf = {
@@ -145,10 +137,8 @@ private[ha] final class Batch(config: String, val id: String) {
     if (root.startsWith("s3a://")) S3.output(conf, root)
     IcebergSnapshots.configure(conf, options)
     if (kubernetes) KubernetesDriver.configure(conf)
-    if (retained) conf.set("spark.celeborn.client.application.unregister.enabled", "false")
-    val ce = Batch.shuffleSettings(conf, retained)
-    require(!ce.clientShuffleIntegrityCheckEnabled,
-      "The retained reader uses its own end-to-end proofs and cannot call a previous manager")
+    val ce = Batch.shuffleSettings(conf)
+    require(!production || ce.authEnabledOnClient, "Production requires authenticated Celeborn")
     conf
   }
 }
@@ -167,17 +157,17 @@ private[ha] object Batch {
     ce
   }
 
-  /** The pinned manager cannot transfer an application secret between terms.
-    * A remote cluster must never silently fall back to anonymous retained reads.
-    * Only Spark's in-process and local-cluster test masters can use that mode. */
-  def shuffleSettings(conf: SparkConf, retained: Boolean): org.apache.celeborn.common.CelebornConf = {
+  def shuffleSettings(conf: SparkConf): org.apache.celeborn.common.CelebornConf = {
     val ce = clientSettings(conf)
     val master = conf.get("spark.master")
     val local = master == "local" || master.startsWith("local[") || master.startsWith("local-cluster[")
-    require(local || ce.authEnabledOnClient,
-      "Distributed recovery requires an authenticated Celeborn deployment and spark.celeborn.auth.enabled=true")
-    require(!retained || (local && !ce.applicationUnregisterEnabled && !ce.authEnabledOnClient),
-      "Retained-only shuffle is restricted to isolated local recovery tests")
+    require(local || ce.authEnabledOnClient, "Distributed recovery requires authenticated Celeborn")
+    require(!ce.clientShuffleIntegrityCheckEnabled, "Recovery verifies its own frame and winner proofs")
+    require(!Seq("directArchive", "inlineRead", "inlineArchiveBytes").exists(k =>
+      conf.contains("spark.ha." + k)), "Remove obsolete archive shuffle settings")
+    // Only the operation's private manager suppresses unregister. Leave the
+    // parent Spark engine and its ordinary shuffles untouched.
+    ce.set("celeborn.client.application.unregister.enabled", "false")
     ce
   }
 
@@ -201,59 +191,45 @@ private[ha] object Batch {
   }
 }
 
-/** A replacement can consume the archive without contacting the old manager. Never
-  * open a writer session (or wait for a Celeborn master) for an all-hit plan. */
-private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef,
-    val retained: Boolean = false) {
-  // Only the fenced database allocator assigns IDs inside a shared run namespace.
-  val app = if (retained) run else s"${run}t$term"
-  private var manager: Option[LifecycleManager] = None
-  private var spill: Option[ArchiveSpill] = None
-
+/** Each authenticated attempt owns a separate Celeborn writer. The master's
+  * heartbeat renews earlier terms of this same run, even on an all-hit retry. */
+private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef) {
+  private val settings = Batch.shuffleSettings(conf)
+  private val secure = settings.authEnabledOnClient
+  val app = if (secure) RetainedApplication.name(run, term) else run
+  private var manager: Option[(LifecycleManager, Endpoint)] = None
   private var closed = false
-  private def endpoint(lm: LifecycleManager): Endpoint = {
-    val user = lm.getUserIdentifier
-    Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key)
-  }
+
+  def admits(producer: String): Boolean =
+    if (secure) RetainedApplication.canFetch(app, producer) else producer == run
 
   def writer(): Endpoint = synchronized {
     require(!closed, "Closed shuffle manager")
-    if (manager.isEmpty) {
-      val settings = Batch.shuffleSettings(conf, retained)
-      manager = Some(new LifecycleManager(app, settings))
-    }
-    endpoint(manager.get)
-  }
-
-  def deferred(): (Endpoint, Option[SpillTicket]) = synchronized {
-    require(!closed && !retained)
-    if (manager.isDefined) reader() -> None
-    else {
-      if (spill.isEmpty) spill = Some(new ArchiveSpill(() => writer()))
-      reader() -> spill.map(_.handle)
-    }
-  }
-
-  def reader(): Endpoint = synchronized {
-    require(!closed, "Closed shuffle manager")
-    // All ranges may have been sealed by the prior term. A retained-only read
-    // still needs a live client, even if no producer ever calls writer().
-    if (retained) writer()
-    else manager.map(endpoint).getOrElse(Endpoint(app, "", 0, "", "", key))
+    manager.getOrElse {
+      val wrapped = if (secure) {
+        val authority = KeyRef.admit(sys.env("CELEBORN_RETAINED_KEY_FILE"))
+        require(authority.fingerprint != key.fingerprint, "Use separate authority and payload keys")
+        key.wrap(app, RetainedApplication.password(app))
+      } else ""
+      val lm = new LifecycleManager(app, settings)
+      try {
+        if (secure) lm.acquireRetention()
+        val user = lm.getUserIdentifier
+        val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped)
+        manager = Some(current)
+        if (secure) println(s"HA RETAINED app=$app authenticated=true")
+        current
+      } catch {
+        case t: Throwable => RunStore.preserve(t)(lm.stop()); throw t
+      }
+    }._2
   }
 
   def close(): Unit = synchronized {
     closed = true
-    try spill.foreach(_.close()) finally {
-      spill = None
-      closeManager()
-    }
-  }
-
-  private def closeManager(): Unit = {
-    manager.foreach { lm =>
-      try Endpoint.release(endpoint(lm))
-      finally { manager = None; lm.stop() }
+    manager.foreach { case (lm, ep) =>
+      manager = None
+      try Endpoint.release(ep) finally lm.stop()
     }
   }
 }
@@ -270,7 +246,7 @@ object Driver {
     val conf = batch.sparkConf
     val spark = SparkSession.builder().config(conf).getOrCreate()
     val health = new DriverHealth(batch, owner, spark.sparkContext)
-    val shuffle = new DriverShuffle(batch.db.status.application, owner.term, conf, batch.key, batch.retained)
+    val shuffle = new DriverShuffle(batch.db.status.application, owner.term, conf, batch.key)
     try {
       require(spark.version == "3.5.8" &&
         spark.sparkContext.getConf.get("spark.comet.version") == "1.2.0")
@@ -292,7 +268,7 @@ object Driver {
       sink.get.publish(decision.get)
       return
     }
-    if (batch.options.get("shuffleStorage").contains("celeborn")) shuffle.writer()
+    if (owner.term > 1) shuffle.writer()
     // Input directories must be immutable snapshots. Recheck file identity without opening
     // data pages on restart. Reuse the admitted schema to avoid Parquet inference jobs.
     batch.inputs.foreach { case (name, path) =>
@@ -310,7 +286,7 @@ object Driver {
     if (sink.isDefined) {
       val step = batch.steps.head
       val intent = RecoverySQL.execute(spark, batch.options(s"sql.$step"), step,
-        batch.inputs.keySet, shuffle, db, owner, batch.options, batch.checkpoints,
+        batch.inputs.keySet, shuffle, db, owner, batch.options,
         batch.requireProtection.contains(step), writer = true)(sink.get.stage)
       sink.get.publish(intent)
       return
@@ -329,7 +305,7 @@ object Driver {
         case None => journal.adopt().getOrElse {
           RecoverySQL.execute(spark, batch.options(s"sql.$step"), step,
             batch.inputs.keySet ++ batch.steps.take(index), shuffle, db, owner,
-            batch.options, batch.checkpoints, batch.requireProtection.contains(step), writer = true) { data =>
+            batch.options, batch.requireProtection.contains(step), writer = true) { data =>
             val output = journal.intent(data.schema.json)
             data.write.mode("errorifexists").parquet(output.path)
             journal.complete(output)

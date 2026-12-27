@@ -44,14 +44,13 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   require(leaseMs >= 3000 && leaseMs <= 600000 && attempts > 0 && attempts <= 100)
   private val sc = parent.sparkContext
   private val conf = sc.getConf
-  private val retained = options.getOrElse("shuffleStorage", "archive") match {
-    case "archive" | "hybrid" => false
-    case "celeborn" => true
-    case _ => throw new IllegalArgumentException("Invalid shuffle storage")
+  private val policy = RecoveryPolicy(options)
+  private val client = Batch.shuffleSettings(conf)
+  if (client.authEnabledOnClient) {
+    val window = options.getOrElse("celebornRetentionSeconds", "0").toLong
+    require(window > leaseMs / 1000 + recoveryWait && window <= 365L * 86400,
+      "Declare a Celeborn master timeout longer than the lease and routing wait")
   }
-  require(!retained || options.get("mode").contains("local"),
-    "Use archive or hybrid for shared SQL engines. Retained shuffle requires unauthenticated Celeborn")
-  Batch.shuffleSettings(conf, retained)
   private val inputs = options.collect { case (k, v) if k.startsWith("input.") => k.drop(6) -> v }
   require(inputs.keys.forall(_.matches("[a-z][a-z0-9_]{0,63}")))
   // A configured catalog is a connection, not a grant. The service resolver
@@ -214,7 +213,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         val lease = new LeaseMonitor(leaseMs, started)
         val loss = new AtomicReference[Throwable]()
         var timer: java.util.concurrent.ScheduledFuture[_] = null
-        val shuffle = new DriverShuffle(db.applicationId, owner.term, conf, key, retained)
+        val shuffle = new DriverShuffle(db.applicationId, owner.term, conf, key)
         try {
           sc.setJobGroup(group, "Recoverable SQL", interruptOnCancel = true)
           timer = EngineAdmission.renewals.scheduleWithFixedDelay(new Runnable {
@@ -241,7 +240,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
           session.conf.set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", false)
           def prepare(plan: LogicalPlan): Unit = {
             val bindings = authorizedInputs(plan)
-            if (retained) shuffle.writer()
+            if (owner.term > 1) shuffle.writer()
             bindings.foreach { case (name, path) =>
               db.record(owner, s"snapshot/$name", Storage.manifest(path, sc.hadoopConfiguration))
               val savedSchema = if (owner.term == 1) None else db.read(s"schema/$name")
@@ -255,7 +254,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
             }
           }
           RecoverySQL.execute(session, sql, "result", inputs.keySet, shuffle, db, owner,
-            options, root, required, prepare, usesRdd = true) { data =>
+            options, required, prepare, usesRdd = true) { data =>
             def check(): Unit = {
               Option(loss.get()).foreach(e => throw e)
               if (Thread.currentThread().isInterrupted) throw new InterruptedException()

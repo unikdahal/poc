@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.LongAdder
 private[ha] object RecoveryMetrics {
   // Process totals. Nested measurements overlap and must not be added.
   private val timings = Vector("planning", "manager", "register", "producer", "commit",
-    "checkpoint", "seal", "collect", "teardown", "physical", "publish", "fingerprint",
+    "seal", "collect", "teardown", "physical", "publish", "fingerprint",
     "manifest", "admission").map(_ -> new LongAdder).toMap
   def timed[A](phase: String)(body: => A): A = {
     val clock = timings(phase)
@@ -23,7 +23,6 @@ private[ha] object RecoveryMetrics {
   val fenced = new LongAdder
   val restoredMaps = new LongAdder
   val producedMaps = new LongAdder
-  val archivedBytes = new LongAdder
   val resultBytes = new LongAdder
   val deliveredBytes = new LongAdder
   val fetchNanos = new LongAdder
@@ -55,7 +54,6 @@ private[ha] object RecoveryMetrics {
        |spark_ha_fenced_total ${fenced.sum()}
        |spark_ha_engine_reused_maps_total ${restoredMaps.sum()}
        |spark_ha_engine_produced_maps_total ${producedMaps.sum()}
-       |spark_ha_engine_archive_bytes_total ${archivedBytes.sum()}
        |spark_ha_published_result_bytes_total ${resultBytes.sum()}
        |spark_ha_result_read_bytes_total ${deliveredBytes.sum()}
        |spark_ha_result_read_seconds_total ${fetchNanos.sum() / 1e9}

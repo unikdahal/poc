@@ -65,7 +65,7 @@ object PlannerRecoveryIT {
           val shuffle = new DriverShuffle(db.status.application, owner.term, sc.getConf, key)
           try {
             val value = RecoverySQL.execute(spark, sql, "result", Set("facts", "dim", "skewed"),
-              shuffle, db, owner, Map("rangeMaps" -> "1"), root, required = false) { df =>
+              shuffle, db, owner, Map("rangeMaps" -> "1"), required = false) { df =>
               df.collect().head.getLong(0)
             }
             require(value == expected, s"Expected $expected, received $value")

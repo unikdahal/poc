@@ -66,20 +66,21 @@ class FramesTest {
     assertThrows(classOf[IllegalArgumentException], () => reader().nextBlock())
   }
 
-  @Test def chooseOneSourceForTheEntireReducer(): Unit = {
-    val retained = Seal(3, 0, Array(0), Array(Proof()), Array(Array.empty[String]))
-    val archived = retained.copy(archive = Some(Archive("producer",
-      Array(Pack(0, "checkpoint", Array(0L, 0L), Array(Digest("")))))))
-    assertFalse(retained.useArchive("replacement", retry = true))
-    assertFalse(archived.useArchive("producer", retry = false))
-    assertTrue(archived.useArchive("producer", retry = true))
-    assertTrue(archived.useArchive("replacement", retry = false))
-    assertTrue(archived.durable.useArchive("producer", retry = false))
+  @Test def onlyCelebornCanBackProtectedExchanges(): Unit = {
+    RecoveryPolicy(Map.empty)
+    RecoveryPolicy(Map("shuffleStorage" -> "celeborn"))
+    Seq("hybrid", "archive", "direct", "inline").foreach { mode =>
+      assertThrows(classOf[IllegalArgumentException], () => RecoveryPolicy(Map("shuffleStorage" -> mode)))
+    }
+    val empty = Seal(3, 0, Array(0), Array(Proof()), Array(Array.empty[String]), "producer")
+    empty.validate(1)
+    assertThrows(classOf[IllegalArgumentException], () => empty.copy(producer = "").validate(1))
+    assertThrows(classOf[IllegalArgumentException], () => empty.copy(locations = Array.empty).validate(1))
   }
 
   @Test def validateManifestAndEmptyPartitions(): Unit = {
     val real = frame(2, 4)._2
-    val seal = Seal(1, 2, Array(0, 2), Array(real, Proof()), Array(Array("where"), Array()))
+    val seal = Seal(1, 2, Array(0, 2), Array(real, Proof()), Array(Array("where"), Array()), "producer")
     val restored = Codec.decode(Codec.encode(seal), classOf[Seal])
     restored.validate(2)
     assertEquals(real, restored.totals.head)

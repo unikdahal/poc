@@ -53,7 +53,7 @@ object RecoverySQL {
 
   private[ha] def execute[A](spark: SparkSession, query: String, step: String,
       inputs: Set[String], shuffle: DriverShuffle, db: RunStore, owner: Owner,
-      options: Map[String, String], checkpointRoot: String, required: Boolean,
+      options: Map[String, String], required: Boolean,
       prepareInputs: LogicalPlan => Unit = _ => (), writer: Boolean = false, usesRdd: Boolean = false)
       (consume: DataFrame => A): A = spark.withActive {
     val policy = RecoveryPolicy(options)
@@ -76,8 +76,7 @@ object RecoverySQL {
       if (owner.term != 1 || !policy.strict) db.record(owner, s"replay/$step", replay)
       (data, replay)
     }
-    val recovery = new Recovery(step, shuffle, db, owner, policy,
-      s"$checkpointRoot/${shuffle.run}", required)
+    val recovery = new Recovery(step, shuffle, db, owner, policy, required)
     QueryScopes.within(spark, recovery) {
       try {
         val plan = RecoveryMetrics.timed("physical") {
@@ -111,9 +110,9 @@ private[ha] final case class RecoveryPolicy(options: Map[String, String]) {
   val width = number("rangeMaps", 256, 0, Int.MaxValue)
   val adaptive = options.getOrElse("adaptiveRanges", "false").toBoolean
   val concurrency = number("rangeConcurrency", 2, 1, 16)
-  val archives = number("archiveConcurrency", 1, 1, 16)
-  val async = options.getOrElse("asyncCheckpoint", "true").toBoolean
-  val packBytes = number("checkpointPackMiB", 128, 1, 4096) * 1024L * 1024
+  require(options.get("shuffleStorage").forall(_ == "celeborn"),
+    "Only shuffleStorage=celeborn is supported")
+  require(!Set("archiveConcurrency", "asyncCheckpoint", "checkpointPackMiB", "checkpointRoot")
+    .exists(options.contains), "Remove obsolete shuffle checkpoint settings")
   val minBytes = number("checkpointMinMiB", 0, 0, Int.MaxValue) * 1024L * 1024
-  val hybrid = options.get("shuffleStorage").contains("hybrid")
 }

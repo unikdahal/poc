@@ -18,9 +18,6 @@ object OverheadBenchmark {
     val paired = mode == "paired"
     val shared = mode == "concurrent" || paired
     val rows = count.toLong
-    val inlineRead = mode.endsWith("-inline")
-    val spill = mode == "direct-spill"
-    val direct = mode == "direct" || spill || paired
     val extensions = (if (stock && !ordinary) "" else classOf[HAExtensions].getName + ",") +
       "org.apache.comet.CometSparkSessionExtensions"
     val conf = new SparkConf(false).setMaster("local[2]").setAppName("ha-benchmark-" + mode)
@@ -40,9 +37,8 @@ object OverheadBenchmark {
       .set("spark.sql.warehouse.dir", directory + "/warehouse")
     if (mode.endsWith("-tuned") || ordinary || shared)
       conf.set("spark.celeborn.client.push.limit.inFlight.sleepInterval", "1ms")
-    if (direct) conf.set("spark.ha.directArchive", "true")
-    if (inlineRead) conf.set("spark.ha.inlineRead", "true")
-    if (spill) conf.set("spark.ha.inlineArchiveBytes", "8k")
+    if (sys.env.contains("CELEBORN_RETAINED_KEY_FILE"))
+      conf.set("spark.celeborn.auth.enabled", "true")
     val spark = SparkSession.builder().config(conf).getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     val key = KeyRef.admit(sys.env("HA_KEY_FILE"))
@@ -53,8 +49,7 @@ object OverheadBenchmark {
       creds.setProperty("password", Files.readString(Paths.get(sys.env("HA_DB_PASSWORD_FILE"))).trim)
     }
     val path = directory + "/input"
-    val filter = if (spill) s" WHERE id < ${rows / 3} OR id = ${rows - 1}" else ""
-    val sql = "SELECT k, sum(id), count(*) FROM bench" + filter + " GROUP BY k"
+    val sql = "SELECT k, sum(id), count(*) FROM bench GROUP BY k"
     val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
       .asInstanceOf[com.sun.management.OperatingSystemMXBean]
     val protectedSession = if (paired) spark.newSession() else spark
@@ -62,7 +57,6 @@ object OverheadBenchmark {
       val before = RecoveryMetrics.nanos
       val calls = RecoveryMetrics.journalCalls.sum()
       val produced = RecoveryMetrics.producedMaps.sum()
-      val stored = RecoveryMetrics.archivedBytes.sum()
       var start = System.nanoTime()
       var cpuStart = cpu.getProcessCpuTime
       var setup = 0.0
@@ -74,18 +68,18 @@ object OverheadBenchmark {
         val tree = df.queryExecution.executedPlan.treeString
         require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
         require(!tree.contains("ProtectedExchange") && RecoveryMetrics.journalCalls.sum() == calls &&
-          RecoveryMetrics.producedMaps.sum() == produced && RecoveryMetrics.archivedBytes.sum() == stored)
+          RecoveryMetrics.producedMaps.sum() == produced)
         out
       } else {
         val db = new RunStore(url, UUID.randomUUID().toString, creds)
         try {
           def execute(publish: Boolean): Array[org.apache.spark.sql.Row] = {
             val owner = db.admit(Digest(sql), 120000, 2).get
-            val remote = new DriverShuffle(db.applicationId, owner.term, conf, key, mode == "celeborn")
+            val remote = new DriverShuffle(db.applicationId, owner.term, conf, key)
             try {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
               RecoverySQL.execute(protectedSession, sql, "result", Set("bench"), remote, db, owner,
-                Map("shuffleStorage" -> (if (direct) "archive" else mode.stripSuffix("-inline"))), directory, required = true) { frame =>
+                Map("shuffleStorage" -> "celeborn"), required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
                 if (publish) RecoveryMetrics.timed("publish") {
                   db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
@@ -118,20 +112,17 @@ object OverheadBenchmark {
         println("PHASES " + Codec.encode(phases + ("transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
         if (!control) {
           require(RecoveryMetrics.producedMaps.sum() > produced, "Fresh query did not produce protected maps")
-          require((RecoveryMetrics.archivedBytes.sum() > stored) == (mode != "celeborn"))
         }
       }
       require(result.length == 4096 && result.map(_.getLong(0)).distinct.length == 4096)
       result.foreach { row =>
         val k = row.getLong(0)
-        val n = ((if (spill) rows / 3 else rows) - 1 - k) / 4096 + 1
-        val last = if (spill && (rows - 1) % 4096 == k) 1L else 0L
-        require(row.getLong(2) == n + last &&
-          row.getLong(1) == n * k + n * (n - 1) / 2 * 4096 + last * (rows - 1))
+        val n = (rows - 1 - k) / 4096 + 1
+        require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
       }
       if (restore) println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
       else if (paired) {
-        val label = if (control) "off" else "direct"
+        val label = if (control) "off" else "retained"
         println(f"PAIR $label $elapsed%.3f $cpuMillis%.3f")
       } else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
     }
@@ -152,7 +143,7 @@ object OverheadBenchmark {
         }
       } else if (mode == "concurrent") {
         val ops = new SqlOperations(spark, id => new RunStore(url, id, creds), key, directory,
-          "benchmark", Map("shuffleStorage" -> "hybrid", "rangeMaps" -> "2",
+          "benchmark", Map("celebornRetentionSeconds" -> "600", "rangeMaps" -> "2",
             "input.bench" -> path, "requireProtection" -> "true"))
         val handle = UUID.randomUUID()
         val pool = Executors.newFixedThreadPool(3)
@@ -190,9 +181,6 @@ object OverheadBenchmark {
         require(result.rows == 1 && ops.rows(broadcast, 0).head.getLong(0) ==
           3L * (rows / 4096) + math.min(3L, rows % 4096))
         println("CONCURRENT PASSED")
-      } else if (spill) {
-        measured(restore = true)
-        println("DIRECT SPILL PASSED")
       } else {
         (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())
         if (!stock && repeats.toInt >= 5) {

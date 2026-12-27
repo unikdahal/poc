@@ -58,7 +58,7 @@ object ReplayDifferentialIT {
           val remote = new DriverShuffle(db.status.application, owner.term, spark.sparkContext.getConf, key)
           try {
             val actual = RecoverySQL.execute(session, q, "result", Set("src"), remote, db, owner,
-              Map("rangeMaps" -> "2"), root, required = false)(result)
+              Map("rangeMaps" -> "2"), required = false)(result)
             require(actual == baseline, s"Differential mismatch at case $i, attempt $attempt")
             if (attempt == 1) db.retry(owner)
             else {

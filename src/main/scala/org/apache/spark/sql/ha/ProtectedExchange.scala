@@ -48,25 +48,15 @@ private[ha] case class SavedRange(key: String, seal: Seal, digest: String)
 
 /** One instance per SQL step in the supervised driver. Only immutable read metadata goes to tasks. */
 private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store: RunStore,
-    owner: Owner, policy: RecoveryPolicy, base: String, val required: Boolean) {
+    owner: Owner, policy: RecoveryPolicy, val required: Boolean) {
   private val strict = policy.strict
   private val pipeline = new RangePipeline(policy)
   def worthwhile(exchange: ShuffleExchangeExec): Boolean =
     required || policy.minBytes == 0 || exchange.child.logicalLink.forall(
       _.stats.sizeInBytes >= policy.minBytes)
-  def endpoint: Endpoint = shuffle.reader()
+  def endpoint: Endpoint = shuffle.writer()
   private val jobs = new java.util.concurrent.ConcurrentHashMap[String, Future[Vector[Seal]]]()
   private val used = TrieMap.empty[Int, SavedRange]
-  // One bounded, authenticated ciphertext pack per query, published only
-  // after the durable seal. Never share this state between owners or queries.
-  private var warm: Option[(Int, InlineArchive)] = None
-  private def remember(id: Int, pack: InlineArchive): Unit = synchronized {
-    if (!closed && warm.isEmpty) warm = Some(id -> pack)
-  }
-  def cached(groups: Vector[Seal]): Option[InlineArchive] = synchronized {
-    warm.collect { case (id, pack) if groups.size == 1 && groups.head.shuffle == id => pack }
-  }
-
   // Spark 3.5 OptimizeSkewedJoin consults MapOutputTracker by statistics ID.
   // Each indivisible seal is one logical mapper for this read-only size index.
   // No ShuffleDependency exists for these IDs, so Spark never fetches a block
@@ -92,7 +82,6 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     closed = true
     indexes.foreach { case (tracker, id) => tracker.unregisterShuffle(id) }
     indexes.clear()
-    warm = None
   }
 
   @volatile private var admitted = false
@@ -132,17 +121,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       values.get(first).map { data =>
         val seal = Codec.decode(data, classOf[Seal])
         seal.validate(layout.reducers)
-        if (shuffle.retained) require(seal.archive.isEmpty && seal.locations.length == layout.reducers)
-        else {
-          require(seal.archive.exists(_.app.matches(shuffle.run + "t[1-9][0-9]*")),
-            "Missing or foreign checkpoint")
-          require(seal.locations.length == (if (policy.hybrid) layout.reducers else 0))
-        }
+        require(shuffle.admits(seal.producer), "Foreign or newer Celeborn producer")
         require(seal.first == first && seal.end == first + layout.count(first))
-        // Never send a previous term's authenticated application to the new manager.
-        val source = if (policy.hybrid && seal.archive.exists(_.app != shuffle.app))
-          seal.durable else seal
-        SavedRange(item, source, Digest(data))
+        SavedRange(item, seal, Digest(data))
       }
     }.toVector
   }
@@ -160,9 +141,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   def invalidate(failure: Throwable): Unit = {
     val messages = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null)
       .map(_.getMessage).mkString("\n")
-    // A failed hybrid live read falls through to the durable copy on task
-    // retry or driver takeover. Quarantine only after an actual archive error.
-    val failurePattern = if (shuffle.retained) "HA_LIVE_READ_FAILED" else "HA_ARCHIVE_FAILED"
+    val failurePattern = "HA_LIVE_READ_FAILED"
     (failurePattern + """\[(\d+)\]""").r.findAllMatchIn(messages)
       .flatMap(m => used.get(m.group(1).toInt)).take(1).foreach { saved =>
       if (store.invalidate(owner, saved.key, saved.digest, strict)) {
@@ -257,34 +236,20 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       case _ => None
     }
     val format = if (native) "comet-ipc" else "spark-row"
-    val source = if (policy.hybrid) "hybrid" else if (shuffle.retained) "celeborn" else "archive"
     val sc = SparkSession.active.sparkContext
-    val settings = sc.getConf
-    val captureLimit = if (!native || shuffle.retained) 0L
-      else settings.getSizeAsBytes("spark.ha.inlineArchiveBytes", "512k")
-    val allowDirect = !policy.hybrid && !shuffle.retained &&
-      settings.getBoolean("spark.ha.directArchive", false)
-    val maxResult = settings.getSizeAsBytes("spark.driver.maxResultSize", "1g")
-    val overlap = settings.getBoolean("spark.ha.overlapRegistration", true)
-    val inlineRead = settings.getBoolean("spark.ha.inlineRead", allowDirect)
+    val overlap = sc.getConf.getBoolean("spark.ha.overlapRegistration", true)
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>
-          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=$source format=$format")
+          println(s"HA HIT key=$key shuffle=${hit.seal.shuffle} maps=${hit.seal.winners.length} source=celeborn format=$format producer=${hit.seal.producer}")
           hit
         case None =>
           val count = spec.count(first)
-          val perMap = InlineArchive.perMap(captureLimit, maxResult, count, spec.reducers, spec.starts.size)
-          val direct = allowDirect && perMap > 0
-          val (remote, ticket) = RecoveryMetrics.timed("manager") {
-            if (direct) shuffle.deferred() else (shuffle.writer(), Option.empty[SpillTicket])
-          }
-          val (committed, inline, sourceEndpoint) = pipeline.produce {
+          val seal = pipeline.produce {
+            val remote = RecoveryMetrics.timed("manager")(shuffle.writer())
             val id = if (first == 0) reserved.getOrElse(store.allocate(owner)) else store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
-            // For direct archives the first overflow registers the shuffle
-            // with the complete mapper count. Empty maps still send receipts.
-            val receipts = new Receipts(count, layout.numPartitions, perMap, direct)
+            val receipts = new Receipts(count, layout.numPartitions)
             val reducers = layout.numPartitions
             def produce(): Unit = RecoveryMetrics.timed("producer") {
               if (native) {
@@ -294,7 +259,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 val planId = input.context.newShuffleId()
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                    NativeFrames.write(writer, planId, perMap, direct, remote, ticket, id, first,
+                    NativeFrames.write(writer, planId, remote, id, first,
                       count, reducers, ctx, blocks),
                   first until (first + count), receipts.accept _)
               } else {
@@ -304,51 +269,31 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                   first until (first + count), receipts.accept _)
               }
             }
-            if (direct) produce()
-            else RangePipeline.registered(overlap) {
+            RangePipeline.registered(overlap) {
               RecoveryMetrics.timed("register") {
                 remote.client.getPartitionLocation(id, count, reducers)
                 ()
               }
             }(produce())
-            val active = if (ticket.isDefined && receipts.inline.isEmpty) shuffle.writer() else remote
-            val committed = RecoveryMetrics.timed("commit") {
-              receipts.commit(active, id, first)
-            }
-            (committed, receipts.inline, active)
+            RecoveryMetrics.timed("commit")(receipts.commit(remote, id, first))
           }
-          val id = committed.shuffle
-          val fields = if (native) NativeFrames.Block else attrs.size
-          val seal = if (shuffle.retained) committed
-            else pipeline.archive {
-              RecoveryMetrics.timed("checkpoint") {
-                Archive.persist(rdd.context, sourceEndpoint, base, committed, fields, policy.packBytes, inline)
-              }
-            }
-          val published = if (shuffle.retained || policy.hybrid) seal else seal.durable
-          if (direct) println(s"HA DIRECT shuffle=$id spill=${inline.isEmpty} manager=${shuffle.reader().port > 0}")
-          if (seal.locations.isEmpty) published.validate(layout.numPartitions)
-          val data = Codec.encode(published)
+          val id = seal.shuffle
+          val data = Codec.encode(seal)
           val item = s"seal/$key/$first"
           RecoveryMetrics.timed("seal") {
-            store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
+            store.seal(owner, item, data, count, 0L)
           }
-          if (inlineRead && seal.archive.isDefined) inline.foreach(pack => remember(id, pack))
-          println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
-          SavedRange(item, if (seal.locations.isEmpty) published else seal, Digest(data))
+          println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count bytes=${seal.totals.iterator.map(_.bytes).sum} producer=${seal.producer}")
+          SavedRange(item, seal, Digest(data))
       }
       used.put(saved.seal.shuffle, saved)
       saved.seal
     }.toVector
     val reused = hits.valuesIterator.map(_.seal.winners.length.toLong).sum
-    val stored = finished.iterator.filterNot(s => hits.contains(s.first))
-      .flatMap(_.archive.iterator).flatMap(_.packs.iterator).map(_.offsets.last).sum
     RecoveryMetrics.producedMaps.add(spec.maps.toLong - reused)
     RecoveryMetrics.restoredMaps.add(reused)
-    RecoveryMetrics.archivedBytes.add(stored)
     counters("mapsProduced").set(spec.maps.toLong - reused)
     counters("mapsReused").set(reused)
-    counters("archiveBytes").set(stored)
     counters("materializationTime").set((System.nanoTime() - start) / 1000000L)
     SQLMetrics.postDriverMetricUpdates(sc, sc.getLocalProperty(SQLExecution.EXECUTION_ID_KEY),
       counters.values.toSeq)
@@ -377,8 +322,7 @@ private[ha] object Recovery {
     ThreadUtils.newDaemonCachedThreadPool("protected-exchange", 64))
 }
 
-private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec,
-    packets: Map[Int, Array[Array[Byte]]] = Map.empty) extends Partition {
+private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec) extends Partition {
   def slices(seals: Vector[Seal]): Iterator[(Seal, Int)] = spec match {
     case CoalescedPartitionSpec(from, end, _) =>
       seals.iterator.flatMap(s => (from until end).iterator.map(r => s -> r))
@@ -393,11 +337,10 @@ private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec,
   * submit the original map stage, including after an executor failure. */
 private class RetainedRDD(sc: SparkContext, endpoint: Endpoint, seals: Vector[Seal],
     fields: Int, specs: Array[ShufflePartitionSpec]) extends RDD[InternalRow](sc, Nil) {
-  private val storageConf = new org.apache.spark.util.SerializableConfiguration(sc.hadoopConfiguration)
   override def getPartitions: Array[Partition] =
     Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
   override def compute(split: Partition, context: TaskContext): Iterator[InternalRow] = {
-    val reader = new CelebornIO.Reader(endpoint, fields, context, storageConf.value)
+    val reader = new CelebornIO.Reader(endpoint, fields, context)
     split.asInstanceOf[RetainedPartition].slices(seals).flatMap {
       case (seal, reducer) => reader.read(seal, reducer)
     }
@@ -424,7 +367,6 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
   override lazy val metrics: Map[String, SQLMetric] = Map(
     "mapsProduced" -> SQLMetrics.createMetric(sparkContext, "HA maps produced"),
     "mapsReused" -> SQLMetrics.createMetric(sparkContext, "HA maps reused"),
-    "archiveBytes" -> SQLMetrics.createSizeMetric(sparkContext, "HA archive bytes written"),
     "materializationTime" -> SQLMetrics.createTimingMetric(sparkContext, "HA materialization time"))
   @transient private lazy val job = recovery.submit(key, outputPartitioning, child, metrics)
   @transient private lazy val seals = Await.result(job, Duration.Inf)
@@ -449,10 +391,8 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
   override def getShuffleRDD(partitions: Array[ShufflePartitionSpec]): RDD[_] = {
     val groups = seals // open the writer, if needed, before capturing the reader endpoint
     if (supportsColumnar) {
-      val packets = recovery.cached(groups)
-      if (packets.isDefined) println(s"HA INLINE_READ shuffle=${groups.head.shuffle} partitions=${partitions.length}")
       new NativeFrames.Batches(sparkContext, recovery.endpoint, groups,
-        RecoveryBridge.schema(output), partitions, packets)
+        RecoveryBridge.schema(output), partitions)
     } else new RetainedRDD(sparkContext, recovery.endpoint, groups, output.size, partitions)
   }
   override protected def doExecuteColumnar(): RDD[ColumnarBatch] =

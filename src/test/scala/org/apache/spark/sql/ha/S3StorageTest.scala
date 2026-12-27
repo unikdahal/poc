@@ -72,10 +72,10 @@ class S3StorageTest {
   }
 
   @Test def missingDigestFailsOnEveryBackend(): Unit = {
-    val legacy = Codec.decode("""{"first":0,"file":"hdfs://ns/old.pack","offsets":[0,9]}""",
-      classOf[Pack])
-    assertThrows(classOf[IllegalArgumentException], () => legacy.digest(0))
-    assertThrows(classOf[IllegalArgumentException], () => legacy.copy(file = root + "/data").digest(0))
+    Seq(null, "", "1234").foreach { digest =>
+      assertThrows(classOf[IllegalArgumentException], () =>
+        new Storage.Slice(new java.io.ByteArrayInputStream(Array.emptyByteArray), 0, digest))
+    }
   }
 
   /** bin/test-s3 creates the bucket on an isolated, ephemeral loopback server. */
@@ -167,13 +167,6 @@ class S3StorageTest {
     val fs = new Path(root).getFileSystem(conf)
     try {
       assertEquals("org.apache.hadoop.fs.s3a.S3AFileSystem", fs.getClass.getName)
-      val pack = Storage.uniquePath(new Path(root), ".pack")
-      val size = Storage.writeFile(conf, pack)(_.write(Array[Byte](1, 2, 3)))
-      val status = Storage.packStatus(fs, pack, size, 9, 0, retry = false)
-      assertSame(status, Storage.packStatus(fs, pack, size, 9, 0, retry = false))
-      assertNotSame(status, Storage.packStatus(fs, pack, size, 9, 1, retry = false))
-      assertNotSame(status, Storage.packStatus(fs, pack, size, 9, 0, retry = true))
-      assertTrue(fs.delete(pack, false))
       exercise(conf, root, 6 * 1024 * 1024 + 1)
     } finally fs.close()
   }
@@ -200,13 +193,19 @@ class S3StorageTest {
     assertThrows(classOf[IllegalArgumentException], () =>
       Storage.openRange(conf, path, size, 10, size + 1, obj.sha256))
 
-    val pack = Pack(0, obj.file, Array(0L, 19L, 19L, size.toLong),
-      Array(hash(data.take(19)), hash(Array.emptyByteArray), hash(data.drop(19))))
-    val archive = Codec.decode(Codec.encode(Archive("app", Array(pack))), classOf[Archive])
-    archive.validate(Array(Proof(19, 1), Proof(), Proof(size - 19, 1)))
-    assertArrayEquals(data.take(19), read(archive.open(conf, 0)))
-    assertEquals(0, read(archive.open(conf, 1)).length)
-    val tail = archive.open(conf, 2)
+    val ends = Array(0, 19, 19, size)
+    val hashes = ends.sliding(2).map(r => hash(data.slice(r(0), r(1)))).toVector
+    def open(i: Int) = Storage.openRange(conf, path, size, ends(i), ends(i + 1), hashes(i))
+    val cursor = new Storage.ResultCursor(conf)
+    try {
+      assertArrayEquals(data.take(19), read(cursor.open(obj, 0, 19, hashes.head)))
+      assertArrayEquals(data.drop(19), read(cursor.open(obj, 19, size, hashes.last)))
+      cursor.close()
+      assertArrayEquals(data.take(19), read(cursor.open(obj, 0, 19, hashes.head)))
+    } finally cursor.close()
+    assertArrayEquals(data.take(19), read(open(0)))
+    assertEquals(0, read(open(1)).length)
+    val tail = open(2)
     try {
       assertEquals(19, tail.read())
       assertEquals(10, tail.skip(10))
@@ -217,11 +216,11 @@ class S3StorageTest {
     data(4) = (data(4) ^ 1).toByte
     val changed = fs.create(path, true)
     try changed.write(data) finally changed.close()
-    assertThrows(classOf[IOException], () => read(archive.open(conf, 0)))
+    assertThrows(classOf[IOException], () => read(open(0)))
     assertThrows(classOf[IOException], () => read(Storage.openObject(conf, obj)))
-    assertArrayEquals(data.drop(19), read(archive.open(conf, 2)))
+    assertArrayEquals(data.drop(19), read(open(2)))
     fs.create(path, true).close()
-    assertThrows(classOf[IOException], () => archive.open(conf, 0))
+    assertThrows(classOf[IOException], () => open(0))
 
     val orphan = Storage.uniquePath(directory, ".bin")
     assertThrows(classOf[IOException], () => Storage.writeObject(conf, orphan) { output =>

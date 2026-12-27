@@ -9,7 +9,7 @@ import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
-import org.apache.celeborn.client.ShuffleClient
+import org.apache.celeborn.client.{ShuffleClient, ShuffleClientImpl}
 import org.apache.celeborn.client.read.MetricsCallback
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PbPartitionLocation
@@ -19,7 +19,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 
-case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef) {
+case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef,
+    wrapped: String = "") {
+  override def toString: String = s"Endpoint($app,$host,$port)"
   def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get())
   def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx)
 }
@@ -49,7 +51,8 @@ object Endpoint {
   }, 15L, 15L, TimeUnit.SECONDS)
 
   private def remove(entry: Entry): Entry = {
-    ShuffleClient.removeInstance(entry.client)
+    if (entry.endpoint.wrapped.nonEmpty) entry.client.shutdown()
+    else ShuffleClient.removeInstance(entry.client)
     null
   }
 
@@ -63,10 +66,24 @@ object Endpoint {
       val current = if (old != null && old.endpoint == ep) old else {
         val env = SparkEnv.get
         val conf = Batch.clientSettings(env.conf)
-        require(!conf.authEnabledOnClient || ep.app.matches("ha[0-9a-f]{32}t[1-9][0-9]*"),
-          "Authenticated Celeborn requires a term-specific application")
-        val client = ShuffleClient.get(ep.app, ep.host, ep.port,
-          conf, UserIdentifier(ep.tenant, ep.user))
+        require(conf.authEnabledOnClient == ep.wrapped.nonEmpty,
+          "Retained shuffle authentication differs from the driver")
+        val user = UserIdentifier(ep.tenant, ep.user)
+        val client = if (conf.authEnabledOnClient) {
+          val password = ep.key.unwrap(ep.app, ep.wrapped)
+          val dedicated = new ShuffleClientImpl(ep.app, conf, user)
+          try {
+            dedicated.setupRetainedManagerRef(ep.host, ep.port, password)
+            dedicated
+          } catch {
+            case t: Throwable => RunStore.preserve(t)(dedicated.shutdown()); throw t
+          }
+        } else {
+          val master = env.conf.get("spark.master")
+          require(master == "local" || master.startsWith("local[") || master.startsWith("local-cluster["),
+            "Distributed retained readers require SASL")
+          ShuffleClient.get(ep.app, ep.host, ep.port, conf, user)
+        }
         new Entry(ep, client, env.executorId == "driver")
       }
       require(!current.closing, "Retired Celeborn endpoint")
@@ -101,26 +118,16 @@ case class Proof(bytes: Long = 0, rows: Long = 0, high: Long = 0, low: Long = 0)
     Math.addExact(rows, that.rows), high + that.high, low + that.low)
 }
 
-case class Receipt(map: Int, attempt: Int, reducers: Array[Proof],
-    blocks: Option[Array[CapturedBlock]] = None)
+case class Receipt(map: Int, attempt: Int, reducers: Array[Proof])
 
-/** Spark invokes the result handler once per accepted map. Fold each vector immediately
-  * so that retained state scales with maps + reducers plus one capped encrypted pack. */
-private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0, direct: Boolean = false) {
-  require(!direct || perMap > 0)
-  // Reference the same ciphertext. Retain neither the per-map proof vectors
-  // nor any copies of packets from speculative losers.
-  private val pending = scala.collection.mutable.ArrayBuffer.empty[(Int, Array[CapturedBlock])]
-  private val capture = if (perMap > 0) Some(new InlineArchive(maps, reducers, perMap)) else None
-  def inline: Option[InlineArchive] = capture.filter(_.ready)
+/** Fold winning task proofs immediately. No shuffle bytes travel via the driver. */
+private[ha] final class Receipts(maps: Int, reducers: Int) {
   val attempts: Array[Int] = Array.fill(maps)(-1)
   val totals: Array[Proof] = Array.fill(reducers)(Proof())
 
   def accept(index: Int, receipt: Receipt): Unit = {
     require(index == receipt.map && attempts(index) == -1 && receipt.attempt >= 0)
     require(receipt.reducers.length == totals.length)
-    capture.foreach(_.accept(receipt))
-    if (direct) receipt.blocks.foreach(blocks => pending += ((index, blocks)))
     attempts(index) = receipt.attempt
     var r = 0
     while (r < totals.length) {
@@ -128,31 +135,9 @@ private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0, dire
       r += 1
     }
   }
-  /** A small map made no worker submission. Once a sibling spills, finish
-    * those accepted maps in the same physical shuffle before normal sealing.
-    * A failed handoff abandons the generation. No producer is resubmitted. */
   def commit(endpoint: Endpoint, id: Int, first: Int): Seal = {
     require(attempts.forall(_ >= 0))
-    if (direct && inline.isDefined) {
-      require(pending.size == maps)
-      // No remote file group exists. This seal may only be consumed after
-      // Archive.persist has authenticated every frame and attached a pack.
-      Seal(id, first, attempts, totals, Array.empty)
-    } else {
-      if (pending.nonEmpty) {
-        println(s"HA SPILL maps=$maps pending=${pending.size} nonempty=${pending.count(_._2.nonEmpty)}")
-        val client = endpoint.client
-        client.getPartitionLocation(id, maps, reducers)
-        pending.foreach { case (map, blocks) =>
-          val attempt = attempts(map)
-          try {
-            blocks.foreach(block => NativeFrames.sendCaptured(client, id, map, attempt, maps, reducers, block))
-            client.mapperEnd(id, map, attempt, maps, reducers)
-          } finally client.cleanup(id, map, attempt)
-        }
-      }
-      CelebornIO.seal(endpoint, id, first, reducers, this)
-    }
+    CelebornIO.seal(endpoint, id, first, reducers, this)
   }
 
   def verify(winners: Array[Int]): Unit = {
@@ -162,28 +147,16 @@ private[ha] final class Receipts(maps: Int, reducers: Int, perMap: Int = 0, dire
 }
 
 case class Seal(shuffle: Int, first: Int, winners: Array[Int], totals: Array[Proof],
-    locations: Array[Array[String]], archive: Option[Archive] = None,
-    locationDigest: String = "") {
-  def durable: Seal = {
-    require(archive.isDefined)
-    copy(locations = Array.empty, locationDigest = Codec.digest(locations))
-  }
-
-  /** Never change data sources halfway through a fetch. A durable seal loses its
-    * live locations on publication, while retained-only seals never need a pack. */
-  def useArchive(application: String, retry: Boolean): Boolean =
-    archive.exists(a => locations.isEmpty || a.app != application || retry)
-
+    locations: Array[Array[String]], producer: String) {
   def end: Int = first + winners.length
   def validate(reducers: Int): Unit = {
     require(shuffle > 0 && first >= 0 && winners.nonEmpty && winners.forall(_ >= 0))
-    archive.foreach(_.validate(totals))
-    val archived = locations.isEmpty && archive.isDefined && locationDigest.matches("[a-f0-9]{64}")
-    require(totals.length == reducers && (archived || locations.length == reducers))
+    require(producer != null && producer.nonEmpty, "Missing producer identity")
+    require(totals.length == reducers && locations.length == reducers)
     totals.indices.foreach { r =>
       val t = totals(r)
       require(t.bytes >= 0 && t.rows >= 0 && (t.rows > 0 || t == Proof()))
-      require(t.rows == 0 || (t.bytes > 0 && (archived || locations(r).nonEmpty)), s"Missing reducer $r")
+      require(t.rows == 0 || (t.bytes > 0 && locations(r).nonEmpty), s"Missing reducer $r")
     }
   }
 }
@@ -331,7 +304,7 @@ object CelebornIO {
         Base64.getEncoder.encodeToString(PbSerDeUtils.toPbPartitionLocation(location).toByteArray)
       }.sorted.toArray
     }
-    val result = Seal(id, first, groups.mapAttempts.clone(), totals, locations)
+    val result = Seal(id, first, groups.mapAttempts.clone(), totals, locations, endpoint.app)
     result.validate(reducers)
     result
   }
@@ -341,7 +314,7 @@ object CelebornIO {
     override def incReadTime(time: Long): Unit = ()
   }
 
-  private[ha] def stream(client: ShuffleClient, seal: Seal, reducer: Int,
+  private[ha] def stream(endpoint: Endpoint, client: ShuffleClient, seal: Seal, reducer: Int,
       context: TaskContext, metrics: MetricsCallback): InputStream = {
     val shuffle = seal.shuffle
     val files = new ArrayList(seal.locations(reducer).map { encoded =>
@@ -351,15 +324,18 @@ object CelebornIO {
       loc
     }.toList.asJava)
     require(!files.isEmpty, "Expected non-empty reducer")
+    if (endpoint.wrapped.nonEmpty)
+      return client.asInstanceOf[ShuffleClientImpl].readRetainedPartition(
+        seal.producer, shuffle, reducer, context.attemptNumber(), context.taskAttemptId(),
+        files, seal.winners, metrics)
+    require(seal.producer == endpoint.app, "Unexpected local shuffle owner")
     client.readPartition(shuffle, shuffle, reducer,
       context.attemptNumber(), context.taskAttemptId(), 0, Int.MaxValue,
       null, files, null, null, null, seal.winners, metrics, true)
   }
 
   // Keep a single completion callback per task, even for large coalesced reads.
-  final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext,
-      conf: org.apache.hadoop.conf.Configuration) {
-    private val cursor = new Storage.PackCursor(conf, context)
+  final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext) {
     private lazy val client = endpoint.client
     private val stats = context.taskMetrics().createTempShuffleReadMetrics()
     private val metrics = new MetricsCallback {
@@ -368,12 +344,10 @@ object CelebornIO {
     }
     private var active: Option[Frames] = None
     private var shuffle = 0
-    private var fromArchive = false
 
     private def checked[A](f: => A): A = try f catch {
       case NonFatal(e) =>
-        val marker = if (fromArchive) "HA_ARCHIVE_FAILED" else "HA_LIVE_READ_FAILED"
-        throw new java.io.IOException(s"$marker[$shuffle]", e)
+        throw new java.io.IOException(s"HA_LIVE_READ_FAILED[$shuffle]", e)
     }
 
     context.addTaskCompletionListener[Unit] { task =>
@@ -390,12 +364,9 @@ object CelebornIO {
       val target = seal.totals(reducer)
       if (target == Proof()) return Iterator.empty
       shuffle = seal.shuffle
-      val app = seal.archive.fold(endpoint.app)(_.app)
-      fromArchive = seal.useArchive(endpoint.app, context.attemptNumber() > 0)
-      val crypto = endpoint.key.cipher(app, shuffle)
+      val crypto = endpoint.key.cipher(seal.producer, shuffle)
       checked {
-        val input = if (fromArchive) seal.archive.get.open(cursor, reducer)
-          else stream(client, seal, reducer, context, metrics)
+        val input = stream(endpoint, client, seal, reducer, context, metrics)
         val frames = new Frames(input, fields, target, Some(crypto), reducer, Some(seal.winners))
         active = Some(frames)
         new Iterator[InternalRow] {
@@ -416,9 +387,7 @@ object CelebornIO {
 
   private[ha] class Frames(input: InputStream, fields: Int, target: Proof,
       crypto: Option[FrameCipher] = None, reducer: Int = 0,
-      winners: Option[Array[Int]] = None,
-      packets: Option[Iterator[Array[Byte]]] = None) extends Iterator[InternalRow] {
-    require(packets.isEmpty || (crypto.isDefined && winners.isDefined && fields == NativeFrames.Block))
+      winners: Option[Array[Int]] = None) extends Iterator[InternalRow] {
     private val hasher = MessageDigest.getInstance("SHA-256")
     private val digest = new Array[Byte](Footer)
     private val expected = new Array[Byte](Footer)
@@ -428,12 +397,7 @@ object CelebornIO {
     private var remaining = 0
     private var ended = false
     def close(): Unit = in.close()
-    private def nextFrame(): ByteBuffer = packets match {
-      case Some(it) =>
-        if (!it.hasNext) null
-        else ByteBuffer.wrap(crypto.get.decodePacket(it.next(), reducer,
-          target.bytes - actual.bytes, winners.get))
-      case None =>
+    private def nextFrame(): ByteBuffer = {
         val b = in.read()
         if (b == -1) null
         else crypto match {

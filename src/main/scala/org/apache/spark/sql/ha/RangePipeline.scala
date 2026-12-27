@@ -6,21 +6,19 @@ import java.util.concurrent.atomic.LongAdder
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.util.ThreadUtils
 
-/** Bound live map jobs and archive jobs independently. Only sealed ranges escape
+/** Bound live map jobs across operations. Only sealed ranges escape
   * this pipeline. Drain admitted work on failure before releasing the scope. */
 private[ha] final class RangePipeline(policy: RecoveryPolicy) {
   private val producers = new Semaphore(policy.concurrency, true)
-  private val archives = new Semaphore(policy.archives, true)
 
   private def permit[A](slots: Semaphore)(work: => A): A = {
     slots.acquire()
     try work finally slots.release()
   }
   def produce[A](work: => A): A = permit(producers)(RangePipeline.maps.run(work))
-  def archive[A](work: => A): A = permit(archives)(RangePipeline.copies.run(work))
 
   def run[A](starts: Range, session: SparkSession)(work: Int => A): Vector[A] = {
-    val limit = policy.concurrency + (if (policy.async) policy.archives else 0)
+    val limit = policy.concurrency
     if (limit == 1 || starts.size <= 1) return starts.iterator.map(work).toVector
     val jobs = new ExecutorCompletionService[(Int, A)](RangePipeline.workers)
     val sc = session.sparkContext
@@ -120,7 +118,6 @@ private[ha] object RangePipeline {
     value
   }
 
-  private val copies = new Capacity("archive", 8)
   private final class Capacity(name: String, max: Int) {
     private val slots = new Semaphore(max, true)
     private val elapsed = new LongAdder()
@@ -150,6 +147,6 @@ private[ha] object RangePipeline {
          |""".stripMargin
   }
 
-  def metrics: String = maps.metrics + copies.metrics +
+  def metrics: String = maps.metrics +
     s"spark_ha_queued_ranges ${workers.getQueue.size()}\n"
 }

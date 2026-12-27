@@ -11,7 +11,7 @@ import org.apache.spark.deploy.SparkHadoopUtil
 case class CheckpointObject(file: String, length: Long, sha256: String)
 
 private[ha] object Storage {
-  def validatePaths(inputs: Seq[String], output: String, checkpoints: String): Unit = {
+  def validatePaths(inputs: Seq[String], output: String, extra: String*): Unit = {
     def normalize(value: String, checkpoint: Boolean = false): String = {
       val uri = new Path(value).toUri.normalize()
       require(uri.getPath.startsWith("/") && !value.split("/").contains("..") && uri.getPath != "/" &&
@@ -21,8 +21,8 @@ private[ha] object Storage {
       else require(Set("file", "hdfs")(scheme), "Parquet requires HDFS or POSIX rename semantics")
       s"$scheme://${Option(uri.getAuthority).getOrElse("")}${uri.getPath.stripSuffix("/")}/"
     }
-    val destinations = Seq(normalize(output, checkpoint = true), normalize(checkpoints, checkpoint = true))
-    require(destinations.distinct.size == 2)
+    val destinations = (output +: extra).map(p => normalize(p, checkpoint = true))
+    require(destinations.distinct.size == destinations.size)
     inputs.map(normalize(_)).foreach { source =>
       require(!destinations.exists(d => source.startsWith(d) || d.startsWith(source)),
         "A snapshot path overlaps a writable run directory")
@@ -119,49 +119,8 @@ private[ha] object Storage {
     }
   }
 
-  private case class PackKey(fs: FileSystem, path: Path, length: Long, stage: Int, attempt: Int)
-  private val packStatuses = com.google.common.cache.CacheBuilder.newBuilder()
-    .maximumSize(4096).expireAfterWrite(60, java.util.concurrent.TimeUnit.SECONDS)
-    .build[PackKey, org.apache.hadoop.fs.FileStatus]()
-
-  // An immutable UUID pack can be shared by many reducer tasks. Collapse
-  // concurrent HEADs on this executor within one stage attempt. A task retry
-  // revalidates against storage. A cached status never replaces a slice digest.
-  private[ha] def packStatus(fs: FileSystem, path: Path, length: Long, stage: Int,
-      attempt: Int, retry: Boolean): org.apache.hadoop.fs.FileStatus = {
-    if (path.toUri.getScheme != "s3a" || retry) return checkLength(fs, path, length)
-    val key = PackKey(fs, path, length, stage, attempt)
-    try packStatuses.get(key, () => checkLength(fs, path, length))
-    catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
-  }
-
-  /** A task consumes adjacent slices from the same pack in order. Preserve
-    * the open stream across reducer boundaries and verify each digest separately. */
-  final class PackCursor(conf: Configuration, ctx: org.apache.spark.TaskContext) {
-    private var current: Pack = _
-    private var in: org.apache.hadoop.fs.FSDataInputStream = _
-    ctx.addTaskCompletionListener[Unit](_ => if (in != null) in.close())
-    def open(pack: Pack, i: Int): InputStream = {
-      if (current ne pack) {
-        if (in != null) in.close()
-        val path = new Path(pack.file)
-        val fs = checkpointFs(conf, path)
-        val status = packStatus(fs, path, pack.offsets.last, ctx.stageId(),
-          ctx.stageAttemptNumber(), ctx.attemptNumber() > 0)
-        in = fs.openFile(path).withFileStatus(status).build().get()
-        current = pack
-      }
-      val start = pack.offsets(i)
-      if (start != in.getPos) in.seek(start)
-      new Slice(in, pack.offsets(i + 1) - start, pack.digest(i), closeInput = false)
-    }
-  }
-
-  /** Hash the exact range, including skipped bytes. Successful readers must drain it.
-    * Cancellation may close early without fetching the rest of a large object.
-    */
   final class Slice(input: InputStream, private var left: Long, sha256: String, closeInput: Boolean = true) extends InputStream {
-    require(left >= 0 && sha256.matches("[0-9a-f]{64}"))
+    require(left >= 0 && sha256 != null && sha256.matches("[0-9a-f]{64}"))
     private val digest = MessageDigest.getInstance("SHA-256")
     private def verify(): Unit = {
       if (left == 0 && java.util.HexFormat.of().formatHex(digest.digest()) != sha256)
@@ -242,10 +201,9 @@ private[ha] object Storage {
     if (batch.icebergOutput.isEmpty) cleanOutputs(batch.db, batch.root, batch.steps,
       batch.retention, conf, dryRun)
     if (!dryRun) {
-      cleanRun(conf, batch.checkpoints, run)
       batch.db.compact(batch.retention)
       println(s"HA CLEANED run=$run")
-    } else println(s"HA GC_PREVIEW run=$run checkpoints=true")
+    } else println(s"HA GC_PREVIEW run=$run shuffleStorage=celeborn")
   }
 
   private[ha] def cleanOutputs(db: RunStore, root: String, steps: Seq[String], retention: Long,

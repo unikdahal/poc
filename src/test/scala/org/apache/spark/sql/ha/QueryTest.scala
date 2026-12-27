@@ -20,11 +20,9 @@ class QueryTest {
     Seq("spark://example.org:7077", "k8s://https://kubernetes.default.svc:443").foreach { master =>
       val conf = new org.apache.spark.SparkConf(false).setMaster(master)
         .set("spark.celeborn.client.application.unregister.enabled", "false")
-      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = false))
-      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = true))
+      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf))
       conf.set("spark.celeborn.auth.enabled", "true")
-      assertTrue(Batch.shuffleSettings(conf, retained = false).authEnabledOnClient)
-      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf, retained = true))
+      assertTrue(Batch.shuffleSettings(conf).authEnabledOnClient)
     }
   }
 

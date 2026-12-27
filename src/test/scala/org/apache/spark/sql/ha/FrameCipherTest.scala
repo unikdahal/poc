@@ -8,7 +8,7 @@ import javax.crypto.AEADBadTagException
 import org.junit.Assert._
 import org.junit.Test
 
-class ArchiveTest {
+class FrameCipherTest {
   @Test def framesAreBoundToAppShuffleReducerAndKey(): Unit = {
     val file = Files.createTempFile("ha-test-", ".key")
     val secret = new Array[Byte](32)
@@ -124,17 +124,7 @@ class ArchiveTest {
     } finally org.apache.spark.util.Utils.deleteRecursively(root.toFile)
   }
 
-  @Test def validatePackingAndTruncation(): Unit = {
-    val totals = Array(Proof(10, 1), Proof(), Proof(20, 1))
-    assertEquals(Vector((0, 1), (1, 3)), Archive.grouping(totals, 10))
-    val packs = Array(Pack(0, "a", Array(0, 5), Array(Digest("first"))),
-      Pack(1, "b", Array(0, 0, 9), Array(Digest(""), Digest("last"))))
-    val checkpoint = Archive("app", packs)
-    checkpoint.validate(totals)
-    assertThrows(classOf[IllegalArgumentException], () =>
-      checkpoint.copy(packs = packs.drop(1)).validate(totals))
-    assertThrows(classOf[IllegalArgumentException], () =>
-      checkpoint.copy(packs = Array(Pack(0, "a", Array(0, 5, 5, 4), Array.fill(3)(Digest(""))))).validate(totals))
+  @Test def rejectTruncation(): Unit = {
     val bytes = Array[Byte](1, 2, 3, 4)
     val digest = java.util.HexFormat.of().formatHex(
       java.security.MessageDigest.getInstance("SHA-256").digest(bytes.take(2)))

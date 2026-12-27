@@ -38,25 +38,10 @@ class OperationsTest {
       .withExtensions(RecoverySQL.install).getOrCreate()
     val workers = Executors.newFixedThreadPool(2)
     try {
-      val opens = new java.util.concurrent.atomic.AtomicInteger()
-      val local = Endpoint("operation", "", 0, "", "", key)
-      val live = local.copy(host = "127.0.0.1", port = 1234, tenant = "test", user = "worker")
-      val broker = new ArchiveSpill(() => { opens.incrementAndGet(); live })
-      val ticket = broker.handle
-      try {
-        assertEquals(0, opens.get())
-        assertFalse(ticket.toString.contains(ticket.token.toString))
-        assertTrue(scala.util.Try(ticket.copy(token = UUID.randomUUID()).resolve(local)).isFailure)
-        assertEquals(0, opens.get())
-        assertEquals(live, ticket.resolve(local))
-        assertThrows(classOf[IllegalArgumentException], () => ticket.resolve(local.copy(app = "foreign")))
-      } finally broker.close()
-      assertTrue(scala.util.Try(ticket.resolve(local)).isFailure)
-
       val started = new CountDownLatch(2)
       val drain = new CountDownLatch(1)
       val stopped = new CountDownLatch(2)
-      val pipeline = new RangePipeline(RecoveryPolicy(Map("asyncCheckpoint" -> "false")))
+      val pipeline = new RangePipeline(RecoveryPolicy(Map.empty))
       val interruptedPipeline = new java.util.concurrent.atomic.AtomicBoolean()
       val caller = new Thread(new Runnable {
         override def run(): Unit = try {
@@ -76,8 +61,8 @@ class OperationsTest {
       } finally drain.countDown()
       caller.join(15000)
       assertTrue(interruptedPipeline.get())
-      assertThrows(classOf[IllegalArgumentException], () => pipeline.archive(require(false)))
-      assertTrue(RangePipeline.metrics.contains("spark_ha_archive_active 0"))
+      assertThrows(classOf[IllegalArgumentException], () => pipeline.produce(require(false)))
+      assertTrue(RangePipeline.metrics.contains("spark_ha_produce_active 0"))
       def service = new SqlOperations(spark, id => new RunStore(url, id), key,
         dir.resolve("objects").toString, "tests")
       val ops = service
@@ -181,9 +166,7 @@ class OperationsTest {
     assertTrue(gate.metrics.contains("spark_ha_active_queries 0"))
   }
 
-  @Test def skewAndMetadata(): Unit = {
-    val proof = Array(Proof(6, 1), Proof(25, 1), Proof(3, 1))
-    assertEquals(Vector(0 -> 1, 1 -> 2, 2 -> 3), Archive.grouping(proof, 10))
+  @Test def compressedMetadata(): Unit = {
     val payload = Codec.encode(Array.fill(2000)(Proof(1024, 23)))
     val packed = RunStore.pack(payload)
     assertTrue(packed.length < payload.length / 8)

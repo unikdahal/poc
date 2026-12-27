@@ -1,20 +1,16 @@
 package org.apache.spark.sql.ha
 
-import java.io.{BufferedOutputStream, DataInputStream, FilterInputStream, InputStream}
+import java.io.DataInputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
-import java.security.{DigestOutputStream, MessageDigest}
+import java.security.MessageDigest
+import java.util.Base64
 import javax.crypto.{Cipher, Mac}
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 
 import com.github.luben.zstd.Zstd
-import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
-import org.apache.spark.{SparkContext, TaskContext}
-import org.apache.spark.util.{SerializableConfiguration, Utils}
-
-/** Only the key reference and its fingerprint may cross Spark's serialization boundary. */
+/** The serialized reference contains a path and key ID only. */
 case class KeyRef(file: String, fingerprint: String) {
   @transient private lazy val material = {
     val bytes = KeyRef.load(file)
@@ -22,6 +18,32 @@ case class KeyRef(file: String, fingerprint: String) {
       require(KeyRef.id(bytes) == fingerprint, "Recovery key differs from the admitted version")
       new SecretKeySpec(bytes, "HmacSHA256")
     } finally java.util.Arrays.fill(bytes, 0.toByte)
+  }
+
+  // The master authority file never goes to Spark executors. Wrap just this
+  // term's 32-byte SASL key with an application-specific AES key (RFC 3394).
+  private def wrappingKey(app: String): SecretKeySpec = {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(material)
+    val derived = mac.doFinal(s"batch-ha/retained-wrap-v1/$app".getBytes(UTF_8))
+    try new SecretKeySpec(derived, "AES") finally java.util.Arrays.fill(derived, 0.toByte)
+  }
+
+  private[ha] def wrap(app: String, password: String): String = {
+    val cipher = Cipher.getInstance("AESWrap")
+    cipher.init(Cipher.WRAP_MODE, wrappingKey(app))
+    val bytes = Base64.getDecoder.decode(password)
+    try {
+      require(bytes.length == 32)
+      Base64.getEncoder.encodeToString(cipher.wrap(new SecretKeySpec(bytes, "AES")))
+    } finally java.util.Arrays.fill(bytes, 0.toByte)
+  }
+
+  private[ha] def unwrap(app: String, wrapped: String): String = {
+    val cipher = Cipher.getInstance("AESWrap")
+    cipher.init(Cipher.UNWRAP_MODE, wrappingKey(app))
+    val bytes = cipher.unwrap(Base64.getDecoder.decode(wrapped), "AES", Cipher.SECRET_KEY).getEncoded
+    try Base64.getEncoder.encodeToString(bytes) finally java.util.Arrays.fill(bytes, 0.toByte)
   }
 
   private[ha] def cipher(app: String, shuffle: Int): FrameCipher = {
@@ -160,17 +182,6 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
     decrypt(inputHeader, bytes, 0, length, reducer, native, winners)
   }
 
-  // The caller owns a whole immutable receipt packet. Authenticate directly
-  // from it instead of reconstructing header and ciphertext via an InputStream.
-  def decodePacket(packet: Array[Byte], reducer: Int, remaining: Long,
-      winners: Array[Int]): Array[Byte] = {
-    require(reducer >= 0 && packet.length >= Header, "Invalid receipt packet")
-    val header = ByteBuffer.wrap(packet)
-    require(checkedLength(header, remaining, Some(true)) == packet.length,
-      "Receipt packet does not contain exactly one frame")
-    decrypt(header, packet, Header, packet.length - Header, reducer, Some(true), Some(winners))
-  }
-
   private def checkedLength(header: ByteBuffer, remaining: Long, native: Option[Boolean]): Int = {
     val length = header.getInt(0)
     val raw = header.getInt(4)
@@ -201,159 +212,5 @@ private[ha] final class FrameCipher(key: SecretKeySpec) {
       }
     }
     plain
-  }
-}
-
-case class Pack(first: Int, file: String, offsets: Array[Long], sha256: Array[String] = Array.empty) {
-  def end: Int = Math.addExact(first, offsets.length - 1)
-
-  def digest(index: Int): String = {
-    require(sha256.length == offsets.length - 1 && sha256(index).matches("[0-9a-f]{64}"),
-      "Invalid checkpoint range digest")
-    sha256(index)
-  }
-}
-
-case class Archive(app: String, packs: Array[Pack]) {
-  def validate(totals: Array[Proof]): Unit = {
-    require(app.nonEmpty && totals.nonEmpty && packs.map(_.file).distinct.length == packs.length,
-      "Invalid checkpoint application or duplicate pack")
-    var expected = 0
-    packs.foreach { pack =>
-      require(pack.file.nonEmpty && pack.offsets.length >= 2 && pack.first == expected &&
-        pack.end > expected && pack.end <= totals.length)
-      require(pack.offsets.head == 0L && pack.offsets.last >= 0)
-      (pack.first until pack.end).foreach { r =>
-        val i = r - pack.first
-        val digest = pack.digest(i)
-        val length = Math.subtractExact(pack.offsets(i + 1), pack.offsets(i))
-        require(length >= 0 && (length == 0) == (totals(r).rows == 0))
-        if (length == 0) require(digest == Archive.EmptyDigest, "Invalid empty checkpoint digest")
-      }
-      expected = pack.end
-    }
-    require(expected == totals.length)
-  }
-
-  def open(cursor: Storage.PackCursor, reducer: Int): InputStream = {
-    val pack = packs.find(p => p.first <= reducer && reducer < p.end).get
-    cursor.open(pack, reducer - pack.first)
-  }
-
-  def open(conf: Configuration, reducer: Int): InputStream = {
-    val pack = packs.find(p => p.first <= reducer && reducer < p.end).get
-    val i = reducer - pack.first
-    Storage.openRange(conf, new Path(pack.file), pack.offsets.last,
-      pack.offsets(i), pack.offsets(i + 1), pack.digest(i))
-  }
-}
-
-private[ha] object Archive {
-  private val EmptyDigest = Digest("")
-  def grouping(totals: Array[Proof], target: Long): Vector[(Int, Int)] = {
-    require(target > 0)
-    val packs = Vector.newBuilder[(Int, Int)]
-    var first = 0
-    var size = 0L
-    totals.indices.foreach { i =>
-      if (size >= target || (size > 0 && totals(i).bytes > target - size) || i - first >= 128) {
-        packs += first -> i
-        first = i
-        size = 0
-      }
-      size = Math.addExact(size, totals(i).bytes)
-    }
-    if (first < totals.length) packs += first -> totals.length
-    packs.result()
-  }
-
-  // Both paths authenticate every packet against the winning attempt, verify
-  // the full reducer proof and hash exactly the bytes written to storage.
-  private[ha] def writePack(conf: Configuration, endpoint: Endpoint, base: String,
-      seal: Seal, fields: Int, first: Int, end: Int)(sourceFor: Int => InputStream): Pack = {
-    buildPack(conf, endpoint, base, seal, first, end) { (reducer, output, crypto) =>
-      val source = sourceFor(reducer)
-      val tee = new FilterInputStream(source) {
-        override def read(): Int = {
-          val b = super.read()
-          if (b >= 0) output.write(b)
-          b
-        }
-        override def read(bytes: Array[Byte], off: Int, len: Int): Int = {
-          val n = super.read(bytes, off, len)
-          if (n > 0) output.write(bytes, off, n)
-          n
-        }
-      }
-      new CelebornIO.Frames(tee, fields, seal.totals(reducer), Some(crypto),
-        reducer, Some(seal.winners))
-    }
-  }
-
-  private[ha] def writeInlinePack(conf: Configuration, endpoint: Endpoint, base: String,
-      seal: Seal, capture: InlineArchive): Pack = {
-    require(capture.ready)
-    val end = seal.totals.length
-    seal.totals.indices.foreach { r =>
-      if (seal.totals(r).bytes == 0)
-        require(capture.slice(r).isEmpty, "Unexpected packet for empty reducer")
-    }
-    buildPack(conf, endpoint, base, seal, 0, end) { (reducer, output, crypto) =>
-      val packets = capture.slice(reducer).iterator.map { packet =>
-        output.write(packet)
-        packet
-      }
-      new CelebornIO.Frames(InputStream.nullInputStream(), NativeFrames.Block,
-        seal.totals(reducer), Some(crypto), reducer, Some(seal.winners), Some(packets))
-    }
-  }
-
-  private def buildPack(conf: Configuration, endpoint: Endpoint, base: String, seal: Seal,
-      first: Int, end: Int)(reader: (Int, java.io.OutputStream, FrameCipher) => CelebornIO.Frames): Pack = {
-    val path = Storage.uniquePath(new Path(base, seal.shuffle.toString), ".pack")
-    val offsets = new Array[Long](end - first + 1)
-    val digests = new Array[String](end - first)
-    val crypto = endpoint.key.cipher(endpoint.app, seal.shuffle)
-    val length = Storage.writeFile(conf, path) { raw =>
-      val sha = MessageDigest.getInstance("SHA-256")
-      val output = new BufferedOutputStream(new DigestOutputStream(raw, sha), 64 * 1024)
-      (first until end).foreach { reducer =>
-        if (seal.totals(reducer).bytes > 0) {
-          val rows = reader(reducer, output, crypto)
-          Utils.tryWithSafeFinally(rows.verifyRemaining())(rows.close())
-          output.flush()
-        }
-        offsets(reducer - first + 1) = raw.getPos
-        digests(reducer - first) = java.util.HexFormat.of().formatHex(sha.digest())
-      }
-    }
-    require(length == offsets.last, "Checkpoint offset mismatch")
-    Pack(first, path.toString, offsets, digests)
-  }
-
-  def persist(sc: SparkContext, endpoint: Endpoint, base: String, seal: Seal, fields: Int,
-      target: Long, inline: Option[InlineArchive]): Seal = {
-    val start = System.nanoTime()
-    val groups = grouping(seal.totals, target)
-    val packs = inline match {
-      case Some(capture) =>
-        require(fields == NativeFrames.Block && groups.size == 1 && capture.ready)
-        Array(writeInlinePack(sc.hadoopConfiguration, endpoint, base, seal, capture))
-      case None =>
-        val conf = new SerializableConfiguration(sc.hadoopConfiguration)
-        sc.parallelize(groups, groups.length).map { case (first, end) =>
-          val ctx = TaskContext.get()
-          lazy val client = endpoint.taskClient(ctx)
-          writePack(conf.value, endpoint, base, seal, fields, first, end) { reducer =>
-            CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
-          }
-        }.collect()
-    }
-    val archive = Archive(endpoint.app, packs)
-    archive.validate(seal.totals)
-    val elapsed = (System.nanoTime() - start) / 1000000L
-    println(s"HA CHECKPOINT shuffle=${seal.shuffle} bytes=${packs.map(_.offsets.last).sum} " +
-      s"files=${packs.length} ms=$elapsed inline=${inline.isDefined}")
-    seal.copy(archive = Some(archive))
   }
 }

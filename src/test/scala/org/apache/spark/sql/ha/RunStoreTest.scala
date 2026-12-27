@@ -12,6 +12,18 @@ class RunStoreTest {
   store.init("request")
   private def claim(): Owner = store.claim(10000, 3).get
 
+  @Test def reservationIsFencedAndNeverReusesAnId(): Unit = {
+    val owner = claim()
+    val key = Digest("native")
+    assertEquals(Some(1), store.reserveLayout(owner, key, "layout"))
+    assertTrue(store.reserveLayout(owner, key, "different").isEmpty)
+    assertEquals(Some("layout"), store.read(s"layout/$key"))
+    store.retry(owner)
+    val next = claim()
+    assertThrows(classOf[Fenced], () => store.reserveLayout(owner, Digest("other"), "layout"))
+    assertEquals(2, store.allocate(next))
+  }
+
   @Test def oneClaimAndFencedPublication(): Unit = {
     val workers = Executors.newFixedThreadPool(6)
     try {

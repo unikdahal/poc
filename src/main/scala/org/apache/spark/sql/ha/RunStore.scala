@@ -111,7 +111,11 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }.getOrElse(false)
   }
 
-  /** The common new-operation path inserts the run and first attempt in one statement. */
+  // Immutable for the entire lifetime of the run. Cache only a committed
+  // INSERT on this handle. Never cache the term, owner, deadline or state.
+  @volatile private var createdApplication: Option[String] = None
+  private[ha] def applicationId: String = createdApplication.getOrElse(status.application)
+
   def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] =
     admission(request, leaseMs, maxAttempts, None)
 
@@ -119,27 +123,40 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       registration: Option[(String, String)]): Option[Owner] = {
     require(leaseMs > 0 && maxAttempts > 0)
     if (!postgres) init(request)
-    transaction { db =>
-      val winner = if (!postgres) claim(db, leaseMs, maxAttempts) else {
-        val owner = Owner(1L, UUID.randomUUID.toString)
-        val inserted = update(db, s"""with fresh as (
+    val app = application()
+    val first = Owner(1L, UUID.randomUUID.toString)
+    val (winner, fresh) = transaction { db =>
+      // All three inserts depend on RETURNING from the preceding insert.
+      // A duplicate request cannot alter the original registration.
+      val inserted = postgres && {
+        val freshRun = s"""with fresh as (
           insert into ha_runs (run_id,request_hash,state,term,owner,deadline,application,next_shuffle)
           values (?,?,'RUNNING',1,?,$clockMs + ?,?,1)
-          on conflict (run_id) do nothing returning run_id,term,deadline)
-          insert into ha_attempts (run_id,term,started) select run_id,term,deadline - ? from fresh""",
-          id, request, owner.token, leaseMs, application(), leaseMs)
-        if (inserted == 1) Some(owner)
-        else {
-          verify(db, request)
-          claim(db, leaseMs, maxAttempts)
+          on conflict (run_id) do nothing returning run_id,term,deadline)"""
+        val attempt = """insert into ha_attempts (run_id,term,started)
+          select run_id,term,deadline - ? from fresh"""
+        val count = registration match {
+          case None => update(db, freshRun + " " + attempt, id, request, first.token, leaseMs, app, leaseMs)
+          case Some((domain, payload)) =>
+            update(db, freshRun + ", started as (" + attempt + """ returning run_id)
+              insert into ha_operations (run_id,domain_hash,ciphertext) select run_id,?,? from started""",
+              id, request, first.token, leaseMs, app, leaseMs, domain, payload)
         }
+        count == 1
       }
-      if (winner.exists(_.term == 1)) registration.foreach { case (domain, payload) =>
-        update(db, "insert into ha_operations (run_id,domain_hash,ciphertext) values (?,?,?)",
-          id, domain, payload)
+      if (inserted) (Some(first), true)
+      else {
+        if (postgres) verify(db, request)
+        val claimed = claim(db, leaseMs, maxAttempts)
+        if (claimed.exists(_.term == 1)) registration.foreach { case (domain, payload) =>
+          update(db, "insert into ha_operations (run_id,domain_hash,ciphertext) values (?,?,?)",
+            id, domain, payload)
+        }
+        (claimed, false)
       }
-      winner
     }
+    if (fresh) createdApplication = Some(app)
+    winner
   }
 
   private def run(db: Connection, lock: Boolean): Run = {
@@ -383,17 +400,51 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
   }
 
+  /** Create the layout and reserve only its first generation in the same fenced
+    * transaction. A racing or repeated call returns None without spending an ID.
+    * In that case the caller must load and validate the authoritative layout. */
+  private[ha] def reserveLayout(owner: Owner, exchange: String, value: String): Option[Int] = {
+    require(exchange.matches("[a-f0-9]{64}"))
+    val item = s"layout/$exchange"
+    if (postgres) {
+      val packed = RunStore.pack(value)
+      val digest = Digest(value)
+      transaction { db =>
+        val (valid, created, reserved) = one(db, fence("update") + """,
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
+          reserved as (update ha_runs r set next_shuffle=r.next_shuffle+1
+            from saved where r.run_id=saved.run_id returning r.next_shuffle-1 as shuffle)
+          select exists(select 1 from live),exists(select 1 from saved),
+            (select shuffle from reserved)""", id, owner.term, owner.token, item, packed, digest) { r =>
+          (r.getBoolean(1), r.getBoolean(2), Option(r.getObject(3)).map(_ => r.getInt(3)))
+        }.get
+        if (!valid) throw new Fenced
+        require(created == reserved.isDefined, "Incomplete layout reservation")
+        reserved
+      }
+    } else owned(owner) { db =>
+      if (get(db, item).isDefined) None
+      else {
+        insert(db, item, value)
+        Some(nextId(db))
+      }
+    }
+  }
+
+  private def nextId(db: Connection): Int = {
+    val n = one(db, "select next_shuffle from ha_runs where run_id=?", id)(_.getInt(1)).get
+    update(db, "update ha_runs set next_shuffle=? where run_id=?", Math.addExact(n, 1), id)
+    n
+  }
+
   def allocate(owner: Owner): Int =
     if (postgres) transaction { db =>
       one(db, fence("update") + """
         update ha_runs r set next_shuffle=r.next_shuffle+1
         from live where r.run_id=live.run_id returning r.next_shuffle-1""",
         id, owner.term, owner.token)(_.getInt(1)).getOrElse(throw new Fenced)
-    } else owned(owner) { db =>
-      val n = one(db, "select next_shuffle from ha_runs where run_id=?", id)(_.getInt(1)).get
-      update(db, "update ha_runs set next_shuffle=? where run_id=?", Math.addExact(n, 1), id)
-      n
-    }
+    } else owned(owner)(nextId)
 
   private def get(db: Connection, key: String): Option[String] =
     one(db, "select payload,digest from ha_artifacts where run_id=? and item=?", id, key) { rs =>

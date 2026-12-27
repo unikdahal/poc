@@ -68,7 +68,7 @@ object OverheadBenchmark {
         try {
           def execute(publish: Boolean): Array[org.apache.spark.sql.Row] = {
             val owner = db.admit(Digest(sql), 120000, 2).get
-            val remote = new DriverShuffle(db.status.application, owner.term, conf, key, mode == "celeborn")
+            val remote = new DriverShuffle(db.applicationId, owner.term, conf, key, mode == "celeborn")
             try {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
               RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,

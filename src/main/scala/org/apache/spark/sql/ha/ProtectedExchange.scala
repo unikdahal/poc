@@ -133,8 +133,12 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }.toVector
   }
 
+  // A first owner has no earlier term to adopt. Within a scope submit()
+  // already shares the exchange future, including AQE replans. A duplicate
+  // layout reservation still falls through to the full journal read below.
   def complete(key: String): Option[Layout] =
-    store.read(s"layout/$key").map(Codec.decode(_, classOf[Layout])).filter { layout =>
+    if (owner.term == 1) None
+    else store.read(s"layout/$key").map(Codec.decode(_, classOf[Layout])).filter { layout =>
       val present = store.sealedStarts(key)
       present.size == layout.starts.size && layout.starts.forall(present.contains)
     }
@@ -200,17 +204,24 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     lazy val rdd: RDD[_] = if (native) work._1 else child.execute()
     // A range sample is specific to this generation. Never mix its boundaries
     // with an independently sampled partial retry.
-    val previous = store.read(meta).map(Codec.decode(_, classOf[Layout]))
+    def savedLayout = store.read(meta).map(Codec.decode(_, classOf[Layout]))
+    val previous = if (owner.term == 1) None else savedLayout
     lazy val physical = layout match {
       case _: RangePartitioning =>
         Layout(rdd.partitions.length, math.max(1, rdd.partitions.length), layout.numPartitions, "")
       case _ => layoutFor(rdd, layout.numPartitions, previous.map(_.width)).copy(native = native)
     }
-    val spec = previous.getOrElse(physical)
+    val reserved = if (owner.term == 1 && physical.maps > 0)
+      store.reserveLayout(owner, key, Codec.encode(physical)) else None
+    val existing = if (owner.term == 1 && reserved.isEmpty && physical.maps > 0)
+      Some(savedLayout.getOrElse(throw new IllegalStateException("Missing competing layout")))
+    else previous
+    val spec = existing.getOrElse(physical)
     require(spec.reducers == layout.numPartitions && spec.native == native,
       "Physical shuffle format changed during recovery")
-    if (previous.isEmpty) store.record(owner, meta, Codec.encode(spec))
-    val hits = ranges(key, spec).map(r => r.seal.first -> r).toMap
+    if (existing.isEmpty && reserved.isEmpty) store.record(owner, meta, Codec.encode(spec))
+    val hits = if (reserved.isDefined) Map.empty[Int, SavedRange]
+      else ranges(key, spec).map(r => r.seal.first -> r).toMap
     if (hits.nonEmpty) store.retained(owner, hits.valuesIterator.map(_.seal.winners.length).sum)
     if (hits.size < spec.starts.size) {
       require(physical == spec,
@@ -247,7 +258,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           val count = spec.count(first)
           val perMap = InlineArchive.perMap(captureLimit, maxResult, count, spec.reducers, spec.starts.size)
           val (committed, inline) = pipeline.produce {
-            val id = store.allocate(owner)
+            val id = if (first == 0) reserved.getOrElse(store.allocate(owner)) else store.allocate(owner)
             println(s"HA PRODUCE key=$key shuffle=$id first=$first maps=$count child=${child.nodeName} format=$format")
             // Register even if every mapper is empty. The remote manager must know the expected
             // number of maps before it can distinguish empty output from an unknown shuffle.

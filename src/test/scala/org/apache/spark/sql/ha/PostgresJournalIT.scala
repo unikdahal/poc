@@ -51,10 +51,18 @@ object PostgresJournalIT {
       })).flatMap(_.get(15, TimeUnit.SECONDS))
       require(attempts.size == 1)
       val owner = attempts.head
+      require(db.applicationId == db.status.application)
       val identifiers = (1 to 32).map(_ => workers.submit(new Callable[Int] {
         def call(): Int = db.allocate(owner)
       })).map(_.get(20, TimeUnit.SECONDS))
       require(identifiers.sorted == (1 to 32))
+      val key = Digest("reservation")
+      val allocations = (1 to 16).map(_ => workers.submit(new Callable[Option[Int]] {
+        def call(): Option[Int] = db.reserveLayout(owner, key, "physical")
+      })).flatMap(_.get(20, TimeUnit.SECONDS))
+      require(allocations == Seq(33) && db.read(s"layout/$key").contains("physical"))
+      require(db.reserveLayout(owner, key, "other").isEmpty)
+      require(db.read(s"layout/$key").contains("physical"))
       db.record(owner, "roots/test", "immutable")
       db.record(owner, "roots/test", "immutable")
       require(Try(db.record(owner, "roots/test", "other")).failed.get.isInstanceOf[IllegalArgumentException])
@@ -73,7 +81,9 @@ object PostgresJournalIT {
       require(Try(db.seal(owner, s"seal/$exchange/256", "stale", 2, 10)).failed.get.isInstanceOf[Fenced])
       require(Try(db.allocate(owner)).failed.get.isInstanceOf[Fenced])
       require(Try(db.record(owner, "roots/test", "immutable")).failed.get.isInstanceOf[Fenced])
-      require(db.allocate(replacement) == 33)
+      require(Try(db.reserveLayout(owner, Digest("stale"), "stale")).failed.get.isInstanceOf[Fenced])
+      require(db.read("layout/" + Digest("stale")).isEmpty)
+      require(db.allocate(replacement) == 34)
       db.publish(replacement, "done", "ok", last = true)
       require(db.admit("same", 60000, 3).isEmpty)
       require(db.read("output/done").contains("ok"))
@@ -83,6 +93,8 @@ object PostgresJournalIT {
       val scope = Digest("server policy")
       val register = Some(scope -> "encrypted")
       val term = op.admission("statement", 60000, 2, register).get
+      val registeredApp = op.applicationId
+      require(registeredApp == op.status.application)
       require(op.registered(scope) == "encrypted")
       require(Try(op.registered("other")).isFailure)
       require(Try(op.publishResult(term, Digest("revoked"), 2, "wrong policy")).isFailure)

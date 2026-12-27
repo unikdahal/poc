@@ -107,11 +107,23 @@ try:
             if args.max_overhead_percent is not None and args.rows == 1000000:
                 assert log.count("spill=false manager=false") == count
                 assert log.count("HA INLINE_READ ") >= count
+            phases = [json.loads(line[7:]) for line in log.splitlines() if line.startswith("PHASES ")]
+            assert len(phases) == len(results)
             summary = {}
             for variant in ("off", "direct"):
+                records = [p for p, (label, _, _) in zip(phases, results) if label == variant][args.warmups:]
                 samples = [float(t) for label, t, _ in results if label == variant][args.warmups:]
                 cpu = [float(t) for label, _, t in results if label == variant][args.warmups:]
                 assert len(samples) == args.repeats and min(samples) > 0
+                if variant == "off":
+                    assert all(p["transactions"] == 0 for p in records)
+                elif args.postgres and args.rows == 1000000:
+                    assert all(p["transactions"] == 6 for p in records), "Fresh direct journal shape changed"
+                slowest = max(range(len(samples)), key=samples.__getitem__)
+                print("PAIRED_PHASES", json.dumps(dict(mode=variant, slowest_trial=slowest + 1,
+                      slowest_ms=samples[slowest], slowest_phases=records[slowest],
+                      median_phases={k: round(statistics.median(p[k] for p in records), 3)
+                                     for k in sorted(records[0])})), flush=True)
                 summary[variant] = {"median": statistics.median(samples), "mean": statistics.mean(samples),
                                     "p95": sorted(samples)[math.ceil(len(samples) * .95) - 1], "max": max(samples)}
                 print("PAIRED", json.dumps(dict(mode=variant, sample_ms=samples,

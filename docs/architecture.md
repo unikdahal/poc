@@ -169,7 +169,11 @@ flowchart LR
   V --> Q["Spark optimizer and AQE"]
   F --> Q
   Q --> X["Discover and key exchanges"]
+  X --> P["Commit replay identity and strict roots"]
+  P --> R["Allow protected exchanges to start"]
 ```
+
+For a strict first attempt, analysis computes the replay identity before physical planning. The driver persists it together with the ordered outer exchange keys under one lease check. Until that transaction succeeds the exchange refuses to submit work. Input snapshots are pinned independently. A replacement checks the replay identity before physical planning may consult a saved layout, then compares the outer keys before executing. The two keys keep their existing on-disk format. Non-strict plans persist only the analysis identity.
 
 [HAExtensions and Protect](../src/main/scala/org/apache/spark/sql/ha/ProtectedExchange.scala) run in query-stage preparation and before columnar transitions. They replace eligible Spark hash, single-partition and range exchanges. A synchronous consumer receives a DataFrame backed by the admitted physical plan's RDD. A writer that independently planned the query could otherwise change the protected boundaries.
 

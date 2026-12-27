@@ -21,11 +21,11 @@ private[ha] object NativeFrames {
   val Block = -1
   private val Overhead = 16 + 4 + 32
 
-  def write(writer: RecoveryWriter, remote: Endpoint, id: Int, first: Int, maps: Int,
+  def write(writer: RecoveryWriter, planId: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
     val pusher = new Pusher(remote, id, first, maps, reducers, ctx)
     try {
-      writer.write(ctx, input, id, pusher)
+      writer.write(ctx, input, planId, pusher)
       pusher.receipt
     } finally pusher.abort()
   }

@@ -252,9 +252,12 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
             RecoveryMetrics.timed("producer") {
               if (native) {
                 val (input, writer) = work
+                // Comet caches prepared scan data by Spark shuffle ID in each
+                // executor JVM. Journal IDs restart at one for every operation.
+                val planId = input.context.newShuffleId()
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
-                    NativeFrames.write(writer, remote, id, first, count, reducers, ctx, blocks),
+                    NativeFrames.write(writer, planId, remote, id, first, count, reducers, ctx, blocks),
                   first until (first + count), receipts.accept _)
               } else {
                 rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],

@@ -108,10 +108,14 @@ The predicate for an owned action is `state = RUNNING AND term = myTerm AND owne
 
 | Table | Primary key | Information and invariants |
 | --- | --- | --- |
+| `ha_schema_versions` | version | Immutable checksums of deployment-time migrations |
+| `ha_operations` | run | Authenticated policy digest, encrypted SQL, published page count, contiguous ACK cursor, reader deadline and retirement flag |
 | `ha_runs` | `run_id` | Request digest, state, term, token, lease deadline, stable random namespace and next physical shuffle ID |
 | `ha_attempts` | run, term | Launch time, application ID, last driver heartbeat, last progress, end reason and counts of maps sealed, maps reused and bytes checkpointed |
 | `ha_artifacts` | run, item | Payload and SHA-256. An existing item accepts an identical value. Conflicting values fail. |
 | `ha_quarantine` | run | One blocked range key and the exact digest needed for operator-authorized invalidation |
+
+[Journal migrations and failover](postgresql.md) describe deployment, pool limits and synchronous replication requirements. The runtime checks schema history on connection pool initialization. PostgreSQL admits a fresh run and first attempt together. New ranges share the run row lock, while takeover and cancellation require exclusive ownership. Concurrent seals can still contend on the attempt counter. A compressed artifact is accepted only if its decoded digest agrees.
 
 [LeaseMonitor](../src/main/scala/org/apache/spark/sql/ha/LeaseMonitor.scala) starts a monotonic clock before each renewal request. A successful transaction establishes the next conservative deadline. An ambiguous commit cannot extend local authority. Transient connection, failover, lock and timeout exceptions are retried with bounded exponential backoff from 100 ms to one second. The request itself runs with a time limit. At the last confirmed request time plus the lease minus the smaller of 20% or five seconds, the monitor stops the scheduler or kills the child. The independent database check still fences stale writers. Rollback and close exceptions are recorded as suppressed causes on the original failure.
 
@@ -144,6 +148,8 @@ Budget for Job backoff, Pod scheduling and image pulls, the remaining lease, JVM
 ## 3. Admission and Spark planning
 
 [Batch](../src/main/scala/org/apache/spark/sql/ha/Batch.scala) hashes the sorted UTF-8 job properties, protocol and engine versions, frame-key fingerprint and [distribution identity](../src/main/scala/org/apache/spark/sql/ha/Distribution.scala). The latter includes the JDK runtime version and ordered driver jar names and SHA-256 hashes. Jobs under the same run ID must match this binding. Worker binaries, deployment-specific Spark settings, Hadoop configuration and cluster policies must be kept consistent by deployment automation.
+
+The [replay validator](../src/main/scala/org/apache/spark/sql/ha/Replay.scala) checks parsed function identities before resolution and a restricted resolved operator and aggregate set afterward. It rejects FIRST, LAST, list and set collection, ambiguous LIMIT and OFFSET, window functions, volatile functions, UDFs, floating-point aggregate results and stale input settings. The output contract is a bag of typed rows. A sort can still leave equal-key rows unordered. A published result fixes its own order. Unknown expressions, newly introduced operators and version upgrades require differential qualification. The per-step replay digest includes SQL and semantic settings, input identity, expression and attribute binding, and analyzed types. Root exchange checks and physical range fingerprints provide separate reuse guards.
 
 The runner accepts one deterministic `sql` or `sqlFile` query, or an explicit list of queries. The original SQL text participates in admission, including the contents of mounted files. An unnamed query publishes under `result`. Spark resolves WITH references using `CTESubstitution` before validation so hidden definitions cannot bypass input admission. Eligible sources are Parquet and Iceberg snapshots, earlier outputs and `range`. It parses the whole SQL text and then uses Spark's query parser. Admission traverses nested queries including IN, EXISTS and scalar expressions. It rejects unregistered relations, recognized volatile expressions and other table functions. An exchange containing an unevaluated subquery expression is excluded from protection. This is a trusted job interface. Arbitrary SQL from an untrusted tenant is unsafe. File enumeration stores a hash over sorted entry digests of path, size and modification time. The admitted schema avoids footer inference during replay. This inventory detects ordinary drift. It cannot establish content identity when bytes change under identical metadata. Use storage-enforced snapshots.
 
@@ -465,15 +471,9 @@ For `M` maps, `R` reducers and a stable file range of width `W`, an exchange req
 
 [bin/benchmark](../bin/benchmark) runs the [same keyed aggregate](../src/test/scala/org/apache/spark/sql/ha/OverheadBenchmark.scala) in a fresh JVM per mode. Each mode uses Spark 3.5.8, Comet 1.2.0, the pinned Celeborn manager, the same eight Parquet input files, eight shuffle partitions, one million rows and 4,096 keys. It checks every count and sum. The stock plan must contain both `CometNativeScan` and `CometNativeShuffle`. HA plans must produce Comet IPC. Use `bin/benchmark --postgres --concurrent` to repeat after packaging. Run `bin/benchmark --planner-only` for the separate [adaptive planning drill](../src/test/scala/org/apache/spark/sql/ha/PlannerRecoveryIT.scala). It checks Spark's executed plan for skewed reads and dynamic pruning, verifies each sum and then repeats the query under a new owner with zero new maps.
 
-One isolated local run used two Spark threads, a 2 GiB heap, 512 MiB off-heap, JDK 17, a debug build of Comet, loopback PostgreSQL, one local Celeborn worker and local disk for archive storage. Two warm-ups preceded five measured executions per mode. Each HA trial received a new run and included store setup, claim, source fingerprint, SQL planning, collect, result digest publication and manager shutdown. JVM startup, input generation, final Parquet or Arrow delivery and crash recovery are outside the timer.
+The [qualification report](qualification.md) contains optimized measurements, method and interpretation. The benchmark times setup, admission, source fingerprinting, query execution, publication and shuffle client shutdown. It excludes JVM startup, input generation, and final client transport. Fresh statements do not reuse results. Each warm retry creates a second ownership term after collect and before publication, verifies the result against the first term, and requires zero new maps. The retry measurement includes history lookup and output comparison. JVM startup, failure detection and rescheduling are separate costs. Never add the transport baseline to these numbers without measuring the combined client path.
 
-| Mode | Five samples in milliseconds | Median | Relative to stock |
-| --- | --- | ---: | ---: |
-| Stock native shuffle | 1143, 906, 821, 812, 795 | 821 ms | baseline |
-| Retained Celeborn | 1360, 1524, 1218, 1159, 1179 | 1218 ms | +48.3% |
-| Verified archive | 1714, 1497, 1318, 1221, 1371 | 1371 ms | +66.9% |
-
-Fixed startup and publication work is substantial for this short query. Stock Comet also planned a native final aggregate where the protected plan used a Spark aggregate above the exchange. The measured deltas therefore cover the entire execution path. They cannot predict the overhead for a distributed workload, optimized Rust build, remote object store or an already pooled gateway. Measure representative skew, throughput, failure frequency and time saved by reuse before enabling the policy. The concurrent phase uses separate tenant identities with the same UUID, a hybrid shuffle, descending range order and a forced broadcast query. It verifies all ordered keys and distinct sums outside the timed samples.
+The concurrent phase uses two tenants with the same UUID, a hybrid shuffle, descending range order and a forced broadcast query. It verifies the ordered keys and distinct sums outside the timed samples. The [SQL delivery guide](sql.md) describes the journal-free path for provisional queries, bounded result production and acknowledged delivery. The expensive query and storage policies require explicit workload qualification.
 
 ### Trust boundaries
 
@@ -494,6 +494,7 @@ The production profile enables Spark RPC authentication, network encryption and 
 | Pod configuration, executor mounts, term takeover and retry decisions | [KubernetesDriverTest](../src/test/scala/org/apache/spark/sql/ha/KubernetesDriverTest.scala) |
 | Concurrent statements, absolute result offsets, principal separation, blocked JDBC calls | [OperationsTest](../src/test/scala/org/apache/spark/sql/ha/OperationsTest.scala) |
 | Kyuubi backend replacement, operation replay and Thrift paging | [RecoveringKyuubiTest](../gateways/src/test/scala/org/apache/kyuubi/engine/spark/operation/RecoveringKyuubiTest.scala) |
+| Routed ADBC across engine and Flight loss | [Independent gateway, Kyuubi engines and PostgreSQL](../bin/test-routed-adbc) |
 | Server replacement and ticket replay | [RecoveryFlightTest](../gateways/src/test/scala/org/apache/spark/sql/ha/RecoveryFlightTest.scala) |
 | Driver SIGKILL, Job replacement and selective executor cleanup | [Kubernetes drill](../bin/test-kubernetes) |
 | S3A endpoint validation, byte-range integrity and cleanup | [S3StorageTest](../src/test/scala/org/apache/spark/sql/ha/S3StorageTest.scala) against a [loopback S3 service](../bin/test-s3) |

@@ -21,6 +21,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON batch_ha.ha_artifacts,
 
 The [migration runner](../src/main/scala/org/apache/spark/sql/ha/JournalMigrations.scala) runs the embedded [scripts](../src/main/resources/org/apache/spark/sql/ha/migrations) in order. It serializes deployments on the version table, verifies checksums and checks columns and primary keys before commit. Version 1 creates the batch journal, version 2 adds a collation-independent artifact prefix index and version 3 adds the encrypted operation registry and expiry indexes. The index build can take locks. Rehearse with a production-sized copy and schedule the migration before traffic. A different version history fails verification on a new pool. Drain old pools during upgrades.
 
+## Publication and cursor consistency
+
+For a durable Arrow result the engine compresses and hashes the manifest before locking the owner. A single PostgreSQL statement verifies the live term after acquiring its lock, sets the page count, inserts the manifest, finishes the attempt and marks the run successful. Each write consumes the previous write’s returned row. Missing prerequisites abort the transaction. Cancellation uses the same run lock. An uncertain commit is resolved by looking up the original immutable request.
+
+A separate statement locks the operation row and advances only the contiguous page. Repeating a committed page returns the current position without rewriting it. A gap, post-expiry ACK or index past the final page fails. The [journal measurements](qualification.md#postgresql-cost-and-contention) include cold and warm behavior and the lost-commit tests.
+
 ## What must survive promotion
 
 ```mermaid

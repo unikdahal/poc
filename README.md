@@ -4,6 +4,8 @@ A replacement **Spark 3.5.8** driver can reuse completed shuffle ranges after th
 
 [Design](DESIGN.md) · [Architecture and diagrams](docs/architecture.md) · [Kubernetes deployment](docs/kubernetes.md) · [Iceberg and Polaris](docs/iceberg.md) · [S3 checkpoints and output](docs/s3.md) · [Embedding, Kyuubi and Flight SQL](docs/sql.md) · [Operations](docs/operations.md) · [Failure tests](bin/integration-test)
 
+**Deployment status** — The [qualification report](docs/qualification.md) records the tested failure boundaries, performance evidence and outstanding release gates. For any PostgreSQL deployment, [install the journal migrations](docs/postgresql.md) before the first driver. Keep authenticated shared engines on archive or hybrid. Protect only work worth recovering.
+
 ## Submit a query
 
 Use `sql=` or set `sqlFile=/absolute/path/query.sql` for multiline queries. The runner discovers eligible hash, range and single-partition exchanges from the physical plan. Once the run succeeds, use [`status`](docs/kubernetes.md#inspect-or-intervene) to read the exact `HA OUTPUT result` pointer. One file can also describe a sequence of named queries for jobs that publish intermediate results.
@@ -42,7 +44,7 @@ flowchart LR
 | `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 
-Archive and hybrid allow authenticated Celeborn with a fresh application per driver term. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Use a private Celeborn deployment without client authentication for this path. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
+Archive and hybrid allow authenticated Celeborn with a fresh application per driver term. Direct retained-only takeover has a different security boundary. For retained mode, set `celebornRetentionSeconds` to the **actual master application timeout** in seconds. Budget for Pod scheduling, image pulls and restart backoff. The runner cannot extend a master timeout while all drivers are absent. Retained-only recovery cannot transfer authenticated credentials in the pinned server and is unsuitable for a shared production deployment. The [recovery protocol](docs/architecture.md#cross-application-celeborn-reads) describes the failure boundary and replay policy.
 
 On supported Comet plans the HA exchange runs the fork's native shuffle writer, protects opaque Arrow IPC frames and decodes them with the native schema validator. There is no per-row JVM shuffle conversion on this path. The writer encrypts a borrowed IPC buffer into pooled direct memory and hands it to Celeborn. Encryption providers and the recovery decoder can still copy bytes. Other protected plans use Spark row frames. The plan can contain ordinary Spark operators and a final row conversion for Parquet output. Check `format=comet-ipc` or `format=spark-row` on `HA PRODUCE` and `HA HIT`.
 
@@ -84,7 +86,7 @@ Use the default release profile for deployment. `HA_COMET_PROFILE=debug` shorten
 
 ## Verification
 
-Run `mvn -B -Pgateways package` to include the Kyuubi and Flight SQL adapters. Their APIs come from the embedding server. Run `bin/benchmark --postgres --concurrent` after packaging for the stock, retained and archive timings plus two simultaneous hybrid queries. Use `bin/benchmark --planner-only` to validate skewed joins and dynamic partition pruning across recovery. The [architecture guide](docs/architecture.md#cost-model) explains what the benchmark measures. The [Kubernetes drill](docs/kubernetes.md#single-node-failure-drill) kills a real driver and tests executor cleanup.
+Run `mvn -B -Pgateways package` to include the Kyuubi and Flight SQL adapters. Their APIs come from the embedding server. Run `bin/benchmark --postgres --concurrent` after packaging for the stock, retained, archive and hybrid timings plus two simultaneous hybrid queries. Use `bin/benchmark --planner-only` to validate skewed joins and dynamic partition pruning across recovery. The [architecture guide](docs/architecture.md#cost-model) explains what the benchmark measures. The [Kubernetes drill](docs/kubernetes.md#two-worker-failure-drill) kills a real driver and tests executor cleanup.
 
 ## Local example
 

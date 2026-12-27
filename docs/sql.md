@@ -28,54 +28,170 @@ val firstPage = result.pages.headOption.map(_ => operations.fetch(id, 0))
 
 Supply a bounded, authenticated PostgreSQL `DataSource` owned by the engine. Set connection and socket timeouts inside the lease budget. Use the same immutable release identifier, key, checkpoint root, Spark semantics, options and input policy after takeover. For S3A, pass the same `spark.hadoop.fs.s3a.*` provider and TLS settings in the trusted policy and Spark configuration. For Iceberg, call `IcebergSnapshots.configure` on the original Spark configuration with the catalog options before opening the session.
 
+## Interactive input authorization
+
+Configure a trusted policy per principal or group. `input.sales` grants access to exactly that registered Parquet name. For Iceberg, configuring a SparkCatalog grants no interactive reads by itself. Add `icebergReadTables=lake.sales.orders,lake.sales.lines` for exact tables or `icebergReadNamespaces=lake.shared` for an entire namespace, including future tables. Both lists are case-sensitive. Wildcards are invalid. The service checks the complete query, including subqueries, before opening inputs. It only lists the referenced Parquet snapshots. Batch submissions use their separate operator-controlled job definitions.
+
+Derive these options from authenticated server policy and re-resolve that policy on every RPC. Policy changes invalidate access to previous results and acknowledgements through that policy. Drain affected sessions and invalidate outstanding streams before revoking credentials. Preserve the old policy in a restricted maintenance worker until cleanup finishes. Align Polaris roles with these grants. The application check cannot constrain a separate Spark interface with the same storage credentials. Shared SQL engines require archive or hybrid. Direct retained-only SQL is confined to local mode.
+
+## Execution and publication choices
+
+| Entry point | Work before first delivery | After failure |
+| --- | --- | --- |
+| Normal Spark outside a recovery scope | Original engine execution | The caller decides whether to issue a fresh query |
+| `stream(id, sql, StreamMode.Ordinary)` | Bind the current inputs and run one partition | Discard provisional output. A fresh query may see a newer snapshot. No PostgreSQL or result objects. |
+| `stream(id, sql, StreamMode.ShuffleOnly)` | Admit the replay contract and produce any needed upstream seals | Retry interrupted work with the same ID. Discard provisional output and start delivery at zero. A completed stream has no result to refetch. |
+| `execute(id, sql)` | Finish every result partition, then publish the manifest and page count in one fenced transaction | A new owner can reuse seals before publication. After publication resume by absolute page. |
+
+A streaming consumer receives an `ArrowBatch` synchronously. It receives only a winning Spark task's output. Slow callbacks prevent fetching the next partition. A blocking aggregate or sort can still delay the first row. A partition over the streaming budget fails. A failed stream can have already delivered rows. Avoid non-idempotent side effects until successful completion.
+
 ```mermaid
 sequenceDiagram
-    participant Front as Authenticated frontend
-    participant Engine as SqlOperations
-    participant DB as PostgreSQL
-    participant SQL as Spark SQL and AQE
-    participant FS as Encrypted objects
-    Front->>Engine: Authenticated identity, UUID and exact query
-    Engine->>DB: Verify request digest and claim
-    alt Complete
-        DB-->>Engine: Arrow result manifest
-    else New or expired
-        Engine->>SQL: New session, job group and opaque scope
-        SQL->>DB: Check roots and sealed ranges
-        SQL->>FS: Write unique result pages
-        SQL-->>Engine: Ordered descriptors only
-        Engine->>DB: Publish manifest under current term
+    participant C as Data Compute Service
+    participant G as Gateway
+    participant P as PostgreSQL
+    participant E as Spark
+    participant S as Object store
+    C->>G: Authenticated request and SQL
+    alt Provisional small read
+        G->>E: Bind current snapshot, check plan and estimates
+        G-->>C: One expiring endpoint
+        C->>G: DoGet on original producer
+        E-->>C: Bounded provisional Arrow batches
+    else Durable request UUID
+        G->>P: Claim term and register encrypted SQL
+        G->>E: Isolated query with pinned semantics
+        E->>S: Immutable packs per nonempty result task
+        E->>P: Publish manifest and page count
+        G-->>C: One endpoint starting at next page
+        C->>G: DoGet
+        G->>P: Check policy and reader deadline
+        G->>S: Read authenticated page range
+        G-->>C: Arrow record batch
+        C->>C: Commit consumption by request and page
+        C->>G: Acknowledge committed page
+        G->>P: Advance contiguous cursor
+        Note over G,E: Server or driver lost
+        C->>G: Discover replacement and retry pending acknowledgement
+        G->>P: Resolve immutable request and cursor
+        G-->>C: Remaining pages in original order
     end
-    Engine-->>Front: Schema and page count
-    Front->>Engine: Fetch page N with same principal
-    Engine->>DB: Verify domain and committed manifest
-    Engine->>FS: Read, hash and decrypt page N
-    Engine-->>Front: Arrow IPC stream
 ```
 
-The gateway allocates a UUID **before** starting work and persists the exact SQL and the identity in its own durable request log. The run key hashes tenant, principal and UUID. A different query cannot silently reuse the handle. A completed query can be fetched from a replacement process with `resume(id)` or `execute(id, sameSql)`. If the original query was interrupted, resubmit the exact request after the previous lease expires. An active lease prevents a competing claim. A blocked, cancelled, exhausted or running operation has no completed result. Retry according to its run state. Server-side errors must be sanitized before exposure to clients.
+## Durable protocol
 
-Each query has a separate Spark session, job group, fresh shuffle namespace and lease. Its opaque scope is propagated through Spark local properties to AQE and bounded range workers. Plan nodes capture the scope during planning. A late attempt to resolve a closed scope fails. Finally blocks restore the parent thread's properties, remove the scope, unregister shuffle size statistics and release per-application Celeborn clients. Executor clients stay pinned by active tasks and are retired after idle time. Cancelling one handle fences publication and cancels only that job group.
+Generate a random UUID before the first call and retain it through any ambiguous outcome. Authenticate each RPC and resolve tenant, principal and policy on the server. The run ID hashes tenant, principal and UUID. The request also binds exact SQL, delivery class, release, key fingerprint, checkpoint root and policy. A different statement cannot replace it. The first PostgreSQL term and encrypted SQL registration commit together. A random per-registration subkey protects the SQL. This does not redact Spark event logs, plans, SQL history or Kyuubi logs. Restrict those stores separately.
 
-Each winning task emits Arrow IPC pages with a schema, at most 4,096 rows and a target of 4 MiB. A large individual row may exceed the target and the protected frame limit still applies. Ordering follows the planned partition order and batch sequence. SQL requires `ORDER BY` for a deterministic global order. Acknowledgement is a frontend responsibility. Persist an absolute page and row offset per client after consumption. The operation API supports repeatable reads, so clients must handle an acknowledgement lost after processing. A failure before manifest publication can repeat final result encoding. Sealed upstream work remains reusable. After the retention interval and reader drain, call `expire(id)` to remove private objects and compact the run. A collected UUID cannot start new work.
+`recover(id)` decrypts the original SQL and discovers a completed result or competes for a new term after expiry. Waiting uses jittered backoff up to `recoveryWaitSeconds` (45 by default). A timeout never steals a lease. `resume(id)` is a metadata read. `fetch(id, index)` is a repeatable, absolute read of one IPC page. Trusted gateway code can use `acknowledge(id, index)` after the consumer commits that entire page. It advances one contiguous page, accepts a repeated earlier ACK and rejects gaps and indexes past the end. `acknowledged(id)` returns the next page number. One logical consumer owns this cursor. Multiple independent consumers require different request IDs.
+
+Spark writes encrypted Arrow IPC frames into one object per nonempty task attempt, recording only winning ordered descriptors. Every page has a bounded byte range and digest. Results remain private until fenced publication. An empty result has a schema and zero pages. A single oversized row fails the operation. No page splitting or row truncation occurs. The implementation converts Spark rows to IPC at the output boundary. Flight loads record batches without a row round trip. The native shuffle path has independent buffer ownership and encryption.
+
+| Server option | Default | Purpose |
+| --- | ---: | --- |
+| `maxResultRows`, `maxResultBytes` | 10,000,000 and 1 GiB | Cumulative result budget |
+| `maxResultPages`, `maxResultPartitions` | 8,192 and 16,384 | Descriptor and task bounds |
+| `maxResultPageRows`, `maxResultPageBytes` | 4,096 and 8 MiB | Hard per-page limits, target near 4 MiB |
+| `resultTasks` | 8 | Concurrent result partitions per group |
+| `streamPartitionBytes` | 16 MiB | One provisional partition on the driver |
+| `interactiveBypassMiB` | 0 | Opt into small provisional Flight reads |
+| `retentionSeconds` | 86,400 | Minimum terminal result age before collection |
+
+Groups may write losing objects before the driver can reject a cumulative limit. The manifest is bounded at 16 MiB. The process caches up to 16 decoded manifests per policy with 60-second idle expiry. Each fetch still checks the domain and published state. The store renews a reader reservation to 125 seconds if fewer than 65 seconds remain. Reads taking 60 seconds or longer are discarded. GC can expire an idle stream between pages. Schedule `sweep(limit, dryRun = true)` and then `sweep(limit, dryRun = false)` from a trusted maintenance worker using the original policy. Use batches of 1–1,000. It marks the result unavailable before deleting private objects. A failed deletion remains eligible for retry. Export statistics before compaction. Interrupted resumable operations require a retry or explicit cancellation before expiry. Keep the original key and policy available through cleanup.
+
+## Arrow Flight SQL and ADBC
+
+Install [RecoveryFlightProducer](../gateways/src/main/scala/org/apache/spark/sql/ha/RecoveryFlightProducer.scala) on an Arrow Flight 12.0.1 server. Register `RecoveryFlightProducer.Requests` with `RequestKey` and pass `RecoveryFlightProducer.requestId` to the producer. Supply an authenticated TLS transport, a bounded Arrow allocator and a trusted principal-to-session resolver. Reject anonymous identities. Keep the policy instance stable between planning and fetching a provisional read. The test server uses a loopback-only token fixture.
+
+- One read-only `CommandStatementQuery` returns one ordered `TicketStatementQuery` stream. Durable clients set `x-ha-request-id` to the canonical UUID on each submission. Reuse the UUID for the same SQL only. Set headers per statement or isolate connections per request. Never leave a handle or authorization header in a pooled session returned to a different caller.
+- When no request ID is supplied, the middleware generates one. Durable delivery is the default. With a positive bypass threshold, only simple projections, filters and eligible scans below the estimate at **every** analyzed node can use provisional delivery. Required protection, explicit handles, subqueries, unknown sizes and expensive operations bypass this shortcut. The one-use ticket is bound to that principal and policy on that producer. The cache holds 32 plans for 30 seconds. Route DoGet to that producer. On loss discard partial output and submit a fresh read. Estimates do not limit runtime scan size.
+- Transport readiness is checked before reads and sends. The default executor admits 16 simultaneous streams with no backlog. A 30-second readiness stall fails delivery. A published stream cannot be cancelled by deleting its output. Use the HA cancel action for in-flight durable work.
+- The server does not implement prepared statements, transaction APIs, metadata enumeration, update commands, arbitrary session mutation or resumable row offsets within a page. Stock clients can submit and consume reads. They cannot infer application acknowledgement from transport prefetch.
+
+Actions use big-endian binary integers and raw 16-byte UUIDs. Every call reauthorizes the principal.
+
+| Action | Request | Response |
+| --- | --- | --- |
+| `ha.lookup.v1` | UUID | Recover or look up. Next page as int32 followed by serialized FlightInfo |
+| `ha.cursor.v1` | UUID | Next page, total page count and remaining page row counts, all int32 |
+| `ha.ack.v1` | UUID and absolute page int32 | Next page as int32 |
+| `ha.cancel.v1` | UUID | Empty response after cancellation request |
+
+The [Python delivery helper](../clients/flight_recovery.py) uses ADBC Flight SQL and driver manager 1.9.0 plus PyArrow 19.0.1. Supply trusted service discovery, for example a Kubernetes Service with environment CA trust, and a fresh bearer token for the same principal. It reconnects with the exact query, retries an ambiguous ACK before resubmitting, verifies batch boundaries and stops on application callback errors. Resolution must select a compatible engine with access to the same registry and storage. Never let clients supply arbitrary endpoints. Timeout settings apply per RPC. The caller owns the end-to-end deadline and cancellation policy.
+
+```python
+from flight_recovery import deliver
+
+deliver(resolve_engine_and_token, persisted_uuid, exact_sql, commit_page)
+```
+
+The callback takes a UUID, absolute page number and PyArrow RecordBatch. It must commit idempotently by UUID and page before returning. A client process crash after a downstream side effect and before ACK can replay that page. No database cursor can make an unrelated downstream transaction atomic. [The process test](../bin/test-adbc) runs both a stock DB-API read and an automatic reconnect to a replacement JVM on a different port.
 
 ## Kyuubi 1.12.0
 
-Compile with `mvn -B -Pgateways package`. The gateway APIs are provided by the host process. The [Kyuubi adapter](../gateways/src/main/scala/org/apache/kyuubi/engine/spark/operation/RecoveringExecuteStatement.scala) provides `RecoveringBackendService`, session and operation managers and an `ExecuteStatement` subclass. Use it on a dedicated read-only engine. Kyuubi's stock Spark backend constructs its operation manager directly. At the engine's backend construction point instantiate the following service.
+Compile the optional gateway module with `mvn -B -Pgateways package`. The [engine adapter](../gateways/src/main/scala/org/apache/kyuubi/engine/spark/operation/RecoveringExecuteStatement.scala) replaces the Spark backend construction point.
 
 ```scala
 new org.apache.kyuubi.engine.spark.operation.RecoveringBackendService(
   spark, session => trustedPolicies.forAuthenticatedSession(session))
 ```
 
-The policy resolver returns a server-derived tenant and a `SqlOperations` instance. Require the authenticated frontend to forward its own `KYUUBI_OPERATION_HANDLE_KEY`, including on engine replacement. The manager rejects missing handles. Keep the mapping to user, statement, fetch position and handle outside the engine. The operation rebuilds a Thrift row iterator from the encrypted pages, restores the result schema and uses Kyuubi's cancellation hooks. Resume an interrupted fetch by replaying from the durable client offset. The adapter does not restore a lost frontend session, transport connection, arbitrary session mutations or a client's last acknowledgement. Deployment requires engine wiring and a frontend that preserves this state. [RecoveringKyuubiTest](../gateways/src/test/scala/org/apache/kyuubi/engine/spark/operation/RecoveringKyuubiTest.scala) uses Kyuubi 1.12.0's backend, operation state machine and Thrift result generator. It fetches 19 rows, replaces the backend and verifies all 5,000 rows and identical result objects on resubmission. Frontend routing, process failover and client cursor restoration still require an end-to-end deployment test.
+On a dedicated SELECT-only engine, require the authenticated frontend to set `KYUUBI_OPERATION_HANDLE_KEY` to a stable request UUID. Strip end-user overrides. The engine returns a fresh Thrift operation handle for each connection. Only the trusted request ID persists. The frontend must route subsequent Thrift fetches to that returned handle and open a new session on replacement. Thrift rows are decoded one bounded IPC page at a time starting at the durable page cursor. Every new page read rechecks the acknowledged position. In-flight rows may already be buffered. Use one logical consumer. The adapter replaces the statement in Kyuubi job descriptions and sanitizes operation failures before Kyuubi serializes them. A stock Thrift FETCH_NEXT call cannot signal committed consumption. An external frontend without an ACK integration must discard the provisional result on failure. [The process drill](../bin/test-kyuubi) exercises Kyuubi's binary engine frontend, Spark backend and Thrift clients across a JVM kill. A standalone Kyuubi server with its production discovery and authentication configuration remains a separate qualification boundary. The same backend can also receive durable queries from the routed Flight service below.
 
-## Arrow Flight SQL
+## Flight to Kyuubi routing
 
-Install [RecoveryFlightProducer](../gateways/src/main/scala/org/apache/spark/sql/ha/RecoveryFlightProducer.scala) on an Arrow Flight 12.0.1 server with authenticated TLS. Provide the tenant, a bounded Arrow allocator and a middleware function that maps a request to its durable UUID. The producer rejects anonymous peers. A command is a read-only `CommandStatementQuery` without a transaction. Each `TicketStatementQuery` carries a UUID and an absolute page number. Every fetch derives the principal again from the authenticated call. Keep tickets in endpoint order for ordered results. After server replacement, reconnect and fetch the first unacknowledged ticket. Unsupported Flight operations, prepared statements and transaction APIs are outside this surface.
+The [routed service](../gateways/src/main/scala/org/apache/spark/sql/ha/KyuubiFlightOperations.scala) runs without a SparkContext. It sends a synchronous TCLIService request and reads encrypted Arrow pages from the shared result store. This keeps rows off the Thrift control connection. It supports durable statements only. Continue to route provisional reads to the ordinary engine or the local producer.
 
-[RecoveryFlightTest](../gateways/src/test/scala/org/apache/spark/sql/ha/RecoveryFlightTest.scala) replaces a real loopback gRPC server between pages, verifies 5,000 ordered IDs and denies another principal using the original ticket. The loopback fixture uses test-only credentials. Production must implement TLS, request identity persistence and authorization.
+```mermaid
+sequenceDiagram
+    participant A as ADBC consumer
+    participant F as Stateless Flight server
+    participant D as Engine discovery
+    participant K as Kyuubi frontend and Spark backend
+    participant J as PostgreSQL
+    participant S as Result store
+    A->>F: Bearer identity, UUID and exact SQL
+    F->>J: Check immutable request and publication
+    alt Unpublished
+        F->>D: Open a session for this principal and tenant
+        D-->>F: Exclusive authenticated TCLIService session
+        F->>K: ExecuteStatement with stable UUID
+        K->>J: Register or claim operation
+        K--xF: Engine lost during execution
+        F->>J: Check for a committed result
+        F->>D: Discover a replacement and open a fresh session
+        F->>K: Repeat identical request
+        K->>J: Wait for prior lease, restore pins and seals
+        K->>S: Immutable Arrow packs
+        K->>J: Fenced publication
+        K-->>F: Ephemeral operation handle
+        F->>K: CloseOperation and release session
+    end
+    F->>J: Validate request, result and cursor
+    F-->>A: Single Flight endpoint
+    A->>F: DoGet
+    F->>S: Authenticated range reads
+    F-->>A: Record batches
+    A->>F: ACK after application commit
+    F->>J: Advance once
+```
 
-## Isolation boundary
+Supply a bounded provider of [KyuubiBinding](../gateways/src/main/scala/org/apache/spark/sql/ha/KyuubiFlightOperations.scala) instances. On each `open`, discover an eligible engine, authenticate the user through trusted delegation and return the **effective** principal and tenant from that session. Do not echo a client-supplied identity. Use the same authenticated principal spelling and policy on both tiers. Configure verified TLS, RPC and discovery timeouts in the provider. Its `close` must release the session and transport, including on failure. Never reuse a Thrift client concurrently. Keep pool keys separate by principal, tenant, credential generation, engine and session policy.
 
-These scopes protect execution ownership, checkpoint selection and result lookup. A shared Spark JVM still shares memory, filesystem credentials, plugin state and scheduler capacity. Run mutually untrusted tenants in separate engines with distinct Kubernetes identities, storage prefixes, database roles, key material and resource quotas. The SQL parser is an admission check for trusted jobs. It is unsafe as a sandbox for arbitrary expressions, UDFs or filesystem access. Never accept a client-specified policy, input binding, Spark configuration, service identity or JDBC URL.
+```scala
+val routed = new KyuubiFlightOperations(hadoopConfiguration, storeFactory,
+  keyRef, checkpointRoot, releaseDigest, trustedOptions, discovery.open)
+val producer = new RecoveryFlightProducer(
+  (principal: String) => RecoveryFlightProducer.Session(
+    trustedTenant(principal), authorizedRoute(principal)),
+  allocator, RecoveryFlightProducer.requestId _)
+```
+
+Here `authorizedRoute` selects the corresponding long-lived `routed` instance for the authenticated user. The gateway needs the same versioned key, release, journal, domain options, object paths and Hadoop providers as the engine. It can read the result store and must be inside the service trust boundary. Use separate credentials with read-only object access where possible. On a transport failure the gateway rechecks publication, then reopens the session with jittered backoff. The default is four retries with a 120-second budget checked between attempts. Bound the provider's blocking calls separately. Set client timeouts accordingly. Protocol or authorization failures do not trigger transport replay. Gateway cancellation fences the operation in the journal. The remote driver learns of cancellation on its next ownership check. It may still have running tasks until then.
+
+The [routed process drill](../bin/test-routed-adbc) uses disposable PostgreSQL, loopback Kyuubi NOSASL listeners and a fixture for service discovery. A real provider must use authenticated discovery and session delegation. An intermediate Kyuubi server that replaces the reserved handle needs a trusted forwarding integration before use. The gateway rejects missing or mismatched publications. Do not enable writes or arbitrary session mutations on this route.
+
+## Isolation and scheduling
+
+Every query receives its own Spark session, opaque scope, job group and shuffle namespace. The engine bounds concurrent SQL execution by `spark.ha.maxQueries` (16), `spark.ha.maxTenantQueries` (4), `spark.ha.maxQueued` (64) and `spark.ha.admissionTimeoutMs` (2,000). Eligible waiters proceed in arrival order. A tenant at quota does not block other tenants. Enable Spark FAIR scheduling for the hashed tenant pools and provision scheduler weights and namespace quotas. Across one classloader, 16 producer and eight archive jobs can run concurrently. The 64 range threads have a 256-entry queue and drain admitted jobs on failure. SQL result group limits are per query. The host owns service lifetime, storage quotas and overall capacity. Avoid unbounded creation of policy instances.
+
+Execution ownership cannot isolate mutually hostile tenants in one JVM. Use separate engines, service identities, storage prefixes, journals and keys for different security domains. SQL restrictions are defense in depth. A tenant with the same shared Spark credentials may still obtain data through other engine APIs. Deny untrusted configuration, arbitrary code, UDF registration, client-selected catalogs and direct filesystem access.

@@ -22,10 +22,10 @@ flowchart TB
   Q <-->|"resolve UUID and pinned snapshot"| I["Polaris / Iceberg"]
   Q --> E["Executors · Comet or Spark producer"]
   E -->|"encrypted frames"| C[("Celeborn workers")]
-  C -->|"accepted locations + winners"| DB
+  C -->|"accepted locations + winners"| P
   C -->|"archive or hybrid"| V["Executor verification job"]
   V --> A[("Immutable checkpoint packs")]
-  V -->|"paths, byte ranges, digests"| DB
+  V -->|"paths, byte ranges, digests"| P
   Job --> R["Replacement Pod"]
   DB -->|"seals and admitted inputs"| R
   R --> B["Parentless reducer reads"]
@@ -91,12 +91,16 @@ The [SQL execution extension](docs/sql.md) installs planning rules once per engi
 ```mermaid
 flowchart LR
   B["Batch Job"] --> Q["Admit SQL and bind inputs"]
-  K["Kyuubi operation"] --> Q
-  F["Flight SQL statement"] --> Q
+  D["Routed Flight server"] -->|"ExecuteStatement, stable UUID"| K["Kyuubi operation"]
+  K --> Q
+  F["Flight SQL statement"] --> H{"Explicit handle or durability policy?"}
+  H -->|"Yes or uncertain cost"| Q
+  H -->|"Eligible provisional read"| S["Bounded one-pass delivery"]
+  S --> U["Restart from zero on loss"]
   Q --> P["Plan in a query scope"]
   P --> R["Rehydrate seals or run missing ranges"]
   R --> C{"Result contract"}
-  C --> A["Immutable Arrow pages"]
+  C --> A["Immutable Arrow packs and ACK cursor"]
   C --> I["Elected Iceberg WAP snapshot"]
   C --> O["Private Parquet directory"]
   A --> D[("Fenced result manifest")]
@@ -104,7 +108,9 @@ flowchart LR
   O --> D
 ```
 
-## What a deployment can rely on
+## Qualification boundaries
+
+See [release evidence](docs/qualification.md) for the tested topology and the remaining deployment gates.
 
 | Path | Evidence | Remaining operational boundary |
 | --- | --- | --- |
@@ -114,7 +120,7 @@ flowchart LR
 | Authenticated Celeborn | Distinct SASL application registrations for hybrid producer terms and recovery through an independent durable copy | The pinned server lacks a transferable retention lease. A retained-only cross-application read requires a private deployment without client authentication. PostgreSQL fences publication and cannot revoke an existing worker credential. |
 | Comet transport | Borrowed IPC input, direct encrypted output, fork buffer release callbacks and native schema validation | AES-GCM creates separate ciphertext. JVM cryptography and read-side decoding can still copy bytes. |
 | Iceberg | Catalog snapshot pin, historical schema, read tags and staged append reconciliation with a concurrent writer on Polaris | Preserve the staged snapshot and commit tag. One WAP append is supported. Other external mutations need their own idempotency protocol. |
-| SQL gateways | Replacement Kyuubi backend with Thrift results, replacement Flight server with authenticated tickets | The frontend must preserve the handle, request and cursor. Untrusted principals need separate isolation domains. |
+| SQL gateways | Replacement Kyuubi backend with Thrift results, replacement Flight server with authenticated tickets | The server stores encrypted SQL and whole-page acknowledgements. The caller must retain its UUID, commit consumption and reconnect to a compatible engine. Untrusted principals need separate isolation domains. |
 
 ## Implementation and operation
 

@@ -41,6 +41,32 @@ class ArchiveTest {
     } finally Files.delete(file)
   }
 
+  @Test def localPacksPreserveHadoopChecksumsPermissionsAndExclusiveCreation(): Unit = {
+    import java.nio.file.attribute.PosixFilePermissions
+    import org.apache.hadoop.fs.{LocalFileSystem, Path, RawLocalFileSystem}
+    val root = Files.createTempDirectory("ha-posix-")
+    val conf = new org.apache.hadoop.conf.Configuration(false)
+    conf.set("fs.permissions.umask-mode", "077")
+    conf.setBoolean("fs.file.impl.disable.cache", true)
+    val file = root.resolve("run/pack")
+    val path = new Path(file.toUri)
+    val bytes = Array.tabulate[Byte](4000)(_.toByte)
+    try {
+      val obj = Storage.writeObject(conf, path)(_.write(bytes))
+      val crc = file.resolveSibling(".pack.crc")
+      assertTrue(Files.size(crc) > 8)
+      assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(file.getParent)))
+      Seq(file, crc).foreach(p => assertEquals("rw-------",
+        PosixFilePermissions.toString(Files.getPosixFilePermissions(p))))
+      assertThrows(classOf[java.io.IOException], () => Storage.writeObject(conf, path)(_.write(0)))
+      assertArrayEquals(bytes, RunStore.use(Storage.openObject(conf, obj))(_.readAllBytes()))
+      val custom = new LocalFileSystem(new RawLocalFileSystem() {})
+      assertSame(custom, LocalCheckpoint.withWriter(custom)(identity))
+      val wrapper = new LocalFileSystem() {}
+      assertSame(wrapper, LocalCheckpoint.withWriter(wrapper)(identity))
+    } finally org.apache.spark.util.Utils.deleteRecursively(root.toFile)
+  }
+
   @Test def validatePackingAndTruncation(): Unit = {
     val totals = Array(Proof(10, 1), Proof(), Proof(20, 1))
     assertEquals(Vector((0, 1), (1, 3)), Archive.grouping(totals, 10))

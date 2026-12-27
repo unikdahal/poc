@@ -56,9 +56,11 @@ private[ha] object Storage {
 
   def writeFile(conf: Configuration, path: Path)(write: FSDataOutputStream => Unit): Long = {
     val fs = checkpointFs(conf, path)
-    val out = fs.create(path, false)
-    try write(out) finally out.close()
-    val length = out.getPos
+    val length = LocalCheckpoint.withWriter(fs) { writer =>
+      val out = writer.create(path, false)
+      RunStore.use(out)(write)
+      out.getPos
+    }
     checkLength(fs, path, length)
     length
   }

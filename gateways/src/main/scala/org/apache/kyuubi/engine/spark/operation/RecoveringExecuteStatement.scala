@@ -12,17 +12,26 @@ final class RecoveringExecuteStatement(session: Session, sql: String, async: Boo
     timeout: Long, op: OperationHandle, id: OperationId, service: SqlOperations)
   extends ExecuteStatement(session, sql, async, timeout, true, op) {
 
+  override def redactedStatement: String = "Recoverable SQL statement"
+
+  // Kyuubi otherwise serializes the entire Spark exception and its causes
+  // into the Thrift status, including parser text, object keys and JDBC URLs.
+  // Cover both execution and inherited getNextRowSetInternal failures.
+  override protected def onError(cancel: Boolean): PartialFunction[Throwable, Unit] = {
+    case _: Throwable =>
+      super.onError(cancel)(new IllegalStateException("Recoverable SQL operation failed"))
+  }
+
   override protected def executeStatement(): Unit = try {
     withLocalProperties {
       setState(OperationState.RUNNING)
       addOperationListener()
-      val resultSet = service.executeRegistered(id, statement)
-      val start = service.acknowledged(id)
+      val (resultSet, start) = service.executeForDelivery(id, statement)
       val schema = DataType.fromJson(resultSet.schema).asInstanceOf[StructType]
       result = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], schema)
       iter = new IterableFetchIterator[Row](new Iterable[Row] {
         override def iterator: Iterator[Row] =
-          resultSet.pages.indices.iterator.drop(start).flatMap(n => service.rows(id, n))
+          resultSet.pages.indices.iterator.drop(start).flatMap(n => service.deliveryRows(id, n))
       })
       setCompiledStateIfNeeded()
       setState(OperationState.FINISHED)

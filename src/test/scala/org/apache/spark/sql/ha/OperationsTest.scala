@@ -89,6 +89,8 @@ class OperationsTest {
       assertEquals(1, service.acknowledge(a, 0))
       assertEquals(result, service.recover(a))
       assertEquals(1, service.acknowledged(a))
+      assertThrows(classOf[IllegalArgumentException], () => service.deliveryRows(a, 0))
+      assertEquals(4096L, service.deliveryRows(a, 1).head.getLong(0))
       assertThrows(classOf[IllegalArgumentException], () =>
         ops.acknowledge(a.copy(principal = "mallory"), 0))
       assertThrows(classOf[IllegalArgumentException], () =>

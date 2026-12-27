@@ -104,6 +104,10 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
 
   def executeRegistered(id: OperationId, sql: String): ArrowResult = submit(id, sql)._1
 
+  /** Capture the delivery position with the manifest. Row-oriented gateways
+    * must also recheck it on each subsequent page read. */
+  def executeForDelivery(id: OperationId, sql: String): (ArrowResult, Int) = submit(id, sql)
+
   private[ha] def submit(id: OperationId, sql: String): (ArrowResult, Int) = admitted(id) {
     run[(ArrowResult, Int)](id, sql, durable = true, db => position(db)) {
       (db, owner, data, application, check) =>
@@ -304,9 +308,14 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   }
 
   /** Convert only a single bounded IPC page for a row-oriented gateway. */
-  def rows(id: OperationId, index: Int): Vector[org.apache.spark.sql.Row] = {
-    val (rows, schema) = ArrowConverters.fromBatchWithSchemaIterator(
-      Iterator.single(fetch(id, index)), null)
+  def rows(id: OperationId, index: Int): Vector[org.apache.spark.sql.Row] =
+    decodeRows(fetch(id, index))
+
+  def deliveryRows(id: OperationId, index: Int): Vector[org.apache.spark.sql.Row] =
+    decodeRows(readPage(id, index, deliveryOnly = true))
+
+  private def decodeRows(bytes: Array[Byte]): Vector[org.apache.spark.sql.Row] = {
+    val (rows, schema) = ArrowConverters.fromBatchWithSchemaIterator(Iterator.single(bytes), null)
     val convert = org.apache.spark.sql.catalyst.CatalystTypeConverters.createToScalaConverter(schema)
     rows.map(row => convert(row).asInstanceOf[org.apache.spark.sql.Row]).toVector
   }

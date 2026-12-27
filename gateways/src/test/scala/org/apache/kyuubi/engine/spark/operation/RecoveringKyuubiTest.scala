@@ -33,6 +33,15 @@ class RecoveringKyuubiTest {
         val manager = backend.sessionManager
         val session = new SparkSessionImpl(TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V10,
           "alice", "", "127.0.0.1", Map.empty, manager, spark.newSession())
+        val denied = manager.operationManager.newExecuteStatementOperation(session,
+          "SELECT 'private_sentinel_812', (", Map(KYUUBI_OPERATION_HANDLE_KEY ->
+            UUID.randomUUID().toString), false, 0L)
+        try {
+          val rejected = assertThrows(classOf[org.apache.kyuubi.KyuubiSQLException], () => denied.run())
+          assertFalse(rejected.getMessage.contains("private_sentinel_812"))
+          assertTrue(rejected.getMessage.contains("Recoverable SQL operation failed"))
+          assertEquals(OperationState.ERROR, denied.getStatus.state)
+        } finally denied.close()
         val op = manager.operationManager.newExecuteStatementOperation(session,
           "SELECT id FROM range(0,5000,1,1)", overlay, false, 0L)
         try {

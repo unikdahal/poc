@@ -118,7 +118,7 @@ private[ha] object NativeFrames {
   /** At most one reducer stream and one decrypted IPC block are live per reader.
     * A short-circuit consumer still verifies the opened reducer at task completion. */
   private final class Blocks(remote: Endpoint, pieces: Iterator[(Seal, Int)], ctx: TaskContext,
-      conf: SerializableConfiguration) extends InputStream with CometShuffleReadFailureHandler {
+      conf: SerializableConfiguration, cached: Map[Int, Array[Array[Byte]]]) extends InputStream with CometShuffleReadFailureHandler {
     private val cursor = new Storage.PackCursor(conf.value, ctx)
     private lazy val client = remote.taskClient(ctx)
     private var frames: CelebornIO.Frames = _
@@ -140,10 +140,15 @@ private[ha] object NativeFrames {
           if (!pieces.hasNext) return false
           val (seal, reducer) = pieces.next()
           id = seal.shuffle
-          archive = seal.useArchive(remote.app, ctx.attemptNumber() > 0)
+          val retry = ctx.attemptNumber() > 0 || ctx.stageAttemptNumber() > 0
+          val packets = if (retry) None else cached.get(reducer)
+          archive = packets.isEmpty && seal.useArchive(remote.app, retry)
           val key = remote.key.cipher(seal.archive.fold(remote.app)(_.app), id)
-          val source = if (archive) seal.archive.get.open(cursor, reducer)
-            else CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
+          val source = packets match {
+            case Some(blocks) => InlineArchive.open(blocks.iterator)
+            case None if archive => seal.archive.get.open(cursor, reducer)
+            case None => CelebornIO.stream(client, seal, reducer, ctx, CelebornIO.noMetrics)
+          }
           frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer, Some(seal.winners))
         }
       }
@@ -181,16 +186,27 @@ private[ha] object NativeFrames {
   }
 
   final class Batches(sc: SparkContext, remote: Endpoint, seals: Vector[Seal],
-      schema: Array[Byte], specs: Array[ShufflePartitionSpec]) extends RDD[ColumnarBatch](sc, Nil) {
+      schema: Array[Byte], specs: Array[ShufflePartitionSpec],
+      @transient private val warm: Option[InlineArchive]) extends RDD[ColumnarBatch](sc, Nil) {
     private val hadoop = new SerializableConfiguration(sc.hadoopConfiguration)
     private val decode: SQLMetric = SQLMetrics.createNanoTimingMetric(sc, "native recovery decode")
     override def getPartitions: Array[Partition] =
-      Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
+      Array.tabulate(specs.length) { i =>
+        val partition = RetainedPartition(i, specs(i))
+        // Carry only this task's reducer packets, never the full exchange in
+        // the RDD closure. Task retries always reopen the committed pack.
+        warm.fold(partition) { pack =>
+          require(seals.size == 1 && seals.head.locations.isEmpty && seals.head.archive.isDefined)
+          val slices = partition.slices(seals).map { case (_, r) => r -> pack.slice(r) }.toMap
+          partition.copy(packets = slices)
+        }
+      }
 
     override def compute(split: Partition, ctx: TaskContext): Iterator[ColumnarBatch] = {
-      val pieces = split.asInstanceOf[RetainedPartition].slices(seals)
+      val partition = split.asInstanceOf[RetainedPartition]
+      val pieces = partition.slices(seals)
         .filter { case (seal, r) => seal.totals(r).bytes > 0 }
-      val stream = new Blocks(remote, pieces, ctx, hadoop)
+      val stream = new Blocks(remote, pieces, ctx, hadoop, partition.packets)
       val util = new NativeUtil()
       val decoder = try NativeBatchDecoderIterator(stream, decode, new Native(), util,
         tracingEnabled = false, expectedSchema = Some(schema))

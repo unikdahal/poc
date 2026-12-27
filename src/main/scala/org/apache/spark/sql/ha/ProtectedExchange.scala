@@ -57,6 +57,15 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   def endpoint: Endpoint = shuffle.reader()
   private val jobs = new java.util.concurrent.ConcurrentHashMap[String, Future[Vector[Seal]]]()
   private val used = TrieMap.empty[Int, SavedRange]
+  // One bounded, authenticated ciphertext pack per query, published only
+  // after the durable seal. Never share this state between owners or queries.
+  private var warm: Option[(Int, InlineArchive)] = None
+  private def remember(id: Int, pack: InlineArchive): Unit = synchronized {
+    if (!closed && warm.isEmpty) warm = Some(id -> pack)
+  }
+  def cached(groups: Vector[Seal]): Option[InlineArchive] = synchronized {
+    warm.collect { case (id, pack) if groups.size == 1 && groups.head.shuffle == id => pack }
+  }
 
   // Spark 3.5 OptimizeSkewedJoin consults MapOutputTracker by statistics ID.
   // Each indivisible seal is one logical mapper for this read-only size index.
@@ -83,6 +92,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     closed = true
     indexes.foreach { case (tracker, id) => tracker.unregisterShuffle(id) }
     indexes.clear()
+    warm = None
   }
 
   def pinRoots(plan: SparkPlan, required: Boolean): Unit = {
@@ -308,6 +318,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           RecoveryMetrics.timed("seal") {
             store.seal(owner, item, data, count, seal.archive.fold(0L)(_.packs.map(_.offsets.last).sum))
           }
+          if (direct && seal.locations.isEmpty) remember(id, inline.get)
           println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count")
           SavedRange(item, if (seal.locations.isEmpty) published else seal, Digest(data))
       }
@@ -349,7 +360,8 @@ private[ha] object Recovery {
     ThreadUtils.newDaemonCachedThreadPool("protected-exchange", 64))
 }
 
-private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec) extends Partition {
+private[ha] case class RetainedPartition(index: Int, spec: ShufflePartitionSpec,
+    packets: Map[Int, Array[Array[Byte]]] = Map.empty) extends Partition {
   def slices(seals: Vector[Seal]): Iterator[(Seal, Int)] = spec match {
     case CoalescedPartitionSpec(from, end, _) =>
       seals.iterator.flatMap(s => (from until end).iterator.map(r => s -> r))
@@ -419,9 +431,12 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
 
   override def getShuffleRDD(partitions: Array[ShufflePartitionSpec]): RDD[_] = {
     val groups = seals // open the writer, if needed, before capturing the reader endpoint
-    if (supportsColumnar) new NativeFrames.Batches(sparkContext, recovery.endpoint, groups,
-      RecoveryBridge.schema(output), partitions)
-    else new RetainedRDD(sparkContext, recovery.endpoint, groups, output.size, partitions)
+    if (supportsColumnar) {
+      val packets = recovery.cached(groups)
+      if (packets.isDefined) println(s"HA INLINE_READ shuffle=${groups.head.shuffle} partitions=${partitions.length}")
+      new NativeFrames.Batches(sparkContext, recovery.endpoint, groups,
+        RecoveryBridge.schema(output), partitions, packets)
+    } else new RetainedRDD(sparkContext, recovery.endpoint, groups, output.size, partitions)
   }
   override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
     getShuffleRDD(specs).asInstanceOf[RDD[ColumnarBatch]]

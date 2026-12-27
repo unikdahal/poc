@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shutil
 import statistics
+import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--rows", type=int, default=1000000)
@@ -79,7 +80,18 @@ try:
         process = lab["start"](name, [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
             "org.apache.spark.sql.ha.OverheadBenchmark", mode, str(port), str(work),
             str(args.rows), str(args.warmups), str(args.repeats)])
-        if process.wait(timeout=600):
+        try:
+            status = process.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            print(f"Slow benchmark mode={mode}", flush=True)
+            print((work / name).read_text(errors="replace")[-5000:], flush=True)
+            if shutil.which("jcmd") and process.poll() is None:
+                try:
+                    subprocess.run(["jcmd", str(process.pid), "Thread.print"], timeout=10)
+                except subprocess.TimeoutExpired:
+                    print("Thread dump timed out", flush=True)
+            status = process.wait(timeout=510)
+        if status:
             print((work / name).read_text()[-5000:])
             raise RuntimeError(f"{mode} failed. See {work / name}")
         log = (work / name).read_text()
@@ -125,6 +137,10 @@ try:
             if args.max_overhead_percent is not None and args.rows == 1000000:
                 assert inline == len(counters) and "spill=true" not in log
                 assert log.count("spill=false") == (inline if mode == "direct" else 0)
+                if mode == "direct":
+                    assert log.count("HA INLINE_READ ") >= inline
+                else:
+                    assert "HA INLINE_READ " not in log
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
                 "cpu_median_ms": statistics.median(cpu), "peak_rss_kib": int(peak[1]) if peak else None,
                 "quantile_ms": latency, "sample_ms": samples,

@@ -79,6 +79,8 @@ class InlineArchiveTest {
       accepted.verify(Array(40, 41))
       val seal = Seal(2, 0, accepted.attempts, accepted.totals, Array(Array.empty[String], Array("live")))
       val inline = accepted.inline.get
+      assertTrue(inline.slice(0).isEmpty)
+      assertArrayEquals(inline.open(1).readAllBytes(), InlineArchive.open(inline.slice(1).iterator).readAllBytes())
       def write(s: Seal, open: Int => java.io.InputStream) =
         Archive.writePack(conf, ep, root.toString, s, NativeFrames.Block, 0, 2)(open)
       val pack = write(seal, inline.open)

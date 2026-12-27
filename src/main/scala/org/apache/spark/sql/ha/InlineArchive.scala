@@ -43,6 +43,11 @@ private[ha] final class MapCapture(limit: Int) {
 private[ha] object InlineArchive {
   val Max = 1024 * 1024
 
+  def open(packets: Iterator[Array[Byte]]): InputStream = {
+    val sources = packets.map[InputStream](bytes => new ByteArrayInputStream(bytes))
+    new SequenceInputStream(sources.asJavaEnumeration)
+  }
+
   // Reserve at most 1/16 of Spark's task-result budget. Never scale the
   // allowance with partition count, range parallelism or total input bytes.
   def perMap(limit: Long, maxResult: Long, maps: Int, reducers: Int, ranges: Int): Int = {
@@ -79,7 +84,11 @@ private[ha] final class InlineArchive(maps: Int, reducers: Int, perMap: Int) {
 
   def open(reducer: Int): InputStream = {
     require(ready)
-    val sources = packets(reducer).iterator.map[InputStream](bytes => new ByteArrayInputStream(bytes))
-    new SequenceInputStream(sources.asJavaEnumeration)
+    InlineArchive.open(packets(reducer).iterator)
+  }
+
+  def slice(reducer: Int): Array[Array[Byte]] = {
+    require(ready)
+    packets(reducer).toArray
   }
 }

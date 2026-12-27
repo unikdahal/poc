@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Run a real ADBC Flight SQL client across a hard restart of the server JVM."""
+import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -116,6 +118,41 @@ with tempfile.TemporaryDirectory() as tmp:
         assert deliver(resolve, request_id, sql, consume, loopback_test=True) == 3
         assert len(received) == 3
         print("ADBC AUTOMATIC RECONNECT PASSED interrupted execution, replacement endpoint, ACK retry, 10000 unique rows")
+
+        # Alternate order to avoid giving one policy all the warmed-up JVM
+        # trials. Each execution gets a fresh connection and a new request.
+        uri, _ = resolve()
+        timings = {"provisional": [], "durable": []}
+        expected = [(n,) for n in range(10000)]
+        before = len(list((home / "results").rglob("*.arrow")))
+        for trial in range(23):
+            modes = list(timings)
+            if trial % 2:
+                modes.reverse()
+            for mode in modes:
+                headers = {"adbc.flight.sql.authorization_header": "Bearer " + token}
+                if mode == "durable":
+                    headers["adbc.flight.sql.rpc.call_header.x-ha-request-id"] = str(uuid.uuid4())
+                with flightsql.connect(uri, db_kwargs=headers, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        begin = time.perf_counter_ns()
+                        cur.execute(sql)
+                        ready = time.perf_counter_ns()
+                        first = cur.fetchone()
+                        delivered = time.perf_counter_ns()
+                        rest = cur.fetchall()
+                        done = time.perf_counter_ns()
+                        assert first == expected[0] and rest == expected[1:]
+                        if trial >= 3:
+                            timings[mode].append([(t - begin) / 1e6 for t in (ready, delivered, done)])
+        assert len(list((home / "results").rglob("*.arrow"))) == before + 23
+        for mode, rows in timings.items():
+            for phase, series in zip(("execute", "first_row", "complete"), zip(*rows)):
+                samples = sorted(series)
+                quantiles = {str(p): round(samples[math.ceil(p * len(samples) / 100) - 1], 3)
+                             for p in (50, 95, 99, 99.9)}
+                print("ADBC LATENCY", json.dumps(dict(mode=mode, phase=phase, rows=10000,
+                                                      trials=len(samples), ms=quantiles)))
     finally:
         for proc, _ in servers:
             if proc.poll() is None:

@@ -476,15 +476,38 @@ The pinned Celeborn release wakes slot reservation, endpoint lookup and worker c
 
 The per-exchange inline limit is `spark.ha.inlineArchiveBytes=512k`. Set it to zero to keep all verification on executors. The maximum is 1 MiB. Admission requires one range, at most 64 maps and 128 reducers, and a Spark driver result limit of at least 16 MiB or unlimited. Each task gets an equal share and at most 256 packets. The limit bounds accepted ciphertext only. Budget separately for task serialization, speculative attempts, proof arrays, temporary decryption and concurrent exchanges. The driver must have write access to the checkpoint root. Setting this to zero changes the transport path only. Pack format, term-specific encryption, recovery and the time of publication stay the same.
 
+### Direct archive for small native aggregations
+
+Set `spark.ha.directArchive=true` on an **archive** engine to defer Celeborn registration for eligible native exchanges. The default is false. The driver and executors still prepare their term-specific manager and clients so they can handle overflow. Every producer encrypts the same native IPC payload and releases the native handle before returning to Comet. Only the accepted Spark attempt for a map can supply the deferred ciphertext. Enabling this option does not affect hybrid, retained, row or multi-range shuffles.
+
+```mermaid
+flowchart TD
+  A[Native map task] --> B{Fits map budget?}
+  B -->|Yes| C[Return encrypted packets to driver]
+  B -->|No| D[Push buffered prefix and remaining packets to Celeborn]
+  C --> E{Any accepted map spilled?}
+  D --> E
+  E -->|Yes| F[Submit small and empty winners to same generation]
+  F --> G[Require exact worker winners and verify distributed packs]
+  E -->|No| H[Driver checks all winners and writes one verified pack]
+  G --> I[Commit seal under current fence]
+  H --> I
+  I --> J[Read winning data]
+```
+
+A spill never starts a second map job. A registration, handoff or winner mismatch fails the generation. Until the journal accepts the seal, no successor can reuse those packets. For a fully direct exchange there are no worker locations. The durable pack remains authoritative. One exchange in the current recovery scope can also retain the encrypted receipts for the initial read. Spark carries just the selected reducers with each task. The native reader authenticates them again. A new task attempt, stage retry or driver replacement reads the pack from storage. Budget up to the inline cap per scope in addition to the receipt window, plus copies during task serialization. A large fan-out or repeated exchange consumer can increase driver egress. Disable direct archives on those engines.
+
+Inspect `HA DIRECT`, `HA SPILL`, `HA CHECKPOINT` and `HA INLINE_READ` in the driver log. For rollback disable direct archives for new requests. Disable inline packing separately with `spark.ha.inlineArchiveBytes=0`. Finish open requests under their admitted release and settings before replacing the engine.
+
 ### Normal-path measurement
 
 [bin/benchmark](../bin/benchmark) runs the [same keyed aggregate](../src/test/scala/org/apache/spark/sql/ha/OverheadBenchmark.scala) in a fresh JVM per mode. Each mode uses Spark 3.5.8, Comet 1.2.0, the pinned Celeborn manager, the same eight Parquet input files, eight shuffle partitions, one million rows and 4,096 keys. It checks every count and sum. The stock plan must contain both `CometNativeScan` and `CometNativeShuffle`. HA plans must produce Comet IPC. Use `bin/benchmark --postgres --concurrent` to repeat after packaging. Run `bin/benchmark --planner-only` for the separate [adaptive planning drill](../src/test/scala/org/apache/spark/sql/ha/PlannerRecoveryIT.scala). It checks Spark's executed plan for skewed reads and dynamic pruning, verifies each sum and then repeats the query under a new owner with zero new maps.
 
-The release gate uses `--postgres --reference reference --rows 1000000 --warmups 5 --repeats 40 --max-overhead-percent 10`. The reference directory contains the original shaded client and the matching master and worker from `3a696bb4`. Each protected mode must stay within 10% of the same run's original stock mean, median, p95 and maximum. The maximum compares sample maxima, which can vary substantially on shared runners. The report also compares the original build at 1 ms polling and the updated stack without HA at 1 ms polling. The latter isolates the additional cost of recovery more closely. Gains from tuning common code can mask this cost in a comparison against the old stack.
+The release gate uses `--postgres --reference reference --rows 1000000 --warmups 5 --repeats 40 --max-overhead-percent 10`. The reference directory contains the original shaded client and the matching master and worker from `3a696bb4`. Each protected mode and ordinary execution with the extension installed must stay within 10% of the same run's original stock mean, median, p95 and maximum. The maximum compares sample maxima, which can vary substantially on shared runners. The report also compares the original build at 1 ms polling and the updated stack without HA at 1 ms polling. The latter isolates the additional cost of recovery more closely. Gains from tuning common code can mask this cost in a comparison against the old stack.
 
 The [qualification report](qualification.md) contains optimized measurements, method and interpretation. The benchmark times setup, admission, source fingerprinting, query execution, publication and shuffle client shutdown. It excludes JVM startup, input generation, and final client transport. Fresh statements do not reuse results. Each warm retry creates a second ownership term after collect and before publication, verifies the result against the first term, and requires zero new maps. The retry measurement includes history lookup and output comparison. JVM startup, failure detection and rescheduling are separate costs. Never add the transport baseline to these numbers without measuring the combined client path.
 
-The concurrent phase uses two tenants with the same UUID, a hybrid shuffle, descending range order and a forced broadcast query. It verifies the ordered keys and distinct sums outside the timed samples. The [SQL delivery guide](sql.md) describes the journal-free path for provisional queries, bounded result production and acknowledged delivery. The expensive query and storage policies require explicit workload qualification.
+The concurrent phase runs an unscoped Comet-native statement alongside two tenants with the same UUID, a hybrid shuffle and descending range order. A forced broadcast query follows. It verifies the ordered keys and distinct sums outside the timed samples. The [SQL delivery guide](sql.md) describes the journal-free path for provisional queries, bounded result production and acknowledged delivery. The expensive query and storage policies require explicit workload qualification.
 
 ### Trust boundaries
 

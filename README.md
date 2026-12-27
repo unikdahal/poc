@@ -41,7 +41,7 @@ flowchart LR
 
 | `shuffleStorage` | What is persisted | Failure coverage |
 | --- | --- | --- |
-| `archive` (default) | Verified encrypted packs indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. New pushes still need Celeborn. |
+| `archive` (default) | Verified encrypted packs indexed in PostgreSQL | Sealed data can survive loss of the entire Celeborn cluster. [Direct archives](docs/architecture.md#direct-archive-for-small-native-aggregations) can omit worker pushes for bounded native results. |
 | `hybrid` | Full worker descriptors and verified encrypted packs | Live reads on the producing attempt, durable reads on task retry and driver replacement. |
 | `celeborn` | Accepted attempts, exact worker locations and reducer proofs in PostgreSQL. Zero archive jobs. | Survives driver and executor replacement while those files remain available. A cluster timeout or lost worker data can require repair. |
 

@@ -42,6 +42,7 @@ try:
         modes.append("stock-tuned")
     if args.reference:
         modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned", "ordinary"]
+        modes.extend(["archive-inline", "hybrid-inline"])
         if args.rows >= 100000:
             modes.append("direct-spill")
     statistics_by_mode = {}
@@ -132,14 +133,15 @@ try:
         counters = re.findall(r"HA CHECKPOINT .*?bytes=(\d+) files=(\d+) ms=(\d+)", log)
         inline = sum("inline=true" in line for line in log.splitlines()
                      if line.startswith("HA CHECKPOINT "))
-        if mode in ("archive", "hybrid", "direct"):
+        if mode in ("archive", "hybrid", "direct", "archive-inline", "hybrid-inline"):
             assert len(counters) == args.repeats + args.warmups + len(retry)
             if args.max_overhead_percent is not None and args.rows == 1000000:
                 assert inline == len(counters) and "spill=true" not in log
                 assert log.count("spill=false") == (inline if mode == "direct" else 0)
-                assert log.count("HA INLINE_READ ") >= inline
                 if mode == "direct":
                     assert log.count("spill=false manager=false") == inline
+                if mode == "direct" or mode.endswith("-inline"):
+                    assert log.count("HA INLINE_READ ") >= inline
                 else:
                     assert "HA INLINE_READ " not in log
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
@@ -162,7 +164,7 @@ try:
         for reference, control in statistics_by_mode.items():
             if reference != "stock" and not reference.endswith("-tuned"):
                 continue
-            for mode in ("celeborn", "archive", "hybrid", "direct", "ordinary"):
+            for mode in ("celeborn", "archive", "hybrid", "direct", "ordinary", "archive-inline", "hybrid-inline"):
                 if mode not in statistics_by_mode:
                     continue
                 changes = {k: 100.0 * (statistics_by_mode[mode][k] / control[k] - 1.0)

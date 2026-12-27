@@ -17,6 +17,7 @@ object OverheadBenchmark {
     val stock = mode == "stock" || mode.endsWith("-tuned") || ordinary
     val shared = mode == "concurrent"
     val rows = count.toLong
+    val inlineRead = mode.endsWith("-inline")
     val spill = mode == "direct-spill"
     val direct = mode == "direct" || spill
     val extensions = (if (stock && !ordinary) "" else classOf[HAExtensions].getName + ",") +
@@ -39,6 +40,7 @@ object OverheadBenchmark {
     if (mode.endsWith("-tuned") || ordinary || shared)
       conf.set("spark.celeborn.client.push.limit.inFlight.sleepInterval", "1ms")
     if (direct) conf.set("spark.ha.directArchive", "true")
+    if (inlineRead) conf.set("spark.ha.inlineRead", "true")
     if (spill) conf.set("spark.ha.inlineArchiveBytes", "8k")
     val spark = SparkSession.builder().config(conf).getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
@@ -81,7 +83,7 @@ object OverheadBenchmark {
             try {
               db.record(owner, "snapshot/bench", Storage.manifest(path, spark.sparkContext.hadoopConfiguration))
               RecoverySQL.execute(spark, sql, "result", Set("bench"), remote, db, owner,
-                Map("shuffleStorage" -> (if (direct) "archive" else mode)), directory, required = true) { frame =>
+                Map("shuffleStorage" -> (if (direct) "archive" else mode.stripSuffix("-inline"))), directory, required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
                 if (publish) RecoveryMetrics.timed("publish") {
                   db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)

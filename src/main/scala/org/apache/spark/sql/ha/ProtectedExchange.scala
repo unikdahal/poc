@@ -262,7 +262,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       settings.getBoolean("spark.ha.directArchive", false)
     val maxResult = settings.getSizeAsBytes("spark.driver.maxResultSize", "1g")
     val overlap = settings.getBoolean("spark.ha.overlapRegistration", true)
-    val inlineRead = settings.getBoolean("spark.ha.inlineRead", true)
+    val inlineRead = settings.getBoolean("spark.ha.inlineRead", allowDirect)
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>

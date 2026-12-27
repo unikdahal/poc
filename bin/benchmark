@@ -16,7 +16,7 @@ parser.add_argument("--rows", type=int, default=1000000)
 parser.add_argument("--warmups", type=int, default=2)
 parser.add_argument("--repeats", type=int, default=5)
 parser.add_argument("--postgres", action="store_true")
-parser.add_argument("--concurrent", action="store_true", help="also test two simultaneous hybrid queries")
+parser.add_argument("--concurrent", action="store_true", help="also test two simultaneous retained queries")
 parser.add_argument("--planner-only", action="store_true", help="verify AQE skew and dynamic partition pruning")
 parser.add_argument("--reference", type=Path, help="Original client.jar and dist for same-run stock comparison")
 parser.add_argument("--max-overhead-percent", type=float,
@@ -37,14 +37,9 @@ print("Logs in", work, flush=True)
 try:
     port = lab["services"]()
     cp = os.pathsep.join([str(lab["TARGET"] / "test-classes"), str(lab["TARGET"] / "batch-ha-0.1.0.jar"), lab["CP"]])
-    modes = ["stock", "celeborn", "archive", "hybrid"] + (["concurrent"] if args.concurrent else [])
-    if not args.concurrent:
-        modes.append("stock-tuned")
+    modes = ["stock", "celeborn", "concurrent" if args.concurrent else "stock-tuned"]
     if args.reference:
-        modes = ["stock", "reference-tuned", "celeborn", "archive", "hybrid", "direct", "stock-tuned", "ordinary"]
-        modes.extend(["archive-inline", "hybrid-inline", "paired"])
-        if args.rows >= 100000:
-            modes.append("direct-spill")
+        modes = ["stock", "reference-tuned", "celeborn", "stock-tuned", "ordinary", "paired"]
     statistics_by_mode = {}
     if args.planner_only:
         modes = []
@@ -101,16 +96,15 @@ try:
         if mode == "paired":
             count = args.warmups + args.repeats
             results = [line.split()[1:] for line in log.splitlines() if line.startswith("PAIR ")]
-            expected = ["off", "direct", "direct", "off"] * ((count + 1) // 2)
+            expected = ["off", "retained", "retained", "off"] * ((count + 1) // 2)
             assert [r[0] for r in results] == expected[:2 * count]
             assert log.count("HA SEALED ") == count and "HA HIT " not in log
-            if args.max_overhead_percent is not None and args.rows == 1000000:
-                assert log.count("spill=false manager=false") == count
-                assert log.count("HA INLINE_READ ") >= count
+            if lab["AUTHENTICATED"]:
+                assert log.count("HA RETAINED ") == count
             phases = [json.loads(line[7:]) for line in log.splitlines() if line.startswith("PHASES ")]
             assert len(phases) == len(results)
             summary = {}
-            for variant in ("off", "direct"):
+            for variant in ("off", "retained"):
                 records = [p for p, (label, _, _) in zip(phases, results) if label == variant][args.warmups:]
                 samples = [float(t) for label, t, _ in results if label == variant][args.warmups:]
                 cpu = [float(t) for label, _, t in results if label == variant][args.warmups:]
@@ -118,7 +112,7 @@ try:
                 if variant == "off":
                     assert all(p["transactions"] == 0 for p in records)
                 elif args.postgres and args.rows == 1000000:
-                    assert all(p["transactions"] == 6 for p in records), "Fresh direct journal shape changed"
+                    assert all(p["transactions"] == 6 for p in records), "Fresh retained journal shape changed"
                 slowest = max(range(len(samples)), key=samples.__getitem__)
                 print("PAIRED_PHASES", json.dumps(dict(mode=variant, slowest_trial=slowest + 1,
                       slowest_ms=samples[slowest], slowest_phases=records[slowest],
@@ -128,18 +122,13 @@ try:
                                     "p95": sorted(samples)[math.ceil(len(samples) * .95) - 1], "max": max(samples)}
                 print("PAIRED", json.dumps(dict(mode=variant, sample_ms=samples,
                       cpu_median_ms=statistics.median(cpu), **summary[variant])), flush=True)
-            overhead = {k: round(100 * (summary["direct"][k] / v - 1), 2)
+            overhead = {k: round(100 * (summary["retained"][k] / v - 1), 2)
                         for k, v in summary["off"].items()}
             print("PAIRED_OVERHEAD_PERCENT", json.dumps(overhead), flush=True)
             continue
-        if mode == "direct-spill":
-            assert "DIRECT SPILL PASSED" in log and "spill=true" in log and "inline=false" in log
-            assert re.search(r"HA SPILL maps=\d+ pending=[1-9]\d* nonempty=[1-9]\d*", log)
-            print("Direct archive mixed spill, empty maps and replacement recovery passed")
-            continue
         if mode == "concurrent":
             assert "CONCURRENT PASSED" in log and "format=spark-row" in log
-            print("Concurrent hybrid range recovery and isolation passed")
+            print("Concurrent retained range recovery and isolation passed")
             continue
         samples = [float(line.split()[2]) for line in log.splitlines()
                    if line.startswith("BENCH ")][args.warmups:]
@@ -164,26 +153,19 @@ try:
         values = sorted(samples)
         latency = {str(q): values[math.ceil(len(values) * q / 100) - 1]
                    for q in (50, 95, 99, 99.9)}
-        counters = re.findall(r"HA CHECKPOINT .*?bytes=(\d+) files=(\d+) ms=(\d+)", log)
-        inline = sum("inline=true" in line for line in log.splitlines()
-                     if line.startswith("HA CHECKPOINT "))
-        if mode in ("archive", "hybrid", "direct", "archive-inline", "hybrid-inline"):
-            assert len(counters) == args.repeats + args.warmups + len(retry)
-            if args.max_overhead_percent is not None and args.rows == 1000000:
-                assert inline == len(counters) and "spill=true" not in log
-                assert log.count("spill=false") == (inline if mode == "direct" else 0)
-                if mode == "direct":
-                    assert log.count("spill=false manager=false") == inline
-                if mode == "direct" or mode.endswith("-inline"):
-                    assert log.count("HA INLINE_READ ") >= inline
-                else:
-                    assert "HA INLINE_READ " not in log
+        sizes = re.findall(r"HA SEALED .*?bytes=(\d+) ", log)
+        if mode == "celeborn":
+            assert len(sizes) == args.repeats + args.warmups + len(retry)
+            assert all(int(n) > 0 for n in sizes)
+            assert log.count("source=celeborn format=comet-ipc") == len(retry)
+            if lab["AUTHENTICATED"]:
+                assert log.count("HA RETAINED ") == len(sizes) + len(retry)
+        else:
+            assert not sizes and "HA RETAINED " not in log
         cost = {"mode": mode, "rows": args.rows, "samples": len(samples),
                 "cpu_median_ms": statistics.median(cpu), "peak_rss_kib": int(peak[1]) if peak else None,
                 "quantile_ms": latency, "sample_ms": samples,
-                "checks_all_trials": len(counters), "inline_packs": inline,
-                "packs_all_trials": sum(int(v[1]) for v in counters),
-                "stored_bytes_all_trials": sum(int(v[0]) for v in counters),
+                "ranges_sealed": len(sizes), "logical_shuffle_bytes": sum(map(int, sizes)),
                 "qps_serial": 1000.0 / statistics.mean(samples)}
         print("PERFORMANCE", json.dumps(cost), flush=True)
         statistics_by_mode[mode] = {"median": median, "mean": statistics.mean(samples),
@@ -198,7 +180,7 @@ try:
         for reference, control in statistics_by_mode.items():
             if reference != "stock" and not reference.endswith("-tuned"):
                 continue
-            for mode in ("celeborn", "archive", "hybrid", "direct", "ordinary", "archive-inline", "hybrid-inline"):
+            for mode in ("celeborn", "ordinary"):
                 if mode not in statistics_by_mode:
                     continue
                 changes = {k: 100.0 * (statistics_by_mode[mode][k] / control[k] - 1.0)

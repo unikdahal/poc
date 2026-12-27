@@ -54,6 +54,7 @@ def fixtures():
         create(doc)
     password = secrets.token_hex(32).encode()
     secret("batch-ha-db-v1", {"password": password})
+    secret("batch-ha-retention-v1", {"key": secrets.token_bytes(32)})
     secret("batch-ha-keys-v1", {"spark": secrets.token_hex(32).encode(),
                                 "frame.key": secrets.token_bytes(32)})
     key = dict(secretKeyRef=dict(name="batch-ha-db-v1", key="password"))
@@ -68,6 +69,7 @@ def fixtures():
 cat >/tmp/celeborn.conf <<CONF
 celeborn.master.host $POD_IP
 celeborn.master.port 9097
+celeborn.master.heartbeat.application.timeout 1800s
 celeborn.master.endpoints $POD_IP:9097
 celeborn.auth.enabled true
 celeborn.internal.port.enabled true
@@ -83,8 +85,12 @@ exec java -Xmx512m -XX:ActiveProcessorCount=2 @/opt/batch-ha/bin/java17.options 
                                command=["bash", "-c", script], env=[pod_ip(),
                                 dict(name="CELEBORN_LOCAL_HOSTNAME", value="$(POD_IP)")],
                                volumeMounts=[dict(name="dist", mountPath="/celeborn", readOnly=True)]))
+        if role == "master":
+            containers[-1]["env"].append(dict(name="CELEBORN_RETAINED_KEY_FILE", value="/authority/key"))
+            containers[-1]["volumeMounts"].append(dict(name="authority", mountPath="/authority", readOnly=True))
     create(dict(apiVersion="v1", kind="Pod", metadata=dict(name="services"),
-                spec=dict(containers=containers, volumes=[dict(name="dist",
+                spec=dict(containers=containers, volumes=[dict(name="authority",
+                    secret=dict(secretName="batch-ha-retention-v1")), dict(name="dist",
                     hostPath=dict(path="/opt/celeborn", type="Directory"))])))
     kube("wait", "--for=condition=Ready", "pod/services", "--timeout=35s")
     ip = kube("get", "pod/services", "-o", "jsonpath={.status.podIP}")
@@ -116,7 +122,7 @@ def job(ip):
                    "spark.kubernetes.executor.request.cores": "0.5",
                    "spark.kubernetes.executor.volumes.hostPath.shared.options.path": "/tmp/ha-test",
                    "spark.kubernetes.executor.volumes.hostPath.shared.mount.path": "/shared",
-                   "rangeConcurrency": "1", "asyncCheckpoint": "false"})
+                   "rangeConcurrency": "1", "celebornRetentionSeconds": "1800"})
     create(dict(apiVersion="v1", kind="ConfigMap", metadata=dict(name="rollup-001"),
                 data={"job.properties": "".join(f"{k}={v}\n" for k, v in config.items())}))
     spec = yaml.safe_load((ROOT / "job.yaml").read_text())

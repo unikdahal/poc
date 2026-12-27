@@ -67,6 +67,7 @@ spec:
             - {name: HA_EXECUTOR_IMAGE, value: *release}
             - {name: HA_DRIVER_MEMORY, value: 4g}
             - {name: JAVA_TOOL_OPTIONS, value: "-XX:+ExitOnOutOfMemoryError"}
+            - {name: CELEBORN_RETAINED_KEY_FILE, value: /run/batch-ha/authority/key}
             - {name: HA_KEY_FILE, value: /run/batch-ha/keys/frame.key}
             - {name: HA_SPARK_SECRET_FILE, value: /run/batch-ha/keys/spark}
             - {name: HA_DB_PASSWORD_FILE, value: /run/batch-ha/db/password}
@@ -87,6 +88,7 @@ spec:
           volumeMounts:
             - {name: request, mountPath: /etc/batch-ha, readOnly: true}
             - {name: postgres, mountPath: /run/batch-ha/db, readOnly: true}
+            - {name: retained-authority, mountPath: /run/batch-ha/authority, readOnly: true}
             - {name: shared-keys, mountPath: /run/batch-ha/keys, readOnly: true}
       volumes:
         - name: request
@@ -99,4 +101,8 @@ spec:
         - name: shared-keys
           secret:
             secretName: batch-ha-keys-v1
+            defaultMode: 288 # 0440
+        - name: retained-authority
+          secret:
+            secretName: batch-ha-retention-v1
             defaultMode: 288 # 0440

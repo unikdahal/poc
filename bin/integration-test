@@ -23,6 +23,7 @@ WORK = Path(tempfile.mkdtemp(dir=TARGET, prefix="crash-"))
 CHILDREN = []
 PORTS = set()
 POSTGRES = "--postgres" in sys.argv
+AUTHENTICATED = POSTGRES or "--authenticated" in sys.argv
 SHUFFLE_SERVICES = []
 
 
@@ -62,6 +63,8 @@ def lines(process, name, timeout=240):
                     print(line.strip()[:175], flush=True)
                 yield line
             elif process.poll() is not None:
+                if process.returncode:
+                    print((WORK / name).read_text(errors="replace")[-4500:], flush=True)
                 return
             else:
                 time.sleep(0.01)
@@ -75,6 +78,12 @@ def services():
     key.write_bytes(os.urandom(32))
     key.chmod(0o600)
     os.environ["HA_KEY_FILE"] = str(key)
+    os.environ.pop("CELEBORN_RETAINED_KEY_FILE", None)
+    if AUTHENTICATED:
+        authority = WORK / "retained.key"
+        authority.write_bytes(os.urandom(32))
+        authority.chmod(0o600)
+        os.environ["CELEBORN_RETAINED_KEY_FILE"] = str(authority)
     os.environ.update(
         HA_JDBC_URL=f"jdbc:h2:tcp://127.0.0.1:{db}/{WORK}/runs",
         CELEBORN_LOCAL_HOSTNAME="127.0.0.1", SPARK_LOCAL_IP="127.0.0.1",
@@ -132,8 +141,7 @@ celeborn.worker.storage.disk.reserve.size 32m
 celeborn.worker.monitor.disk.enabled false
 celeborn.master.heartbeat.application.timeout 600s
 """)
-    if "--authenticated" in sys.argv:
-        assert "--ranges-only" in sys.argv
+    if AUTHENTICATED:
         internal = port()
         with settings.open("a") as out:
             out.write(f"""celeborn.auth.enabled true
@@ -163,22 +171,11 @@ def job(master, name, sql=None, cluster=False):
                     if line and not line.startswith("#"))
     settings.update({"spark.celeborn.master.endpoints": f"127.0.0.1:{master}",
                      "output": str(WORK / name), "leaseSeconds": "10",
-                     "rangeConcurrency": "1", "asyncCheckpoint": "false"})
+                     "rangeConcurrency": "1", "celebornRetentionSeconds": "600"})
     if POSTGRES:
         settings.update({"mode": "production", "sharedFileSystem": "true", "leaseSeconds": "20"})
-    if "--authenticated" in sys.argv:
+    if AUTHENTICATED:
         settings.update({"spark.celeborn.auth.enabled": "true"})
-    if "--s3" in sys.argv:
-        assert not POSTGRES and "--ranges-only" in sys.argv
-        assert os.environ["AWS_ACCESS_KEY_ID"] == "ha-test-access"
-        endpoint = "http://127.0.0.1:" + str(int(os.environ["HA_S3_TEST_PORT"]))
-        settings.update({"checkpointRoot": "s3a://ha-test/recovery",
-                         "spark.hadoop.fs.s3a.endpoint": endpoint,
-                         "spark.hadoop.fs.s3a.connection.ssl.enabled": "false",
-                         "spark.hadoop.fs.s3a.endpoint.region": "us-east-1",
-                         "spark.hadoop.fs.s3a.path.style.access": "true",
-                         "spark.hadoop.fs.s3a.aws.credentials.provider":
-                             "com.amazonaws.auth.EnvironmentVariableCredentialsProvider"})
     if cluster:
         settings.update({"spark.master": "local-cluster[1,2,1024]",
                          "spark.executor.memory": "512m", "spark.executor.cores": "2",
@@ -247,6 +244,10 @@ def retained(master):
     assert after.count("source=celeborn format=comet-ipc") == 4
     assert "HA PRODUCE" not in after and "HA CHECKPOINT" not in after
     assert not list((WORK / "retained").rglob("*.pack"))
+    if AUTHENTICATED:
+        run = re.search(r"HA RETAINED app=(rha1_ha[0-9a-f]{32})_1 authenticated=true", before)[1]
+        assert f"HA RETAINED app={run}_2 authenticated=true" in after
+        assert after.count(f"producer={run}_1") == 4
     verify(after, 2, step="result")
     cmd[1] = "metrics"
     metrics = subprocess.check_output(cmd, cwd=WORK, text=True, timeout=30)
@@ -254,66 +255,10 @@ def retained(master):
     assert 'spark_ha_maps_reused_total{run="retained"} 8' in metrics
 
 
-def direct_archive(master):
-    assert {"--ranges-only", "--s3", "--authenticated"} <= set(sys.argv)
-    import boto3
-    endpoint = "http://127.0.0.1:" + os.environ["HA_S3_TEST_PORT"]
-    objects = boto3.client("s3", endpoint_url=endpoint)
-
-    def packs():
-        response = objects.list_objects_v2(Bucket="ha-test", Prefix="recovery/")
-        return {o["Key"]: o["ETag"] for o in response.get("Contents", []) if o["Key"].endswith(".pack")}
-
-    def launch(name, budget):
-        cmd = job(master, name, cluster=True)
-        config = Path(cmd[-1])
-        config.write_text(config.read_text().replace("rangeMaps=2", "rangeMaps=0") +
-                          "spark.ha.directArchive=true\nspark.speculation=true\n" +
-                          f"spark.ha.inlineArchiveBytes={budget}\n")
-        return cmd, start(name + ".log", cmd)
-
-    # The cap gives each task just 16 bytes. Every nonempty native packet
-    # must go through a remote authenticated client and a real worker.
-    assert not packs()
-    _, overflow = launch("overflow", "128")
-    output = "".join(lines(overflow, "overflow.log"))
-    assert overflow.returncode == 0 and "Registered executor" in output
-    assert "spill=true" in output and "inline=false" in output and "HA INLINE_READ" not in output
-    assert "client authenticated for ha" in output and len(packs()) == 1
-    verify(output, 1)
-    print("Authenticated direct archive overflow passed", flush=True)
-
-    # Kill every process in the Spark job immediately after the direct
-    # seal. Delete the worker data and make source recomputation impossible.
-    cmd, active = launch("direct", "512k")
-    for line in lines(active, "direct.log"):
-        if line.startswith("HA SEALED"):
-            stop_group(active)
-            break
-    first = (WORK / "direct.log").read_text()
-    assert "Registered executor" in first and "format=comet-ipc" in first
-    assert "spill=false manager=false" in first and "inline=true" in first and "HA SEALED" in first
-    committed = packs()
-    assert len(committed) == 2
-    for service in SHUFFLE_SERVICES:
-        stop_group(service)
-    shutil.rmtree(WORK / "disk")
-    hide_input("direct")
-    replacement = start("direct-replacement.log", cmd)
-    result = "".join(lines(replacement, "direct-replacement.log"))
-    assert replacement.returncode == 0 and result.count("HA HIT") == 1
-    assert "source=archive format=comet-ipc" in result and "HA PRODUCE" not in result
-    assert "HA INLINE_READ" not in result and "HA CHECKPOINT" not in result
-    assert committed == packs()
-    verify(result, 2)
-    print("Direct archive recovery from S3 passed without workers, original data or driver cache", flush=True)
-
-
 def partial_and_full(master):
     cmd = job(master, "ranges", cluster=True)
-    if "--hybrid" in sys.argv:
-        with Path(cmd[-1]).open("a") as config:
-            config.write("shuffleStorage=hybrid\nspark.speculation=true\n")
+    with Path(cmd[-1]).open("a") as config:
+        config.write("spark.speculation=true\n")
     live = start("active.log", cmd)
     count = 0
     for line in lines(live, "active.log"):
@@ -325,15 +270,12 @@ def partial_and_full(master):
                 os.kill(driver, signal.SIGKILL)
             if count == 4:
                 stop_group(live)
-                for service in SHUFFLE_SERVICES:
-                    stop_group(service)
-                shutil.rmtree(WORK / "disk")
                 hide_input("ranges")
                 break
     first = (WORK / "active.log").read_text()
     assert count == 4 and first.count("HA START") == 2
-    if "--authenticated" in sys.argv:
-        authenticated = set(re.findall(r"client authenticated for (ha[0-9a-f]{32}t[12])", first))
+    if AUTHENTICATED:
+        authenticated = set(re.findall(r"HA RETAINED app=(rha1_ha[0-9a-f]{32}_[12]) authenticated=true", first))
         assert len(authenticated) == 2, authenticated
     assert "CometNativeScan" in first and "CometHashAggregate" in first
     assert "Registered executor" in first and "HA SKIP step=seed" in first
@@ -345,10 +287,12 @@ def partial_and_full(master):
     assert replacement.returncode == 0 and "HA START term=3" in output
     assert output.count("HA HIT") == 4 and "HA PRODUCE" not in output
     assert "RetainedInput" in output and "CometNativeScan" not in output
-    source = "hybrid" if "--hybrid" in sys.argv else "archive"
-    assert output.count(f"source={source} format=comet-ipc") == 4
-    if "--s3" in sys.argv:
-        assert not list((WORK / "ranges").rglob("*.pack"))
+    assert output.count("source=celeborn format=comet-ipc") == 4
+    if AUTHENTICATED:
+        run = next(iter(authenticated)).rsplit("_", 1)[0]
+        assert f"HA RETAINED app={run}_3 authenticated=true" in output
+        assert output.count(f"producer={run}_1") == 1 and output.count(f"producer={run}_2") == 3
+    assert not list((WORK / "ranges").rglob("*.pack"))
     verify(output, 3)
     duplicate = subprocess.check_output(cmd, text=True, cwd=WORK, timeout=30)
     assert "HA START" not in duplicate and "state=SUCCEEDED term=3" in duplicate
@@ -359,7 +303,7 @@ def join(master):
               "FROM seed s JOIN range(0,200000,1,8) r ON s.id=r.id GROUP BY s.k")
     file = Path(cmd[-1])
     file.write_text(file.read_text().replace("200000", "2000000")
-                    + "checkpointPackMiB=1\nspark.sql.shuffle.partitions=8\n")
+                    + "spark.sql.shuffle.partitions=8\n")
     process = start("join.log", cmd)
     count = 0
     for line in lines(process, "join.log"):
@@ -374,7 +318,7 @@ def join(master):
     last = re.findall(r"HA SEALED key=(\w+)", before)[-1]
     assert count == 3 and f"HA HIT key={last}" in after and "HA PRODUCE" not in after
     assert process.returncode == 0 and "SortMergeJoin" not in after
-    assert sum(map(int, re.findall(r"HA CHECKPOINT .* bytes=(\d+)", before))) > 1000000
+    assert sum(map(int, re.findall(r"HA SEALED .* bytes=(\d+)", before))) > 1000000
     verify(after, 2, 2000000)
 
 
@@ -457,9 +401,19 @@ def corruption(master):
             count += 1
             if count == 2:
                 os.kill(driver, signal.SIGKILL)
-                folder = next((WORK / "damaged/_checkpoints").glob("ha*/1"))
-                file = next(f for f in folder.glob("*.pack") if f.stat().st_size > 0)
-                file.write_bytes(bytes(file.stat().st_size))
+                before = (WORK / "damage.log").read_text()
+                producer = re.search(r"HA SEALED .*shuffle=1 .*producer=(\w+)", before)[1]
+                # Damage the committed worker data, keeping file lengths and
+                # the second range intact. Never edit the PostgreSQL proof.
+                files = [f for f in (WORK / "disk").rglob(f"{producer}/1/*")
+                         if f.is_file() and f.stat().st_size and re.fullmatch(r"\d+-\d+-\d+", f.name)]
+                assert files, list((WORK / "disk").rglob(f"{producer}/**/*"))
+                for file in files:
+                    with file.open("r+b") as data:
+                        data.seek(-1, os.SEEK_END)
+                        byte = data.read(1)[0]
+                        data.seek(-1, os.SEEK_END)
+                        data.write(bytes([byte ^ 1]))
     failure = (WORK / "damage.log").read_text()
     assert process.returncode != 0 and "state=REPLAY_BLOCKED term=2" in failure
     assert "HA INVALIDATE" in failure and "HA OUTPUT rollup" not in failure
@@ -479,9 +433,7 @@ if __name__ == "__main__":
             database_outage(endpoint)
         if "--ranges-only" not in sys.argv and "--outage-only" not in sys.argv:
             retained(endpoint)
-        if "--direct" in sys.argv:
-            direct_archive(endpoint)
-        elif "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
+        if "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
             if "--ranges-only" not in sys.argv:
                 join(endpoint)
                 corruption(endpoint)

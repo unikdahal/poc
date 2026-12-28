@@ -21,12 +21,16 @@ parser.add_argument("--planner-only", action="store_true", help="verify AQE skew
 parser.add_argument("--reference", type=Path, help="Original client.jar and dist for same-run stock comparison")
 parser.add_argument("--max-overhead-percent", type=float,
                     help="Fail if any protected mean, median, p95 or max exceeds the original stock budget")
+parser.add_argument("--max-paired-overhead-percent", type=float,
+                    help="Require retained mean, median, p95 and max below this extra cost on the same engine")
 parser.add_argument("--keep", action="store_true")
 args = parser.parse_args()
 if args.rows < 4096 or args.warmups < 0 or args.repeats < 1:
     parser.error("Expected rows >= 4096, warmups >= 0, repeats >= 1")
-if args.max_overhead_percent is not None:
-    if not math.isfinite(args.max_overhead_percent) or args.max_overhead_percent < 0:
+for limit in (args.max_overhead_percent, args.max_paired_overhead_percent):
+    if limit is None:
+        continue
+    if not math.isfinite(limit) or limit < 0:
         parser.error("Expected a non-negative finite overhead limit")
     if (not args.reference or args.concurrent or args.planner_only or not args.postgres
             or args.warmups < 3 or args.repeats < 20):
@@ -41,6 +45,7 @@ try:
     if args.reference:
         modes = ["stock", "reference-tuned", "celeborn", "stock-tuned", "ordinary", "paired"]
     statistics_by_mode = {}
+    paired_violations = []
     if args.planner_only:
         modes = []
         process = lab["start"]("planner.log", [lab["JAVA"], lab["OPENS"], "-Xmx2g", "-cp", cp,
@@ -125,11 +130,17 @@ try:
                                     "p95": sorted(samples)[math.ceil(len(samples) * .95) - 1], "max": max(samples)}
                 print("PAIRED", json.dumps(dict(mode=variant, sample_ms=samples,
                       cpu_median_ms=statistics.median(cpu), **summary[variant])), flush=True)
-            overhead = {k: round(100 * (summary["retained"][k] / v - 1), 2)
-                        for k, v in summary["off"].items()}
-            print("PAIRED_OVERHEAD_PERCENT", json.dumps(overhead), flush=True)
+            overhead = {k: 100 * (summary["retained"][k] / v - 1) for k, v in summary["off"].items()}
+            print("PAIRED_OVERHEAD_PERCENT", json.dumps({k: round(v, 2) for k, v in overhead.items()}), flush=True)
+            target = args.max_paired_overhead_percent if args.max_paired_overhead_percent is not None else 10.0
+            missed = [k for k, v in overhead.items() if v >= target]
+            print(f"PAIRED_BUDGET target=<{target:g}% met={not missed} missed={missed}", flush=True)
+            if args.max_paired_overhead_percent is not None and missed:
+                paired_violations.extend(missed)
             continue
         if mode == "concurrent":
+            assert "RETAINED MERGE DIFFERENTIAL PASSED" in log
+            print("Nullable grouped aggregates, disabled optimizations and replacement reads passed")
             assert "CONCURRENT PASSED" in log and "format=spark-row" in log
             print("Concurrent retained range recovery and isolation passed")
             continue
@@ -195,6 +206,8 @@ try:
                     violations.extend(mode + "/" + k for k in over)
         if args.max_overhead_percent is not None and violations:
             raise SystemExit("Original stock overhead budget exceeded for " + ", ".join(violations))
+    if paired_violations:
+        raise SystemExit("Same-engine retained budget missed for " + ", ".join(paired_violations))
 finally:
     for process in reversed(lab["CHILDREN"]):
         if process.poll() is None:

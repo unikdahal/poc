@@ -31,6 +31,8 @@ The [Kubernetes example](../deploy/kubernetes/job.properties) uses HDFS. Provide
 | `strict` | `true` | Check protected root identity and pause on recognized retained shuffle read failure. Conservative operator intervention is the default. |
 | `rangeMaps` | `256` | Maximum maps per stable file range. Set 0 to disable splitting. Other exchanges form one generation. |
 | `rangeConcurrency` | `2` | Maximum concurrent producer jobs per query, 1–16. |
+| `spark.sql.ha.retained.adaptiveFanout.enabled` | `true` | Reduce writer destinations for [small grouped queries](architecture.md#small-grouped-queries). Disable for highly compressed, high-cardinality inputs if a single reducer spills or delays other queries. |
+| `spark.comet.shuffle.directRead.enabled` | `true` | Allow direct native final merges over compatible retained IPC. This Comet setting also controls ordinary shuffle reads in that session. |
 | `adaptiveRanges` | `false` | Size the first layout from cluster parallelism, bounded by `rangeMaps`. Persist the choice for partial takeover. |
 | `checkpointMinMiB` | `0` | Skip exchanges with a smaller known logical input estimate. Required coverage overrides the estimate. |
 | `spark.ha.rowBufferBytes` | `64m` | Per-task buffered row payload budget, 128 KiB to 1 GiB. Allow additional memory for encoding and large rows. |

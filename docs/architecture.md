@@ -339,7 +339,10 @@ flowchart TB
   S --> E
   E --> C["Celeborn worker files"]
   C --> R["Parentless partition reads"]
-  R -->|comet-ipc| V["NativeBatchDecoderIterator + expected schema"]
+  R -->|comet-ipc| D{"Eligible final aggregate?"}
+  D -->|yes| F["Comet ShuffleScan + native hash merge"]
+  F --> A
+  D -->|no| V["NativeBatchDecoderIterator + expected schema"]
   V --> A["Arrow ColumnarBatch"]
   R -->|spark-row| U["UnsafeRow iterator"]
 ```
@@ -347,6 +350,30 @@ flowchart TB
 The [bridge](../src/main/scala/org/apache/spark/sql/comet/execution/shuffle/RecoveryBridge.scala) uses the fork's native context, plan-data slices, metrics and task-local input iterator. A Comet-native producer with a serializable schema can use single partition or hash partitioning on supported primitive attributes and decimals. Unsupported partition expressions and producer types use the row path. The pinned layout includes the format even for an empty input. The runner bypasses automatic [Comet manager selection][comet-manager] for protected shuffles because the standard manager excludes Spark I/O encryption. It invokes the native writer with its own encrypted destination. Automatic Comet shuffle replacement is disabled so it cannot preempt HA planning.
 
 The [task callback](../src/main/scala/org/apache/spark/sql/ha/NativeFrames.scala) receives encoded frames from native threads. It serializes a task's packet counter, computes per-reducer evidence and releases each borrowed native buffer exactly once. The native callback hashes the borrowed IPC block and encrypts directly into a pooled Netty buffer. It passes a release callback to the fork's `pushRawData` API. JCE can still allocate internal buffers and the read path materializes decrypted data. There is no JVM row materialization in the native shuffle writer or recovery reader. The decoder validates the expected logical schema and imports Arrow vectors. Spark can still require a row transition at another operator or at the output writer. Block counts are never reported to AQE as row counts.
+
+### Small grouped queries
+
+[RetainedFanout](../src/main/scala/org/apache/spark/sql/ha/RetainedFanout.scala) can reduce the number of writer destinations before the first map runs. AQE usually combines small partitions after the producer has already written them. Each original destination can require a file reservation, an encrypted IPC block per map, a proof and a separate worker stream. Reducing this work early helps short grouped queries.
+
+```mermaid
+flowchart TD
+  A["Required protection with AQE coalescing"] --> B{"Direct file scan, partial aggregate, implicit hash exchange and integral final merge?"}
+  B -->|no| C["Standard protected exchange and AQE"]
+  B -->|yes| D["Estimate destinations using pinned file lengths and the SQL advisory size"]
+  D --> E{"Reduced to one destination?"}
+  E -->|no| C
+  E -->|yes| F["SingleReducerExchange"]
+  F --> G["Run every input map and check the exact winners"]
+  G --> H["Commit the range seals in PostgreSQL"]
+  H --> I["Read authenticated blocks and merge groups"]
+  C --> I
+```
+
+The estimate budgets eight bytes of intermediate state per compressed input byte. It applies only up to one advisory partition of input and respects an explicit minimum. An explicit initial partition count, an explicit repartition, a join, a sort or a nonmatching plan leaves scheduling to Spark. The reduced partition count participates in the exchange fingerprint and layout. Every original input task remains independently accounted for. With a single destination there is no remaining join, skew or partition grouping choice. The final operator executes the same protected exchange directly and skips the intermediate AQE statistics registration and logical replan.
+
+[RecoveryReducer](../src/main/scala/org/apache/spark/sql/comet/execution/shuffle/RecoveryReducer.scala) uses Comet's support checks and aggregate serializer for compatible grouped integer sums, counts, minima and maxima. Its ShuffleScan reads authenticated IPC from the elected producer and validates the expected schema. It passes final Arrow batches to the output transition. A pruned producer on takeover may lack the partial aggregate information Comet needs. The ordinary retained decoder and Spark final aggregate remain available in that case. A read error fails the task. There is no fallback after consumption starts.
+
+The size estimate cannot predict cardinality, skew or exceptional compression. Monitor spill, skew and tail latency. For new requests set `spark.sql.ha.retained.adaptiveFanout.enabled=false` to restore the configured shuffle width. Set `spark.comet.shuffle.directRead.enabled=false` to disable direct merges. Drain existing requests under their original settings so replay identity stays stable.
 
 ## 5. Storage and integrity
 
@@ -470,7 +497,7 @@ For `M` maps, `R` reducers and a stable file range of width `W`, an exchange req
 
 The pinned Celeborn release wakes slot reservation, endpoint lookup and worker commit processing on RPC completion. Outstanding work is still checked periodically against the original deadline. The driver and executor HA clients default to a 1 ms check for in-flight push acknowledgements. Explicit client settings take precedence. This can increase wakeups under congestion. Worker commit, mapper acknowledgement and proof validation remain mandatory.
 
-For a required exchange or replacement, the batch driver starts manager initialization before Spark startup. A shared engine overlaps it with session setup and SQL analysis. Up to eight background initializations run per classloader. At capacity the first consumer initializes synchronously. A single FutureTask protects startup against concurrent AQE producers. It joins the initial master heartbeat before exposing the endpoint. The driver uses its own local manager mailbox. Remote executors unwrap the term credential and authenticate both lifecycle RPCs and worker connections. The master and worker control clients share one per-term RPC environment because they use the same service transport and SASL identity. The lifecycle server accepts only its own term.
+For a required exchange or replacement, the batch driver starts manager initialization before Spark startup. A shared engine overlaps it with session setup and SQL analysis. Up to eight background initializations run per classloader. At capacity the first consumer initializes synchronously. A single FutureTask protects startup against concurrent AQE producers. It joins the initial master heartbeat before exposing the endpoint. The driver uses its own local manager mailbox. Remote executors unwrap the term credential and authenticate both lifecycle RPCs and worker connections. The master and worker control clients share one per-term RPC environment because they use the same service transport and SASL identity. The lifecycle server accepts only its own term. Outbound retained service and executor RPC clients use the existing authenticated response channel. They open no listening port and start no dispatcher loops. The lifecycle server defaults to between three and eight dispatcher threads depending on available processors. Explicit thread settings take precedence.
 
 Worker registration overlaps map startup by default. A pool of 16 threads shares the producer limit. The client registration table serializes the first push with registration on each JVM. Empty tasks resolve locations explicitly before sending their mapper completion. The producer joins the driver RPC before commit or cleanup, including on job failure. Registration and producer timers overlap. Set `spark.ha.overlapRegistration=false` to restore serial registration.
 

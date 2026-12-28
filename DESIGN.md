@@ -23,31 +23,27 @@ flowchart TB
   Q --> E["Executors · Comet or Spark producer"]
   E -->|"encrypted frames"| C[("Celeborn workers")]
   C -->|"accepted locations + winners"| P
-  C -->|"archive or hybrid"| V["Executor verification job"]
-  V --> A[("Immutable checkpoint packs")]
-  V -->|"paths, byte ranges, digests"| P
   Job --> R["Replacement Pod"]
   DB -->|"seals and admitted inputs"| R
   R --> B["Parentless reducer reads"]
-  C -->|"retained policy"| B
-  A -->|"archive or hybrid"| B
+  C -->|"read original files"| B
   B --> O["Downstream operators + result writer"]
   O -->|"publish one pointer under lease"| DB
 ```
 
 The arrows into PostgreSQL represent decisions submitted by the owning driver. Executors, Celeborn and the catalog have no run-store credentials. The owner token and a monotonically increasing term fence all updates. A Kubernetes Job can temporarily have overlapping Pods during a partition or deletion. Only the current database owner can advance the run.
 
-## Choose the failure boundary
+## Failure boundary
 
-| Situation | `shuffleStorage=celeborn` | `shuffleStorage=archive` |
-| --- | --- | --- |
-| First execution | One Celeborn push per frame and a metadata seal | Same push plus distributed verification and durable pack writes |
-| Driver and all executors die | New lifecycle manager uses the run namespace and saved worker descriptors | Replacement reads independently verified ciphertext from storage |
-| All workers lose the data | Repair the worker data or authorize selective replay | Seals remain usable while the packs, key and database survive |
-| Long gap before scheduling | Master application timeout can remove files | Storage retention and the operator's cleanup policy determine availability |
-| Master unavailable | New live sessions and producers need the service | A fully archived plan can read without a live manager |
+| Event | Replacement behavior |
+| --- | --- |
+| A driver and all its executors die | The new term authenticates to Celeborn, renews the run and fetches worker files named in accepted seals. |
+| Two producers finish different ranges | Each seal names its exact producer. The next term can combine them after checking the layout and map winners. |
+| A producer keeps running after losing the lease | PostgreSQL fences publication. Once the master sees a newer term it rejects old producer heartbeats and requests for new slots. Old clients cannot unregister retained files. |
+| A worker loses every replica of a range | Strict mode pauses on a recognized read failure. Repair and retry, or authorize selective recomputation against the original pinned input. |
+| No active driver can reach the master | Heartbeats stop. If the master expires the run, its worker data can disappear. A replacement needs the service even on a full hit. |
 
-Hybrid stores both the live descriptors and the verified archive. It reads live data in the producing term and uses the archive on a task retry or driver replacement. Hybrid costs include archive verification and storage. Archive is the default. Distributed deployments require authenticated archive or hybrid. Retained mode is confined to isolated local tests. A successful heartbeat extends an application's life. It cannot recreate a deleted file. Long delays between driver heartbeats can exceed the server retention window. No component in this repository patches the two pinned forks.
+The [pinned fork](README.md#build-the-pinned-forks) keeps credentials specific to each owner term. PostgreSQL grants ownership and the trusted driver derives credentials for that term. A successful heartbeat extends the lifetime of earlier producers that still exist. It cannot recreate expired files.
 
 ## Native execution
 
@@ -80,7 +76,7 @@ sequenceDiagram
 
 - **Read identity.** Bind the query text and admitted data. Iceberg pins span the run. Parquet inputs require storage-enforced immutability.
 - **Write identity.** Never reuse a physical shuffle ID in a run. A stale driver can consume resources, but its writes cannot replace accepted decisions.
-- **Integrity.** Compare manager winners with Spark receipts. Verify frame authentication, checksums and per-reducer totals. Archive reads also verify the saved byte range digest.
+- **Integrity.** Compare manager winners with Spark receipts. Verify frame authentication, checksums and per-reducer totals.
 - **Progress.** A fenced monitor checks launch, heartbeat, progress and attempt deadlines. Job retry policy and the database attempt budget are independent.
 - **Publication.** A Parquet writer owns a private term directory. Interactive reads publish an ordered Arrow manifest. Iceberg uses an elected staged append and commits the current snapshot and a run tag together. Readers follow the durable decision.
 
@@ -116,12 +112,12 @@ See [release evidence](docs/qualification.md) for the tested topology and the re
 | --- | --- | --- |
 | Job and lease | Real driver SIGKILL under Kubernetes, orphan cleanup, process freeze, primary restart during renewal | The kind lab shares one host. Qualify node loss and managed database promotion separately. |
 | SQL and shuffle | Native range reuse, join subtree elision, simultaneous tenants, forced broadcast, range order, skewed Spark AQE reads and dynamic partition pruning | A task or generation that has no seal can run again. Unsupported exchanges remain ordinary Spark work. The size threshold is a heuristic. |
-| PostgreSQL and S3A | Replay quarantine, deliberate corruption, encrypted range restore with Celeborn offline, magic commit adoption | PostgreSQL must preserve acknowledged writes across failover. Object-store tests use a loopback service. Test production TLS, IAM and multipart semantics. |
-| Authenticated Celeborn | Distinct SASL application registrations for hybrid producer terms and recovery through an independent durable copy | The pinned server lacks a transferable retention lease. Retained-only reads are confined to isolated local tests. PostgreSQL fences publication and cannot revoke an existing worker credential. |
+| PostgreSQL and S3A | Replay quarantine, Arrow range integrity, Parquet magic commit adoption | PostgreSQL must preserve acknowledged writes. The S3 service in CI runs on loopback. |
+| Authenticated Celeborn | Native recovery across SASL identities, including a mixed-producer read after two failures | Retention ends on master expiry or loss of worker replicas. A database fence does not terminate existing network connections. |
 | Comet transport | Borrowed IPC input, direct encrypted output, fork buffer release callbacks and native schema validation | AES-GCM creates separate ciphertext. JVM cryptography and read-side decoding can still copy bytes. |
 | Iceberg | Catalog snapshot pin, historical schema, read tags and staged append reconciliation with a concurrent writer on Polaris | Preserve the staged snapshot and commit tag. One WAP append is supported. Other external mutations need their own idempotency protocol. |
 | SQL gateways | Replacement Kyuubi backend with Thrift results, replacement Flight server with authenticated tickets | The server stores encrypted SQL and whole-page acknowledgements. The caller must retain its UUID, commit consumption and reconnect to a compatible engine. Untrusted principals need separate isolation domains. |
 
 ## Implementation and operation
 
-The [architecture guide](docs/architecture.md) traces the planner, task APIs, encryption, metadata and failure windows. See [Kubernetes](docs/kubernetes.md) for orchestration, [Iceberg and Polaris](docs/iceberg.md) for snapshot and credential handling, [S3A](docs/s3.md) for checkpoint storage and [operations](docs/operations.md) for recovery decisions and rollout tests. [Build and verification](README.md#build-the-pinned-forks) uses the exact fork commits and a real process failure harness.
+The [architecture guide](docs/architecture.md) traces the planner, task APIs, encryption, metadata and failure windows. See [Kubernetes](docs/kubernetes.md) for orchestration, [Iceberg and Polaris](docs/iceberg.md) for snapshot and credential handling, [S3A](docs/s3.md) for output and Arrow result storage and [operations](docs/operations.md) for recovery decisions and rollout tests. [Build and verification](README.md#build-the-pinned-forks) uses the exact fork commits and a real process failure harness.

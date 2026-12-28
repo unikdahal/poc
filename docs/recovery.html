@@ -40,7 +40,7 @@ svg {display:block;width:100%;height:32px;color:var(--dim)}
 </style>
 <main>
 <div class="row"><h1>Which maps run again?</h1>
-<label>Shuffle storage<select id="storage"><option value="archive">Archive</option><option value="celeborn">Celeborn</option><option value="hybrid">Hybrid</option></select></label></div>
+<strong>Retained Celeborn shuffle</strong></div>
 <p id="policy"></p>
 <div class="row"><label for="after"><strong>Driver fails after</strong></label><output id="count" for="after"></output></div>
 <input type="range" min="0" max="8" value="5" step="1" id="after" aria-label="Finished map tasks before the driver fails">
@@ -60,16 +60,12 @@ svg {display:block;width:100%;height:32px;color:var(--dim)}
 </main>
 <script>
 const byId=id=>document.getElementById(id);
-const after=byId("after"),damage=byId("damage"),allow=byId("allow"),storage=byId("storage");
+const after=byId("after"),damage=byId("damage"),allow=byId("allow");
 let permitted=false;
 function draw() {
   const n=Number(after.value),sealed=Math.floor(n/2);
-  const retained=storage.value==="celeborn";
-  byId("policy").textContent=storage.value==="hybrid"?
-    "The producing term can read from workers. A replacement reads verified durable packs even if every worker is gone. Simulate loss of the first pack below.":retained?
-    "The driver records worker locations and map winners. No checkpoint jobs run. Workers must keep the files until the replacement reads them.":
-    "Executors verify and copy encrypted ranges to S3A, HDFS or shared POSIX storage before sealing. These copies survive the loss of Celeborn.";
-  byId("problem").textContent=retained?"First range lost on all workers":"First archive is unreadable";
+  byId("policy").textContent="The driver records worker locations and map winners. A replacement reuses the original encrypted shuffle files while they remain available.";
+  byId("problem").textContent="First range lost on all workers";
   damage.disabled=sealed===0;
   if(!sealed)damage.checked=false;
   const bad=damage.checked,blocked=bad&&!permitted;
@@ -79,7 +75,7 @@ function draw() {
   byId("ranges").innerHTML=Array.from({length:4},(_,i)=>{
     const failed=i===0&&bad,hit=i<sealed&&!failed;
     const status=failed?"Unreadable":hit?"Sealed":n>2*i?"Unsealed":"Pending";
-    const op=failed&&!permitted?"Blocked":hit?(retained?"Read worker":"Read pack"):"Run maps";
+    const op=failed&&!permitted?"Blocked":hit?"Read worker":"Run maps";
     const color=failed&&!permitted?"wait":hit?"ok":"rerun";
     const pair=[2*i,2*i+1].map(k=>'<span style="border-style:'+(k<n?'solid':'dashed')+'">M'+k+'</span>').join("");
     return '<div class="cell" style="color:var(--'+color+')"><div class="maps">'+pair+'</div><div class="note">'+status+'</div><div class="down">↓</div><div class="action">'+op+'</div></div>';
@@ -89,11 +85,10 @@ function draw() {
   byId("join").textContent=blocked?"Publication blocked":"All ranges feed the same four reducers";
   byId("join").style.color=blocked?"var(--wait)":"var(--ink)";
   byId("totals").innerHTML=blocked?count(saved,"maps recoverable","ok")+count(2,"maps quarantined","wait"):count(saved,"reused","ok")+count(n-saved,"repeated","rerun")+count(8-n,"first execution","blue");
-  const text=blocked?"Recovery pauses after the failed read. Repair storage and retry the read, or allow replay of this range.":todo===0?"The replacement reads all four ranges from "+(retained?"the workers":"the archive")+" without scheduling a single source map.":(todo+" source "+(todo===1?"map runs":"maps run")+" on the replacement. ")+(bad?"Only the damaged seal is discarded. ":"")+(n%2?"A map finished inside an unsealed range, so that map runs again.":sealed?"Other sealed ranges stay valid.":"No range was sealed before the failure.");
+  const text=blocked?"Recovery pauses after the failed read. Repair storage and retry the read, or allow replay of this range.":todo===0?"The replacement reads all four ranges from the workers without scheduling a single source map.":(todo+" source "+(todo===1?"map runs":"maps run")+" on the replacement. ")+(bad?"Only the damaged seal is discarded. ":"")+(n%2?"A map finished inside an unsealed range, so that map runs again.":sealed?"Other sealed ranges stay valid.":"No range was sealed before the failure.");
   byId("summary").textContent=text;
 }
 after.oninput=damage.onchange=()=>{permitted=false;draw()};
-storage.onchange=()=>{permitted=false;damage.checked=false;draw()};
 allow.onclick=()=>{permitted=!permitted;draw()};
 draw();
 </script>

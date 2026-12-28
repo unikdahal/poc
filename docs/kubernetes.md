@@ -4,7 +4,7 @@ Use Kubernetes 1.31 or newer for the stable [Job Pod failure policy](https://kub
 
 ## Build and install
 
-Build the release following the [README](../README.md). Use **only** [unikdahal/datafusion-comet release-1.2.0-celeborn-zero-copy](https://github.com/unikdahal/datafusion-comet/tree/release-1.2.0-celeborn-zero-copy) and [unikdahal/celeborn release-0.7.0-zero-copy](https://github.com/unikdahal/celeborn/tree/release-0.7.0-zero-copy), including the external Celeborn deployment. A version string alone cannot establish fork provenance. Verify the release checksum against your trusted build. The [Dockerfile](../deploy/kubernetes/Dockerfile) takes the **extracted distribution** as build context. Both roles use its ordered `lib/classpath`. The executor resolves application and fork jars through the `executor/` links. The image does not download any Spark, Comet or Celeborn jars.
+Build the release following the [README](../README.md). Use **only** [unikdahal/datafusion-comet release-1.2.0-celeborn-zero-copy](https://github.com/unikdahal/datafusion-comet/tree/release-1.2.0-celeborn-zero-copy) and [unikdahal/celeborn feat/retained-shuffle-0.7.0-zero-copy](https://github.com/unikdahal/celeborn/tree/feat/retained-shuffle-0.7.0-zero-copy), including the external Celeborn deployment. A version string alone cannot establish fork provenance. Verify the release checksum against your trusted build. The [Dockerfile](../deploy/kubernetes/Dockerfile) takes the **extracted distribution** as build context. Both roles use its ordered `lib/classpath`. The executor resolves application and fork jars through the `executor/` links. The image does not download any Spark, Comet or Celeborn jars.
 
 ```bash
 sha256sum --check target/batch-ha-0.1.0.tar.gz.sha256
@@ -27,14 +27,17 @@ Edit a deployment copy of the manifests. Set `image: &release` in `job.yaml` to 
 ### Infrastructure and credentials
 
 1. Apply `kubectl apply -f deploy/kubernetes/rbac.yaml` to create the dedicated namespace, service accounts and Role. The Role grants the driver Pod creation, observation and removal rights in this namespace. Pod creation allows indirect access to mounted Secrets and service accounts. Isolate trusted workloads and use admission policies appropriate to the cluster. The executor has no Role binding or API token. Spark uses the driver's projected in-cluster credentials. This configuration disables Spark's executor ConfigMap, driver Service cleanup and dynamic volume ownership. Additional allocators, decommission labels and dynamic PVCs can require extra permissions.
-2. Run the [migration Job](../deploy/kubernetes/migrate.yaml) and apply the [runtime grants](postgresql.md) before starting a driver. Keep deployment credentials separate. Update the JDBC endpoint and user in `job.yaml`. Keep TLS hostname verification enabled. Configure the Celeborn and HDFS endpoints in [job.properties](../deploy/kubernetes/job.properties). Ensure the Spark user can read inputs and write outputs and checkpoints from each Pod. The example assumes an accessible HDFS NameNode. Supply the appropriate Hadoop HA, storage, Kerberos or catalog credentials for your environment. For [S3 checkpoints](s3.md), grant suitable storage identities to both roles.
+2. Run the [migration Job](../deploy/kubernetes/migrate.yaml) and apply the [runtime grants](postgresql.md) before starting a driver. Keep deployment credentials separate. Update the JDBC endpoint and user in `job.yaml`. Keep TLS hostname verification enabled. Configure the Celeborn and HDFS endpoints in [job.properties](../deploy/kubernetes/job.properties). Ensure the Spark user can read inputs and write outputs from each Pod. The example assumes an accessible HDFS NameNode. Supply the appropriate Hadoop HA, storage, Kerberos or catalog credentials for your environment. For [S3 output](s3.md), grant suitable storage identities to both roles.
 3. Permit driver access to the Kubernetes API and database. Allow Pod-to-Pod Spark RPC, block transfers and Celeborn lifecycle manager connections and allow both roles access to DNS, storage, and Celeborn masters and workers. Spark advertises the current IPv4 Pod IP directly. No Service routes replacement executors to the old driver. Cluster-specific network policies must allow these connections, including dynamic ports.
-4. Provision versioned Secrets from the secret manager. `batch-ha-keys-v1` contains a raw random **32-byte** `frame.key` and a separate random single-line `spark` secret of at least 32 characters. `batch-ha-db-v1` contains `password` and the PostgreSQL CA `ca.crt`. Only the driver mounts database credentials. The [executor template](../deploy/kubernetes/executor.yaml) receives the two shared files at the same paths as the driver. Spark reads the authentication file directly. Keep secret values out of SQL, properties, image layers and CLI arguments.
+4. Provision versioned Secrets from the secret manager. `batch-ha-retention-v1` contains the independent 32-byte random binary authority key named `key`. This Secret is excluded from the executor template. `batch-ha-keys-v1` contains a raw random **32-byte** `frame.key` and a separate random single-line `spark` secret of at least 32 characters. `batch-ha-db-v1` contains `password` and the PostgreSQL CA `ca.crt`. Only the driver mounts database credentials. The [executor template](../deploy/kubernetes/executor.yaml) receives the two shared files at the same paths as the driver. Spark reads the authentication file directly. Keep secret values out of SQL, properties, image layers and CLI arguments.
 
 For example, with those files prepared in a protected directory outside the build context, run the following once. Use versioned, immutable Secrets and ConfigMaps. The examples use `jq` to set immutability before creation.
 
 ```bash
 set -eo pipefail
+kubectl -n batch-ha create secret generic batch-ha-retention-v1 \
+  --from-file=key="$keys/retention.key" --dry-run=client -o json |
+  jq '.immutable=true' | kubectl -n batch-ha create -f -
 kubectl -n batch-ha create secret generic batch-ha-keys-v1 \
   --from-file="$keys/frame.key" --from-file="$keys/spark" --dry-run=client -o json |
   jq '.immutable=true' | kubectl -n batch-ha create -f -
@@ -61,7 +64,22 @@ The example runs a deterministic SQL aggregation. To mount a separate SQL file, 
 
 Set the reaper image in `deploy/kubernetes/reaper.yaml` to the same immutable release as the Job and apply the manifest in the dedicated namespace. The separate CronJob runs once a minute. Its identity can list, get and delete Pods in that namespace. Keep the namespace closed to other workloads. The reaper requires matching application and component labels, one Pod owner reference, an exact owner name and UID, and a terminal driver phase. Deletes use a resource version precondition. A live, unknown or replaced owner is left alone. Kubernetes garbage collection still handles deleted owners. Monitor failed or missed CronJobs and `HA REAP` logs.
 
-Use authenticated archive or hybrid. Set `spark.celeborn.auth.enabled=true` and enable authentication and the separate internal endpoints on the master and workers. Restrict internal ports to Celeborn services. Retained-only recovery cannot transfer an authenticated application identity and is rejected on Kubernetes. A durable seal survives a scheduling delay beyond the master timeout while its objects, keys and journal remain available.
+### Celeborn retention
+
+Deploy the exact master, worker and client from the [fork build](../README.md#build-the-pinned-forks) together. The original 0.7.0 server cannot authenticate replacement reads. On every master and worker configure the service with the matching internal endpoints. Example for a single test master:
+
+```properties
+celeborn.auth.enabled true
+celeborn.internal.port.enabled true
+celeborn.master.endpoints celeborn-master.internal:9097
+celeborn.master.internal.endpoints celeborn-master.internal:19097
+celeborn.master.internal.port 19097
+celeborn.master.heartbeat.application.timeout 1800s
+```
+
+Mount the **same immutable authority key version** on all masters and trusted drivers. Export `CELEBORN_RETAINED_KEY_FILE` with the absolute file path on each. The [driver Job](../deploy/kubernetes/job.yaml) uses `/run/batch-ha/authority/key`. Workers retrieve application credentials over the private master channel. Block access to internal endpoints from workload Pods and other networks, including executor Pods. Protect the internal channel in transit. Limit driver access to a dedicated namespace and enforce which Secrets Pods can mount through admission policy. Permission to create Pods can otherwise expose Secrets in that namespace.
+
+Use `spark.celeborn.auth.enabled=true` on Spark and `celebornRetentionSeconds=1800` for the example above. Measure maximum gaps including multiple Job retries. A scheduled replacement must authenticate and heartbeat before the master expires the earlier producer. No Job restart can regenerate a missing worker replica without replay. Verify replication and failure-domain placement on the service. See [retention details](architecture.md#cross-application-celeborn-reads).
 
 ## Inspect or intervene
 
@@ -75,6 +93,9 @@ pod=$(kubectl create --dry-run=client -f deploy/kubernetes/job.yaml -o json |
     metadata: {generateName: "ha-admin-", namespace: .metadata.namespace},
     spec: (.spec.template.spec |
       del(.serviceAccountName, .containers[0].startupProbe, .containers[0].livenessProbe) |
+      .volumes |= map(select(.name != "retained-authority")) |
+      .containers[0].volumeMounts |= map(select(.name != "retained-authority")) |
+      .containers[0].env |= map(select(.name != "CELEBORN_RETAINED_KEY_FILE")) |
       .automountServiceAccountToken = false |
       .containers[0].args[0] = $action)
   }' | kubectl create -f - -o name)

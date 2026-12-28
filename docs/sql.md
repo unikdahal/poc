@@ -12,7 +12,7 @@ import org.apache.spark.sql.ha._
 
 val policy = Map(
   "input.sales" -> "hdfs://ns/snapshots/sales-20261212",
-  "shuffleStorage" -> "archive",
+  "celebornRetentionSeconds" -> "1800",
   "requireProtection" -> "true",
   "rangeMaps" -> "128",
   "rangeConcurrency" -> "2",
@@ -26,13 +26,13 @@ val result = operations.execute(id, "SELECT account, sum(amount) FROM sales GROU
 val firstPage = result.pages.headOption.map(_ => operations.fetch(id, 0))
 ```
 
-Supply a bounded, authenticated PostgreSQL `DataSource` owned by the engine. Set connection and socket timeouts inside the lease budget. Use the same immutable release identifier, key, checkpoint root, Spark semantics, options and input policy after takeover. For S3A, pass the same `spark.hadoop.fs.s3a.*` provider and TLS settings in the trusted policy and Spark configuration. For Iceberg, call `IcebergSnapshots.configure` on the original Spark configuration with the catalog options before opening the session.
+Supply a bounded, authenticated PostgreSQL `DataSource` owned by the engine. Set connection and socket timeouts inside the lease budget. Use the same immutable release identifier, key, Arrow result root, Spark semantics, options and input policy after takeover. For S3A, pass the same `spark.hadoop.fs.s3a.*` provider and TLS settings in the trusted policy and Spark configuration. For Iceberg, call `IcebergSnapshots.configure` on the original Spark configuration with the catalog options before opening the session.
 
 ## Interactive input authorization
 
 Configure a trusted policy per principal or group. `input.sales` grants access to exactly that registered Parquet name. For Iceberg, configuring a SparkCatalog grants no interactive reads by itself. Add `icebergReadTables=lake.sales.orders,lake.sales.lines` for exact tables or `icebergReadNamespaces=lake.shared` for an entire namespace, including future tables. Both lists are case-sensitive. Wildcards are invalid. The service checks the complete query, including subqueries, before opening inputs. It only lists the referenced Parquet snapshots. Batch submissions use their separate operator-controlled job definitions.
 
-Derive these options from authenticated server policy and re-resolve that policy on every RPC. Policy changes invalidate access to previous results and acknowledgements through that policy. Drain affected sessions and invalidate outstanding streams before revoking credentials. Preserve the old policy in a restricted maintenance worker until cleanup finishes. Align Polaris roles with these grants. The application check cannot constrain a separate Spark interface with the same storage credentials. Shared SQL engines require archive or hybrid. Direct retained-only SQL is confined to local mode.
+Derive these options from authenticated server policy and re-resolve that policy on every RPC. Policy changes invalidate access to previous results and acknowledgements through that policy. Drain affected sessions and invalidate outstanding streams before revoking credentials. Preserve the old policy in a restricted maintenance worker until cleanup finishes. Align Polaris roles with these grants. The application check cannot constrain a separate Spark interface with the same storage credentials. Shared SQL engines require the [authenticated Celeborn deployment](kubernetes.md#celeborn-retention) with the authority key on each trusted engine driver. The declared timeout must exceed the lease plus the replacement routing wait. The fourth `SqlOperations` argument is the independent result directory. No shuffle payload is written there.
 
 ## Execution and publication choices
 
@@ -179,7 +179,7 @@ Supply a bounded provider of [KyuubiBinding](../gateways/src/main/scala/org/apac
 
 ```scala
 val routed = new KyuubiFlightOperations(hadoopConfiguration, storeFactory,
-  keyRef, checkpointRoot, releaseDigest, trustedOptions, discovery.open)
+  keyRef, resultRoot, releaseDigest, trustedOptions, discovery.open)
 val producer = new RecoveryFlightProducer(
   (principal: String) => RecoveryFlightProducer.Session(
     trustedTenant(principal), authorizedRoute(principal)),
@@ -192,6 +192,6 @@ The [routed process drill](../bin/test-routed-adbc) uses disposable PostgreSQL, 
 
 ## Isolation and scheduling
 
-Every query receives its own Spark session, opaque scope, job group and shuffle namespace. The engine bounds concurrent SQL execution by `spark.ha.maxQueries` (16), `spark.ha.maxTenantQueries` (4), `spark.ha.maxQueued` (64) and `spark.ha.admissionTimeoutMs` (2,000). Eligible waiters proceed in arrival order. A tenant at quota does not block other tenants. Enable Spark FAIR scheduling for the hashed tenant pools and provision scheduler weights and namespace quotas. Across one classloader, 16 producer and eight archive jobs can run concurrently. The 64 range threads have a 256-entry queue and drain admitted jobs on failure. SQL result group limits are per query. The host owns service lifetime, storage quotas and overall capacity. Avoid unbounded creation of policy instances.
+Every query receives its own Spark session, opaque scope, job group and shuffle namespace. The engine bounds concurrent SQL execution by `spark.ha.maxQueries` (16), `spark.ha.maxTenantQueries` (4), `spark.ha.maxQueued` (64) and `spark.ha.admissionTimeoutMs` (2,000). Eligible waiters proceed in arrival order. A tenant at quota does not block other tenants. Enable Spark FAIR scheduling for the hashed tenant pools and provision scheduler weights and namespace quotas. Across one classloader, 16 producer jobs can run concurrently. The 64 range threads have a 256-entry queue and drain admitted jobs on failure. SQL result group limits are per query. The host owns service lifetime, storage quotas and overall capacity. Avoid unbounded creation of policy instances.
 
 Execution ownership cannot isolate mutually hostile tenants in one JVM. Use separate engines, service identities, storage prefixes, journals and keys for different security domains. SQL restrictions are defense in depth. A tenant with the same shared Spark credentials may still obtain data through other engine APIs. Deny untrusted configuration, arbitrary code, UDF registration, client-selected catalogs and direct filesystem access.

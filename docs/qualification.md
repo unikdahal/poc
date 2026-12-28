@@ -1,12 +1,55 @@
 # Spark driver recovery qualification
 
-**Release decision — staging only.** Keep general interactive traffic on the existing engine. Start with a small set of expensive, replayable reads on authenticated hybrid or archive storage. A replacement can reuse a committed range. It cannot inherit a running Spark task. On a query with no reusable exchange, the replacement can repeat all the work. Shared production rollout and automated write recovery still need the qualifications below.
+**Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. The optimized shared-engine comparison exceeds the 10% overhead target. Keep short reads on the ordinary route.
 
-## What the tests establish
+## Retained recovery evidence
 
-The [original image failure](https://github.com/unikdahal/poc/actions/runs/49382836039) at `146b589` involved both H2 hostname lookup and inaccessible Celeborn service classes. UID 185 could not traverse a private staging directory. The launcher now binds H2 on loopback for this fixture, and the release build checks permissions and both service entry points. The [first corrected run](https://github.com/unikdahal/poc/actions/runs/49397730853) and [expanded integration run](https://github.com/unikdahal/poc/actions/runs/50125410784) passed. The [later gateway failure](https://github.com/unikdahal/poc/actions/runs/50127837499/job/154567042709) was HTTP 429 resolving a Maven parent POM. The [gateway rerun](https://github.com/unikdahal/poc/actions/runs/52038178558/job/160900657907) executed all six tests. All **18 jobs** in [the expanded release workflow](https://github.com/unikdahal/poc/actions/runs/52120435893) passed, including the comparison of independently packaged distributions, Celeborn RPC tests and authenticated direct archive recovery. A failed test is never retried as a dependency download.
+The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/52238161114) used Spark 3.5.8, Comet `c0ed423f` and Celeborn `0121f4e0`. All 19 jobs passed. The measurements below precede the later conditional timeout and authenticated manager RPC changes. The [master and worker suite at 4dbbb2d](https://github.com/unikdahal/poc/actions/runs/52239530427/job/161545592646) verified the conditional deletion through Raft message conversion, the stale timeout decision and the reader identity checks on Celeborn `70c9edf6`. Keep the tested commit, release checksum, image digest, logs, build inputs and timings with each deployment.
 
-The entries below identify particular jobs. A job's success does not certify other suites or a different commit. Logs and Actions artifacts have finite retention. Preserve the selected release, checksum, source commit, build inputs, test output and image digest in the deployment system before rollout.
+| Drill | What was observed | Boundary |
+| --- | --- | --- |
+| [Driver loss after all maps sealed](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841272) | The replacement read four native IPC ranges from the first term, reused all eight maps and published with the input pages damaged. | The same worker survived. |
+| [Renewal and expiry](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841304) | Two authenticated runs shared a worker. With a 12-second timeout, term two still read the first producer after 27 seconds. The idle run was cleaned up. An older heartbeat and a foreign run read were rejected. | One master and one worker. The cross-run check in this drill occurs in the client. |
+| [Corrupt worker files and repeated loss](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841356) | Strict recovery entered `REPLAY_BLOCKED`. Explicit repair preserved intact ranges. A separate retry read multiple producer terms. | Process and disk fault injection on one host. |
+| [Kubernetes SIGKILL](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841301) | The replacement published on the other worker 37.24 seconds after the observed failure. It reused two maps and produced the remaining six. The reaper deleted only the failed owner's Pending executor. | Two kind workers share a physical host. This does not measure a zone outage. |
+
+## What retention costs
+
+The [optimized benchmark](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841316) groups one million Parquet rows into 4,096 keys from eight input files with eight shuffle partitions. The harness uses two local Spark cores with native Comet, authenticated Celeborn and PostgreSQL on the same runner. Each mode had five warmups and 40 measured trials. All group sums and counts were checked. The protected timer includes admission, input inventory, planning, execution, sealing, output digest, publication and teardown. It excludes client transport, session creation, remote catalog traffic, S3 and Arrow delivery.
+
+The most useful comparison for an upgraded engine alternates two sessions in the same JVM. Both share the optimized fork and the same 1 ms polling interval. The control uses the native shuffle without entering a recovery scope. Every retained trial creates a new request and its own sealed shuffle.
+
+| Shared engine | Median ms | Mean ms | p95 ms | Max ms | Median process CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Recovery off | 117.08 | 118.16 | 150.86 | 158.54 | 300 |
+| Retained | 150.59 | 155.97 | 203.65 | 226.36 | 370 |
+| Extra cost | +28.62% | +31.99% | +34.99% | +42.78% | +23.33% |
+
+A [second run](https://github.com/unikdahal/poc/actions/runs/52237364659/job/161541688963) measured +37.01% median in the paired comparison. The runner is sensitive to JVM warmup, scheduling and load. Neither result meets the 10% requirement. With 40 trials the nearest-rank p99 and p99.9 each equal the maximum. They give little information about production tails.
+
+The release gate also compares separate JVMs against the original stack. These control runs help separate the polling and RPC improvements from the cost of recovery.
+
+| Stack | Median ms | Mean ms | p95 ms | Max ms | Serial queries/s | Median process CPU ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original Celeborn `3a696bb4` | 304.64 | 319.84 | 425.43 | 466.62 | 3.13 | 320 | 760 |
+| Original with 1 ms polling | 252.96 | 260.66 | 312.67 | 325.47 | 3.84 | 360 | 713 |
+| Optimized fork, extension absent | 128.31 | 132.70 | 173.57 | 212.63 | 7.54 | 330 | 732 |
+| Optimized fork, extension installed and idle | 132.92 | 136.79 | 190.64 | 200.70 | 7.31 | 355 | 869 |
+| Optimized fork, retained | 194.67 | 200.24 | 259.95 | 298.17 | 4.99 | 470 | 1,117 |
+
+The retained median was 36.10% below the original and 51.73% above the optimized fork with the extension absent. The original comparison includes the RPC and polling improvements. Retained planning, manager startup, worker registration and map execution overlap. Do not add their individual timers.
+
+### What a retry saved
+
+Five warm pre-publication interruptions reused **40 of 40 maps**. Median interrupted work took 172.90 ms and the replacement took 97.27 ms after takeover. The latter is about 31 ms below a fresh 128.31 ms run on the optimized control. A fresh retained query cost about 66 ms more than that control. Even one such warm retry per request would not recover the normal-path cost on this small workload. This calculation compares isolated medians. It excludes failure detection, scheduling and cold startup. No production dollar savings have been established.
+
+Across 50 generations including warmups and interrupted setups, the test sealed 15,685,000 logical bytes on workers. No additional shuffle object was written. These bytes exclude replication, physical file overhead and orphaned attempts. Measure actual occupancy through expiry and use the deployment's storage and network prices. Repeat at production concurrency and estimate avoided work from the observed rate, timing and size of failures. Long scans with expensive upstream work need their own measurements.
+
+## Independent component evidence
+
+The following earlier jobs exercise the journal, SQL, gateways, catalog and packaging. Their timing measurements apply to those fixtures only.
+
+The [original image failure](https://github.com/unikdahal/poc/actions/runs/49382836039) at `146b589` involved both H2 hostname lookup and inaccessible Celeborn service classes. UID 185 could not traverse a private staging directory. The launcher now binds H2 on loopback for this fixture, and the release build checks permissions and both service entry points. The [first corrected run](https://github.com/unikdahal/poc/actions/runs/49397730853) and [expanded integration run](https://github.com/unikdahal/poc/actions/runs/50125410784) passed. The [later gateway failure](https://github.com/unikdahal/poc/actions/runs/50127837499/job/154567042709) was HTTP 429 resolving a Maven parent POM. The [gateway rerun](https://github.com/unikdahal/poc/actions/runs/52038178558/job/160900657907) executed all six tests. All **18 jobs** in [the expanded release workflow](https://github.com/unikdahal/poc/actions/runs/52120435893) passed, including the comparison of independently packaged distributions, Celeborn RPC tests and authenticated recovery. A failed test is never retried as a dependency download.
 
 | Drill | Observed result | Boundary |
 | --- | --- | --- |
@@ -17,64 +60,7 @@ The entries below identify particular jobs. A job's success does not certify oth
 | [Kyuubi](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946798) | Real Thrift clients opened sessions on a replacement engine with a stable request and fresh transport handle. | Binary frontend and Spark backend in the same engine process. The production routing tier remains untested. |
 | [Planner and SQL differential](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946720) | Spark without the extension and two protected attempts agreed on schemas and row multisets for 18 cases, including 12 seeded randomized queries. The second attempt produced zero new maps where the first produced seals. AQE skew and dynamic pruning ran separately. | Seed 358, small integer and nullable data. Equal-key output order is unspecified. This suite does not establish arbitrary SQL equivalence. |
 | [Concurrent native and row exchange](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163948533) | Two tenants reused the same client UUID with different expressions, sorted output and verified independent sums. The protected broadcast query also passed. | Functional concurrency test, two local Spark cores. |
-| [Object storage](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946697) and [authenticated hybrid](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946839) | The separate S3A job exercised all five tests including the endpoint-dependent case skipped by generic Maven runs. Authenticated replacement read durable packs from the prior term. | Moto and a loopback Celeborn deployment. No transfer of a worker credential. |
-| [Direct archive and authenticated spill](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946783) | Overflow opened a manager and used authenticated workers. With the normal bound, eight winning maps fit into one encrypted S3A pack. The replacement read all eight after driver and worker loss with the source unavailable. It produced zero maps and no new pack. | Real Spark executor process, loopback Celeborn and Moto. This proves recovery after seal. Loss before seal still costs the unfinished generation. |
 | [Polaris and Iceberg](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946744) | A pinned read preserved 11 while the current sum became 42. Append reconciliation handled concurrent activity and a missing database publication after catalog success. | Iceberg 1.10.2 and Polaris 1.7.0, loopback OAuth and a file warehouse. |
-| [Image](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946857) and [two-worker kind](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946729) | The unprivileged image ran the release. The replacement ran on the other worker in 34.16 seconds from observed failure to success. It reused two sealed maps and produced the remaining six. The orphan cleanup drill retained the live owner's executor. | Worker containers share one host. Real node and zone failure remain separate drills. |
-
-## What checkpointing costs
-
-The [release benchmark at f2ffb97](https://github.com/unikdahal/poc/actions/runs/52120435893/job/161163946737) times planning through collection for an aggregate of one million Parquet rows, eight input files, eight shuffle partitions and 4,096 keys. Each mode ran in its own Spark 3.5.8 JVM with two local cores, native Comet 1.2.0, loopback Celeborn 0.7.0 and PostgreSQL, and local POSIX checkpoint storage. Each mode ran five warmups and 40 timed queries. Every trial checked all group sums and counts. Protected trials include a new request, manifest, journal, seal, output digest, publication and teardown. The client’s existing 90 ms transport cost, session creation, catalog traffic, S3 and Arrow delivery are outside this timer.
-
-Original stock uses the original Celeborn fork at `3a696bb4`. The CI gate requires protected and ordinary **median, mean, p95 and sample maximum** to stay within 10% of that control. The updated control uses `1d79f64` and the same 1 ms polling interval as the HA client. Use that comparison to isolate recovery overhead after the common RPC improvements. With 40 trials the nearest-rank p99 and p99.9 both equal the largest sample. They provide little information about production tails.
-
-| Mode | Median ms | Mean ms | p95 ms | Max ms | Median vs original | Median vs updated | Serial queries/s | Median CPU ms | Peak RSS MiB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Original stock | 286.31 | 305.50 | 413.53 | 485.92 | 0.0% | +120.0% | 3.27 | 315 | 730 |
-| Original, 1 ms polling | 243.01 | 247.45 | 287.88 | 308.10 | -15.1% | +86.8% | 4.04 | 340 | 698 |
-| Retained | 204.01 | 208.88 | 263.01 | 291.45 | -28.7% | +56.8% | 4.79 | 475 | 965 |
-| Archive | 200.08 | 207.89 | 275.35 | 280.52 | -30.1% | +53.8% | 4.81 | 495 | 921 |
-| Hybrid | 196.33 | 202.55 | 255.14 | 276.20 | -31.4% | +50.9% | 4.94 | 485 | 1324 |
-| Direct archive | 126.81 | 138.70 | 188.14 | 206.36 | -55.7% | -2.5% | 7.21 | 330 | 855 |
-| Updated, HA off | 130.12 | 134.70 | 178.96 | 193.60 | -54.6% | 0.0% | 7.42 | 360 | 752 |
-| Ordinary, extension loaded | 124.72 | 128.55 | 170.68 | 188.16 | -56.4% | -4.1% | 7.78 | 335 | 958 |
-| Archive, receipt read | 182.05 | 189.56 | 258.25 | 276.08 | -36.4% | +39.9% | 5.28 | 465 | 955 |
-| Hybrid, receipt read | 183.16 | 190.53 | 236.81 | 240.77 | -36.0% | +40.8% | 5.25 | 445 | 924 |
-
-The original-stock CI gate passed in every mode. With the updated engine as the control, direct archive passed this run at −2.55% median, +2.97% mean, +5.13% p95 and +6.59% maximum. Ordinary execution also passed. Worker-backed retained, archive and hybrid did not. Even with receipt reads, archive and hybrid cost roughly 40% extra at median on this query.
-
-Wall time, per-process CPU and peak process RSS describe the local engine. They exclude the separate database and shuffle service processes. The [benchmark](../bin/benchmark) prints individual samples, nested phase timers and the four overhead comparisons. Results vary across runners. The [earlier run at a021c12](https://github.com/unikdahal/poc/actions/runs/52118493851/job/161157769914) measured direct archive at +9.71% median, +13.13% mean, +19.75% p95 and +10.88% maximum against the updated control. Meeting the original gate alone cannot certify a 10% overhead ceiling on an already optimized fleet.
-
-### Two sessions in one shared engine
-
-A separate comparison alternates which session runs first. The ordinary session uses the normal native Comet shuffle. The protected session writes a new encrypted pack each time. These are consecutive requests, with no other tenants competing for resources. The engine uses the updated client throughout. Each pair checks that the parent keeps its native shuffle setting and that both sessions release their query scope.
-
-| Shared engine | Median ms | Mean ms | p95 ms | Max ms | Median CPU ms |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| HA off | 100.99 | 110.55 | 159.63 | 195.81 | 275.00 |
-| Direct archive | 109.60 | 115.53 | 161.95 | 181.62 | 270.00 |
-| Difference | +8.5% | +4.5% | +1.5% | -7.2% | -1.8% |
-
-**Repeatability is still an open gate.** Two earlier paired runs recorded [16.92% median, 11.32% mean and 12.62% p95](https://github.com/unikdahal/poc/actions/runs/52119061955/job/161159672761) and [14.65% median, 14.30% mean and 7.97% p95](https://github.com/unikdahal/poc/actions/runs/52120259012/job/161163394112). The latter used the same direct path. The next code change fixed cancellation in worker registration. A [documentation-only repeat](https://github.com/unikdahal/poc/actions/runs/52157985052/job/161284164636) measured +11.27% median, +8.39% mean, +1.01% p95 and +2.65% maximum in the shared engine. Ordinary and direct queries passed the four statistics in separate JVMs. Variance between hosts and JVMs matters when interpreting the 8.52% result. The [first run with direct packet decoding](https://github.com/unikdahal/poc/actions/runs/52159092938/job/161287723268) measured +17.49% median, +22.15% mean, +29.22% p95 and +15.16% maximum on the shared engine. The direct path in separate JVMs recorded +2.05% median and +101.18% maximum against the updated control. This run predates grouping the replay and root pins. The packet optimization alone did not resolve the tail latency problem. Require repeated passes with representative traffic on dedicated hardware before recommending the policy broadly.
-
-The [earlier benchmark failure](https://github.com/unikdahal/poc/actions/runs/52118805977/job/161158742202) required and forbade the same inline read. `1611621` separates the two modes and checks both.
-
-### Recovery benefit and cost
-
-Five additional trials per protected mode interrupted publication after collect and changed terms. Each new attempt had to reuse every sealed map and produce zero new maps. These are warm retries in the same JVM. The interruption cost below excludes detection, rescheduling and process startup. The retry includes reading history and comparing outputs.
-
-| Mode | Maps reused | First attempt ms | Warm retry ms | Extra fresh ms vs updated | Retry savings ms vs updated | Fully reusable retries per fresh query to break even |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Retained | 40/40 | 177.83 | 99.67 | +73.9 | +30.4 | 2.43 |
-| Archive | 40/40 | 165.31 | 73.30 | +70.0 | +56.8 | 1.23 |
-| Hybrid | 40/40 | 170.14 | 77.14 | +66.2 | +53.0 | 1.25 |
-| Direct archive | 40/40 | 112.95 | 66.94 | -3.3 | +63.2 | 0.00 |
-| Archive, receipt read | 40/40 | 176.98 | 80.98 | +51.9 | +49.1 | 1.06 |
-| Hybrid, receipt read | 40/40 | 163.56 | 81.94 | +53.0 | +48.2 | 1.10 |
-
-The diagnostic divides the positive median fresh-query penalty by the median time saved on a fully reusable retry relative to restarting on the updated stack. It assumes equal failure detection costs. It is a time threshold. Real incident frequency, the point of failure and partial reuse determine whether it is attainable. Do not assign a monetary return without billing data.
-
-Direct archive wrote 15,800,200 bytes in 50 packs including warmups and interrupted setups, or 316,004 bytes per fresh request. It skipped the worker copy on this bounded query. Archive and hybrid also wrote the worker copy. Retained wrote zero packs and requires the original worker data. Extrapolating to S3 requires measured requests per pack, replication, storage duration, cross-zone traffic, cluster CPU and native memory. Retained-only recovery lacks authenticated credential transfer in this fork.
 
 ## Time to first row
 
@@ -115,27 +101,19 @@ The following review covers specific project advisories and runtime assumptions.
 
 ## Implementation and remaining acceptance gates
 
-The performance changes preserve the following recovery boundaries.
-
-| Change | Retained guarantee |
-| --- | --- |
-| `d43e65d`, `5c972d6`, `bda52b6` | The pinned RPC completion path and concurrent registration still wait for mapper acknowledgements and exact worker winners. The manager starts with the Spark class loader. `f2ffb97` preserves the producer failure when the registration wait is interrupted. |
-| `c9a40ce`, `caa4fb9`, `1049e35`, `bc2d62c`, `a7e1b65`, `1611621` | Small native exchanges can avoid worker readback. Direct archives can also avoid a worker copy. Both require a verified durable pack and committed seal before consumption. |
-| `4816c17`, `79a982f`, `90772e3`, `2d83b36` | PostgreSQL publication checks ownership and conflicts. Dataset actions own their execution ID. RDD consumers retain explicit SQL tracking. |
-| `ac0bd9f`, `a021c12`, `d1f0e05` | Local file creation preserves checksums and permissions. Snapshot inventory checks digest compatibility. Durable Flight saves two IPC copies with byte-for-byte wire checks. |
-| `80f780c`, `d22b73a`, `bcb77a0` | Benchmarks compare both original and updated controls, isolate manifest and admission costs and measure alternating execution in a shared JVM. |
+The retained fork adds run and term credentials, renewal of surviving predecessors, and authenticated worker reads. The Spark exchange checks mapper winners, encrypted frame metadata and the sealed reducer proofs. The [protocol diagram](architecture.md#cross-application-celeborn-reads) shows the trust boundaries. Drain older operations and keep their exact releases available. The new client, master and worker form one deployment unit.
 
 Commit references are on `spark-driver-ha-3.5.8`. Each production gate below remains open until it is verified in the intended environment.
 
 | Area | Changes and repository evidence | Required before wider rollout |
 | --- | --- | --- |
-| Build and release | `7c9705d`, `43d1628`, `c480881`, `ee1b52c` isolate jobs, validate the unprivileged container, pin optimized fork sources, checksum artifacts, compare tarballs and cache parent POMs. | Archive signed binaries and SBOMs, audit runtime vulnerabilities and licenses, verify provenance independently, rebuild twice from cold caches. Three tarballs built from one shared fork bundle do not establish independent bit reproducibility of the native toolchain. |
+| Build and release | `7c9705d`, `43d1628`, `c480881`, `ee1b52c` isolate jobs, validate the unprivileged container, pin optimized fork sources, checksum artifacts, compare tarballs and cache parent POMs. | Preserve signed binaries and SBOMs, audit runtime vulnerabilities and licenses, verify provenance independently, rebuild twice from cold caches. Three tarballs built from one shared fork bundle do not establish independent bit reproducibility of the native toolchain. |
 | Transport | `d00bd9b`, `99fe9be`, `301738d`, `9e115f3`, `08a709c`, `2229367`, `add19a6` preserve UUID, exact SQL, principal, cursor and immutable result across the [delivery protocols](sql.md). | Verify delegated identity, discovery, routing and pool isolation with the real Kyuubi deployment. Prepared statements, transactions, mutable session state and arbitrary Flight SQL APIs are outside the recoverable contract. Stock ADBC cannot acknowledge application consumption. Downstream commits must deduplicate by request and page. |
 | PostgreSQL | `71cfb97`, `533a6ca`, `fac0a8b`, `77953b4`, `76c13bf`, `96dc932`, `87f46cf` add migrations, bounded pools, lock-after-wait time checks, batched range retrieval and atomic result publication. | Follow the [replication requirements](postgresql.md). Prove acknowledged WAL survives every supported promotion and the old writer is fenced. Size pools for renewals under load. Seals still serialize on attempt counters. Test repeated promotions, connection exhaustion, slow commits, contention and deadlocks under realistic load. |
-| Interactive execution | `49f0a75`, `9d98daf`, `a17c9e2`, `78c7a9d` add provisional and shuffle-only streaming, bounded Arrow packs and manifests, single-use small read plans selective input opening and one checked object stream across adjacent Flight pages. | Measure actual client time to first row, large rows, skewed partitions, slow clients and burst traffic. Durable delivery still waits for full publication. A stream retry discards partial output. A result over the configured bounds fails. |
+| Interactive execution | `49f0a75`, `9d98daf`, `a17c9e2`, `78c7a9d` add provisional and shuffle-only streaming, bounded Arrow packs and manifests, single-use small read plans, selective input opening and one checked object stream across adjacent Flight pages. | Measure actual client time to first row, large rows, skewed partitions, slow clients and burst traffic. Durable delivery still waits for full publication. A stream retry discards partial output. A result over the configured bounds fails. |
 | Replay | `b7d4430`, `a7911c7` restrict parser, expression and input resolution, bind analyzed settings and compare retries with stock Spark. | Qualify production SQL, partition changes, Iceberg deletes, AQE variants and native fallback. Unsupported order-sensitive operations, UDFs, limits, offsets and windows require ordinary routing. Immutable Parquet is a storage guarantee. A matching path, length and mtime cannot detect every replacement. |
-| Tenant capacity | `49f0a75`, `1e3d697` bound admission, lease threads, producers, archives and result groups. Failure paths drain admitted work. | Exercise fleet-wide recovery storms, fairness and cancellation at target load. Enforce CPU, native memory, storage and bandwidth quotas externally. Process admission is insufficient isolation for mutually untrusted tenants. |
-| Shuffle | `f65d43b`, `0beb956`, `496eca2` check winning attempts, frame metadata and sequences, open the manager for fully retained reads and reject unsupported credential reuse. | Use authenticated archive or hybrid. Server-side authenticated lease transfer and revocation are absent in the pinned release. Validate master quorum loss, worker loss and replication shortfall, native memory and buffer lifetimes under prolonged faults. Encryption and decoding can copy bytes. |
+| Tenant capacity | `49f0a75`, `1e3d697` bound admission, lease threads, producers and result groups. Failure paths drain admitted work. | Exercise fleet-wide recovery storms, fairness and cancellation at target load. Enforce CPU, native memory, storage and bandwidth quotas externally. Process admission is insufficient isolation for mutually untrusted tenants. |
+| Shuffle | `8338c8a`, `8ed6d59`, `44c6e79` and `4dbbb2d` bind retained reads to their producer, authenticate the new term and check worker proofs. | Qualify real master elections, quorum loss, delayed heartbeats, worker and replica loss, internal service isolation and long-running native memory use. A lost final copy requires replay. |
 | Iceberg | `9ebb383`, `3bd61c2`, `afec064`, `962bded` verify the elected WAP source and tag on catalog retries, avoid provisional tags and test independent snapshot pins. | Exercise the deployed Polaris and Iceberg versions, token renewal, vended credentials, expiration, deletes, schema and partition evolution, concurrent reconciliation and all catalog failure windows. Only single-table staged append is eligible. No multi-table snapshot guarantee or recoverable MERGE, UPDATE, DELETE or overwrite. |
 | Kubernetes | `92562e4`, `81582a7`, `c720db0` guard delayed ownership, check controller UIDs and exercise [Job recovery](kubernetes.md) on two workers. | Verify real node, zone, network, API, scheduling and image failures, executor OOM, eviction and stale workloads under overlapping incidents. Measure work lost, recovery time and resource release for each. |
 | Lifecycle | `5865cf1` protects fetches against expiry, compacts the journal, preserves losing writer keys, includes scheduled cleanup and an [S3 lifecycle example](s3.md). | Schedule maintenance per trust domain, drain late writers, test denied deletes and multipart failure. Audit READY and blocked runs, abandoned stages, tag expiry and stranded worker files. Permanent deduplication consumes a run tombstone per ID. No automatic safe purge of arbitrary historical IDs is assumed. |
@@ -148,5 +126,5 @@ Commit references are on `spark-driver-ha-3.5.8`. Each production gate below rem
 1. Pin the runtime, fork revisions, image digest, keys and policy. Install [journal schema version 3](postgresql.md) with a separate migrator. Restrict the runtime role and validate synchronous failover before enabling traffic.
 2. Set up [Kubernetes](kubernetes.md), [object storage](s3.md), [catalog permissions](iceberg.md), [SQL routing](sql.md) and [monitoring](operations.md#shared-engine-telemetry) in a separate staging namespace. Keep privileged cleanup, raw storage and development transports inaccessible to clients.
 3. Replay read-only traffic in shadow mode against the same immutable snapshots. Compare typed row multiplicities and published cursor behavior. Capture the actual query mix and incident costs. Exercise the open gates above before authorizing the associated features.
-4. Measure the four latency statistics relative to the same deployment with recovery off. Reject rollout for any workload class exceeding 10% on any statistic. Also compare CPU, memory and request counts. Keep direct archives opt-in for small bounded shuffles. Disable `spark.ha.directArchive`, `spark.ha.inlineRead` or `spark.ha.overlapRegistration` for new runs to roll back the individual optimizations. Set `spark.ha.inlineArchiveBytes=0` to restore distributed verification for every archive.
+4. Measure the four latency statistics relative to the same deployment with recovery off. Reject rollout for any workload class exceeding 10% on any statistic. Also compare CPU, memory and request counts. Record the observed time to first row separately from the Spark action.
 5. Use the [canary and rollback procedure](operations.md#canary-and-rollback). Stop new admissions on a mismatch. Preserve the original schema, keys, policies, old binaries and committed outputs through drain. Never restore a stale journal over live work or resolve an uncertain append by resubmitting under a fresh ID.

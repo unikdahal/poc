@@ -4,7 +4,7 @@ Use a qualified Iceberg table in an ordinary batch query. A driver records the n
 
 ## Configure a Polaris catalog
 
-Add the following to a job that already has its Spark, Celeborn, output, checkpoint and deployment settings. Replace the two service URLs, warehouse, namespace and table with your deployment values. Use exactly one query source. The example uses `sql`, and `sqlFile` can hold the absolute path of a mounted query instead.
+Add the following to a job that already has its Spark, Celeborn, output and deployment settings. Replace the two service URLs, warehouse, namespace and table with your deployment values. Use exactly one query source. The example uses `sql`, and `sqlFile` can hold the absolute path of a mounted query instead.
 
 ```properties
 sql=SELECT customer_id, SUM(amount) AS total FROM polaris.sales.orders GROUP BY customer_id
@@ -19,7 +19,7 @@ spark.sql.catalog.polaris.header.X-Iceberg-Access-Delegation=vended-credentials
 spark.sql.catalog.polaris.io-impl=org.apache.iceberg.aws.s3.S3FileIO
 ```
 
-The warehouse is the Polaris catalog name. The last two lines assume an S3 warehouse with credential vending enabled. Configure the appropriate FileIO, object-store region and endpoint for your installation. Checkpoint storage has separate credentials and permissions. The packaged Iceberg Spark runtime and AWS bundle are both version 1.10.2. Avoid adding another Iceberg runtime to the classpath.
+The warehouse is the Polaris catalog name. The last two lines assume an S3 warehouse with credential vending enabled. Configure the appropriate FileIO, object-store region and endpoint for your installation. Arrow result storage has separate credentials and permissions. The packaged Iceberg Spark runtime and AWS bundle are both version 1.10.2. Avoid adding another Iceberg runtime to the classpath.
 
 * Give a dedicated service principal read access only to the required tables. The example scope activates all roles granted to that principal. Limit those grants or specify a narrower supported scope. See the [Apache Polaris Spark client example](https://polaris.apache.org/releases/1.9.1/getting-started/using-polaris/) for the catalog and token endpoints. Use your identity provider's token URL if it handles OAuth.
 * Mount a read-only UTF-8 file containing one line of the form `clientId:clientSecret` at the same absolute path on every potential driver. On Kubernetes, mount the Secret in the driver pod. Keep its contents out of job properties, command-line arguments, images and logs. Use HTTPS endpoints with a trusted certificate chain.
@@ -32,7 +32,7 @@ The warehouse is the Polaris catalog name. The last two lines assume an S3 wareh
 
 A replacement loads fresh catalog metadata, checks the original UUID and finds the recorded snapshot by ID. Spark plans a DataSource V2 scan on that exact table object and snapshot. Aliases, self-joins and qualified columns work without registering temporary views. Each named step referencing the same qualified name reuses its run-wide pin. Different tables are admitted independently on first use. There is no atomic cross-table snapshot. Completed output adoption and already published steps can bypass planning entirely.
 
-**Preserve the original snapshots and files for the entire recovery window.** The default records the pin in PostgreSQL. With `icebergTagRetentionSeconds=86400`, the driver also creates a deterministic `ha_read_` tag per run and table. It sets the maximum reference age to the age of the pinned snapshot plus the requested window. A retry can extend the same tag. A conflicting reference fails admission. Grant the service permission to manage tags and run Iceberg snapshot expiration according to your maintenance policy. Set a window covering the longest job and subsequent outage. Keep data, manifests, delete files and metadata immutable. Preserve the run database and its artifacts together. Clearing shuffle checkpoints cannot restore an expired snapshot.
+**Preserve the original snapshots and files for the entire recovery window.** The default records the pin in PostgreSQL. With `icebergTagRetentionSeconds=86400`, the driver also creates a deterministic `ha_read_` tag per run and table. It sets the maximum reference age to the age of the pinned snapshot plus the requested window. A retry can extend the same tag. A conflicting reference fails admission. Grant the service permission to manage tags and run Iceberg snapshot expiration according to your maintenance policy. Set a window covering the longest job and subsequent outage. Keep data, manifests, delete files and metadata immutable. Preserve the run database and its artifacts together. Worker files cannot restore an expired input snapshot.
 
 Recovery stops on a missing admitted pin, missing snapshot, replacement table, inaccessible catalog or schema mismatch. The reader resolves `snapshot.schemaId` through the table's schema history. A later rename can coexist with replay of the original columns. Removing the historical schema blocks recovery. Restore the required metadata and files before retrying, or submit a new run against a deliberately chosen current snapshot. An older pin is never advanced automatically.
 
@@ -52,14 +52,13 @@ spark.sql.catalog.lake.warehouse=file:///tmp/iceberg-warehouse
 
 ## Recovering an append
 
-Use a single deterministic SELECT, a pre-existing Iceberg table with `write.wap.enabled=true`, a dedicated session without another WAP ID or branch and a writable catalog identity. The query must match the target schema by name. Supply an explicit checkpoint root when omitting Parquet output. For example, after setting the catalog and engine properties above, add the following settings.
+Use a single deterministic SELECT, a pre-existing Iceberg table with `write.wap.enabled=true`, a dedicated session without another WAP ID or branch and a writable catalog identity. The query must match the target schema by name. For example, after setting the catalog and engine properties above, add the following settings.
 
 ```properties
 sql=SELECT account_id, SUM(amount) AS total FROM polaris.sales.events GROUP BY account_id
 icebergOutput=polaris.sales.daily_totals
-checkpointRoot=s3a://ha-store/sales-checkpoints
 icebergTagRetentionSeconds=86400
-shuffleStorage=archive
+celebornRetentionSeconds=1800
 ```
 
 [IcebergAppend](../src/main/scala/org/apache/spark/sql/ha/IcebergAppend.scala) pins the destination UUID, binds the checked table to Spark's by-name append and stages with a run-specific write-audit-publish (WAP) identifier. No main-branch rows are visible at this point. If the driver dies, a replacement can adopt an existing stage before reading the original inputs.

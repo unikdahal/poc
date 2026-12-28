@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -29,13 +30,22 @@ SHUFFLE_SERVICES = []
 
 
 def port():
-    while True:
+    # A closed bind(0) probe can be recycled by a JVM's ephemeral RPC listener
+    # or outbound socket before Jetty starts. Keep named lab ports outside the
+    # automatic range and unique across the reference and retained stacks.
+    kernel = Path("/proc/sys/net/ipv4/ip_local_port_range")
+    low, high = map(int, kernel.read_text().split()) if kernel.exists() else (32768, 65535)
+    candidates = [p for p in range(10240, 65536) if not low <= p <= high and p not in PORTS]
+    secrets.SystemRandom().shuffle(candidates)
+    for value in candidates:
         with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            value = sock.getsockname()[1]
-            if value not in PORTS:
-                PORTS.add(value)
-                return value
+            try:
+                sock.bind(("127.0.0.1", value))
+            except OSError:
+                continue
+            PORTS.add(value)
+            return value
+    raise RuntimeError("No available loopback test port outside the ephemeral range")
 
 
 def start(name, cmd, *, env=None):

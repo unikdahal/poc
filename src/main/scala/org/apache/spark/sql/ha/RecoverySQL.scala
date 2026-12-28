@@ -57,15 +57,15 @@ object RecoverySQL {
       prepareInputs: LogicalPlan => Unit = _ => (), writer: Boolean = false, usesRdd: Boolean = false)
       (consume: DataFrame => A): A = spark.withActive {
     val policy = RecoveryPolicy(options)
+    // Start the authenticated handshake before resolving the session and
+    // parsing the SQL. Optional first attempts stay lazy for cheap reads.
+    if (required || owner.term > 1) shuffle.prepare()
     val (data, replay) = RecoveryMetrics.timed("planning") {
       Replay.checkText(query)
       val semantics = Replay.settings(spark)
       val parser = spark.sessionState.sqlParser
       parser.parsePlan(query)
       val parsed = CTESubstitution(parser.parseQuery(query))
-      // Overlap authenticated setup with analysis only for explicit protection
-      // or a replacement. Optional first attempts stay lazy for cheap reads.
-      if (required || owner.term > 1) shuffle.prepare()
       prepareInputs(parsed)
       Replay.checkParsed(parsed, spark, inputs)
       val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)

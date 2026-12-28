@@ -94,6 +94,9 @@ try:
         if mode not in ("stock", "stock-tuned", "reference-tuned", "ordinary"):
             assert "format=comet-ipc" in log
         if mode == "paired":
+            for line in log.splitlines():
+                if line.startswith("EXECUTED_PLAN "):
+                    print(line, flush=True)
             count = args.warmups + args.repeats
             results = [line.split()[1:] for line in log.splitlines() if line.startswith("PAIR ")]
             expected = ["off", "retained", "retained", "off"] * ((count + 1) // 2)

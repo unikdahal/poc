@@ -323,7 +323,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       Future {
         val old = sc.getLocalProperties
         sc.setLocalProperties(props)
-        try session.withActive(materialize(key, layout, child, counters))
+        try session.withActive {
+          RecoveryMetrics.timed("materialize")(materialize(key, layout, child, counters))
+        }
         finally sc.setLocalProperties(old)
       }(Recovery.pool)
     })

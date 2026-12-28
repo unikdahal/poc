@@ -11,6 +11,12 @@ class QueryTest {
     val key = "spark.celeborn.client.push.limit.inFlight.sleepInterval"
     val settings = new org.apache.spark.SparkConf(false).setMaster("local[2]")
     assertEquals(1L, Batch.clientSettings(settings).clientPushLimitInFlightSleepDeltaMs)
+    val dispatcher = "spark.celeborn.rpc.dispatcher.threads"
+    val threads = Batch.clientSettings(settings).rpcDispatcherNumThreads(64)
+    assertTrue(threads >= 3 && threads <= 8)
+    assertFalse(settings.contains(dispatcher))
+    assertEquals(12, Batch.clientSettings(settings.clone().set(dispatcher, "12"))
+      .rpcDispatcherNumThreads(64))
     assertFalse(settings.contains(key))
     assertEquals(9L, Batch.clientSettings(settings.set(key, "9ms")).clientPushLimitInFlightSleepDeltaMs)
     assertThrows(classOf[IllegalArgumentException], () => Batch.clientSettings(settings.set(key, "0ms")))

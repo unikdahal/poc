@@ -53,7 +53,11 @@ object OverheadBenchmark {
     val cpu = java.lang.management.ManagementFactory.getOperatingSystemMXBean
       .asInstanceOf[com.sun.management.OperatingSystemMXBean]
     val protectedSession = if (paired) spark.newSession() else spark
+    val threadStats = java.lang.management.ManagementFactory.getThreadMXBean
+    val explained = scala.collection.mutable.Set.empty[Boolean]
     def measured(restore: Boolean = false, control: Boolean = stock): Unit = {
+      val threadsBefore = threadStats.getTotalStartedThreadCount
+      var observed: org.apache.spark.sql.DataFrame = null
       val before = RecoveryMetrics.nanos
       val calls = RecoveryMetrics.journalCalls.sum()
       val produced = RecoveryMetrics.producedMaps.sum()
@@ -65,6 +69,7 @@ object OverheadBenchmark {
       val result = if (control) {
         val df = RecoveryMetrics.timed("planning")(spark.sql(sql))
         val out = RecoveryMetrics.timed("collect")(df.collect())
+        observed = df
         val tree = df.queryExecution.executedPlan.treeString
         require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
         require(!tree.contains("ProtectedExchange") && RecoveryMetrics.journalCalls.sum() == calls &&
@@ -81,6 +86,7 @@ object OverheadBenchmark {
               RecoverySQL.execute(protectedSession, sql, "result", Set("bench"), remote, db, owner,
                 Map("shuffleStorage" -> "celeborn"), required = true) { frame =>
                 val out = RecoveryMetrics.timed("collect")(frame.collect())
+                observed = frame
                 if (publish) RecoveryMetrics.timed("publish") {
                   db.publish(owner, "summary", Codec.digest(out.map(_.toString).sorted), last = true)
                 }
@@ -109,7 +115,15 @@ object OverheadBenchmark {
       val cpuMillis = (cpu.getProcessCpuTime - cpuStart) / 1e6
       if (!restore) {
         val phases = RecoveryMetrics.nanos.map { case (k, v) => k -> ((v - before(k)) / 1e6) }
-        println("PHASES " + Codec.encode(phases + ("transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
+        println("PHASES " + Codec.encode(phases ++ Map(
+          "threads_started" -> (threadStats.getTotalStartedThreadCount - threadsBefore).toDouble,
+          "transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
+        if (paired && explained.add(control)) {
+          val label = if (control) "off" else "retained"
+          val plan = observed.queryExecution.executedPlan.treeString.split("\n")
+            .takeWhile(!_.contains("== Initial Plan ==")).map(_.take(180)).mkString(" | ")
+          println(s"EXECUTED_PLAN $label $plan")
+        }
         if (!control) {
           require(RecoveryMetrics.producedMaps.sum() > produced, "Fresh query did not produce protected maps")
         }

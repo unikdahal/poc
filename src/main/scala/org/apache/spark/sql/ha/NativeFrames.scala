@@ -134,7 +134,9 @@ private[ha] object NativeFrames {
             key = remote.key.cipher(seal.producer, id)
             previous = seal
           }
-          val source = CelebornIO.stream(remote, client, seal, reducer, ctx, CelebornIO.noMetrics)
+          val source = RecoveryMetrics.timed("reader_open") {
+            CelebornIO.stream(remote, client, seal, reducer, ctx, CelebornIO.noMetrics)
+          }
           frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer,
             Some(seal.winners))
         }

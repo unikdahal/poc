@@ -152,6 +152,15 @@ private[ha] object Batch {
     val ce = SparkUtils.fromSparkConf(conf)
     val interval = "celeborn.client.push.limit.inFlight.sleepInterval"
     if (!ce.contains(interval)) ce.set(interval, "1ms")
+    // Each retained query has a private manager, service RPC environment and
+    // per-executor client. The fork starts at least 16 dispatch loops per
+    // environment by default. Leave room for endpoint verification plus two
+    // or more request handlers, preserving explicit site and role overrides.
+    val dispatch = "celeborn.rpc.dispatcher.threads"
+    if (!ce.contains(dispatch) && !ce.contains("celeborn.rpc.dispatcher.numThreads")) {
+      val cores = Runtime.getRuntime.availableProcessors()
+      ce.set(dispatch, math.min(8, math.max(3, cores)).toString)
+    }
     require(ce.clientPushLimitInFlightSleepDeltaMs > 0 &&
       ce.clientPushLimitInFlightSleepDeltaMs <= ce.clientPushLimitInFlightTimeoutMs,
       "Invalid Celeborn push polling interval")
@@ -251,13 +260,13 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
         require(authority.fingerprint != key.fingerprint, "Use separate authority and payload keys")
         key.wrap(app, RetainedApplication.password(app))
       } else ""
-      val lm = new LifecycleManager(app, settings)
+      val lm = RecoveryMetrics.timed("manager_init")(new LifecycleManager(app, settings))
       try {
         val user = lm.getUserIdentifier
         val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped)
         if (secure) {
           Endpoint.install(current._2, lm.newRetainedDriverClient())
-          try lm.acquireRetention() catch {
+          try RecoveryMetrics.timed("initial_ack")(lm.acquireRetention()) catch {
             case t: Throwable => RunStore.preserve(t)(Endpoint.release(current._2)); throw t
           }
           println(s"HA RETAINED app=$app authenticated=true")

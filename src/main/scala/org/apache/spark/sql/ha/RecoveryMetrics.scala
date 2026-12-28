@@ -8,7 +8,7 @@ private[ha] object RecoveryMetrics {
   // Process totals. Nested measurements overlap and must not be added.
   private val timings = Vector("planning", "startup", "manager", "register", "producer", "commit",
     "seal", "collect", "teardown", "physical", "publish", "fingerprint",
-    "manifest", "admission").map(_ -> new LongAdder).toMap
+    "manifest", "admission", "materialize", "manager_init", "initial_ack", "reader_open").map(_ -> new LongAdder).toMap
   def timed[A](phase: String)(body: => A): A = {
     val clock = timings(phase)
     val start = System.nanoTime()

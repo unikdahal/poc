@@ -28,26 +28,29 @@ The query aggregates one million Parquet rows into 4,096 keys from eight files. 
 | [02009b2](https://github.com/unikdahal/poc/actions/runs/52336994153/job/161873364234) | 113.55 → 125.10 | +10.17% | +8.96% | +12.90% | +11.82% | No |
 | [3cabf8f](https://github.com/unikdahal/poc/actions/runs/52337778990/job/161873717600) | 130.77 → 134.06 | +2.52% | +5.48% | +10.04% | −7.31% | No |
 | [e524034](https://github.com/unikdahal/poc/actions/runs/52338755961/job/161876526310) | 96.23 → 104.12 | +8.20% | +8.92% | +12.21% | +55.36% | No |
+| [8e5afdb](https://github.com/unikdahal/poc/actions/runs/52340061255/job/161881011770) | 113.15 → 122.59 | +8.34% | +5.75% | −0.20% | +1.85% | Yes |
 
 A passing benchmark row only describes the latency measurements. At `553fb88` and `c9f5217` the original scan remained visible on recovery. [Pruning recovered producers](https://github.com/unikdahal/poc/actions/runs/52336461946/job/161868689676) removed it, but the [nullable aggregate test](https://github.com/unikdahal/poc/actions/runs/52336461946/job/161868693073) then caught a fallback to Spark for a recovered COUNT. The serializer needs a schema-only child operator even for an aggregate description. From `decb3c5` each release benchmark retry also checks the final native operator and rejects file scans. Earlier retry timings cannot establish native merge performance.
 
 The runner uses two local Spark cores, five warmups and 40 timed trials per mode. Each fresh retained query gets a new identity, six journal transactions, a new authenticated producer and one seal. The harness checks every key, sum and count. Timing includes admission, source inventory, planning, computation, seal publication, output digest, result publication and shutdown. It excludes engine startup, client transport, remote catalogs, S3 and Arrow delivery. With 40 trials the nearest-rank p99 and p99.9 both equal the sample maximum. Lower observed tails on one runner do not predict a production improvement.
 
+At `8e5afdb` the shared engine showed a 9.44 ms median difference. Median process CPU was 295 ms with HA off and 305 ms with HA enabled. The protected path reported a median of one early registration, six journal transactions and 32 new threads per operation. The registration timer was 14.17 ms and overlapped other work. The original and updated unprotected stacks have different RPC and acknowledgement costs.
+
 ### Independent JVMs
 
-The first job at `839cf14` also launches separate JVMs for each configuration. Startup is outside the timer but each process warms its own compiler and services. Retained execution exceeded the optimized control by 16.44% at the median and 10.72% at the mean. The independent repeat measured a 15.75% median premium in separate processes (164.08 ms to 189.93 ms). The old stack includes unrelated RPC and polling costs. A release passing its original-stack limit can still miss the shared-engine target.
+The [same job](https://github.com/unikdahal/poc/actions/runs/52340061255/job/161881011770) also ran each configuration in a separate JVM. Startup is outside the timer but each process warms its own compiler and services. Retention added **9.60% median, 10.14% mean, 18.79% p95 and 11.59% maximum** versus the optimized unprotected stack in this comparison. Only the median met 10%. Qualify both modes if engines are frequently replaced.
 
 | Stack | Median ms | Mean ms | p95 ms | Maximum ms | Serial queries/s | Median process CPU ms | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Original Celeborn `3a696bb4` | 335.43 | 341.53 | 435.88 | 476.16 | 2.93 | 325 | 771 |
-| Original with 1 ms polling | 244.41 | 250.37 | 291.99 | 332.52 | 3.99 | 330 | 723 |
-| Optimized fork, extension absent | 139.65 | 150.70 | 205.67 | 271.08 | 6.64 | 350 | 751 |
-| Optimized fork, extension installed and idle | 133.83 | 137.54 | 192.73 | 196.22 | 7.27 | 350 | 804 |
-| Optimized fork, retained | 162.60 | 166.85 | 224.31 | 247.52 | 5.99 | 390 | 1,001 |
+| Original Celeborn `3a696bb4` | 338.26 | 340.32 | 463.78 | 490.85 | 2.94 | 345 | 764 |
+| Original with 1 ms polling | 251.11 | 253.73 | 293.34 | 312.92 | 3.94 | 365 | 719 |
+| Optimized fork, extension absent | 132.20 | 139.88 | 186.50 | 206.88 | 7.15 | 345 | 728 |
+| Optimized fork, extension installed and idle | 136.68 | 139.70 | 184.92 | 199.24 | 7.16 | 345 | 729 |
+| Optimized fork, retained | 144.89 | 154.07 | 221.53 | 230.85 | 6.49 | 370 | 918 |
 
 ### What a retry saved
 
-Five pre-publication interruptions reused **40 of 40 maps**. Median warm retry time was 88.95 ms, about 51 ms less than starting over on the independent optimized control. The fresh premium on that comparison was about 23 ms per query. Those two medians alone imply roughly 45 warm retries per 100 requests just to offset the extra latency. This excludes failure detection, scheduling and cold startup. Short requests are unlikely to justify protection on that basis. The protected process retained 13,526,250 logical bytes over 50 generations, including warmups and interrupted setups. Measure replication, orphaned files, storage duration and the actual incident rate before estimating dollar savings.
+Five interruptions before publication at `8e5afdb` reused **40 of 40 maps**, with the final merge in Comet and no file scan. Median warm retry time was 67.81 ms, about 64.38 ms less than recomputing on the independent optimized control. The fresh premium on that comparison was 12.69 ms per query. Those medians put the latency break-even around 20 warm retries per 100 fresh queries. This excludes failure detection, scheduling and cold startup. Short requests are unlikely to justify protection on that basis. The protected process retained 13,526,250 logical bytes over 50 generations, including warmups and interrupted setups. Measure replication, orphaned files, storage duration and the actual incident rate before estimating dollar savings.
 
 The [release benchmark](architecture.md#normal-path-measurement) now requires `--max-paired-overhead-percent 10`. This checks unrounded median, mean, p95 and maximum overhead independently of the original-stack comparison. The job prints `PAIRED_BUDGET` even without enforcement. Rerun with representative data sizes, cardinalities, concurrent tenants and separate executor hosts before rollout.
 

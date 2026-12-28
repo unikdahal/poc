@@ -1,7 +1,7 @@
 package org.apache.spark.sql.ha
 
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 
 import org.apache.spark.{MapOutputStatistics, MapOutputTrackerMaster, Partition, RangePartitioner, SparkContext, SparkEnv, TaskContext}
@@ -358,6 +358,24 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   def submit(key: String, layout: Partitioning, child: SparkPlan,
       counters: Map[String, SQLMetric]): Future[Vector[Seal]] = {
     require(admitted, "Cannot start a protected exchange before plan admission")
+    // The single terminal reader immediately awaits this exact producer.
+    // Publish its promise before running, then release the map lock. Running
+    // inside computeIfAbsent would hold a hash bucket across Spark and JDBC.
+    // The caller already has the correct session, SQL ID and job group.
+    if (early.exists(_.key == key)) {
+      val completion = Promise[Vector[Seal]]()
+      val current = jobs.putIfAbsent(key, completion.future)
+      if (current != null) return current
+      try {
+        val groups = RecoveryMetrics.timed("materialize")(materialize(key, layout, child, counters))
+        completion.success(groups)
+        return completion.future
+      } catch {
+        case t: Throwable =>
+          completion.tryFailure(t)
+          throw t
+      }
+    }
     jobs.computeIfAbsent(key, _ => {
       val session = SparkSession.active
       val sc = session.sparkContext

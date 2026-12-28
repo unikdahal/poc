@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 : "${JAVA_HOME:?Set JAVA_HOME to JDK 17}"
 : "${CELEBORN_HOME:?Set CELEBORN_HOME to the build-forks dist directory}"
 : "${PG_BIN:?Set PG_BIN to the directory containing initdb and postgres}"
-[[ $(cat "$CELEBORN_HOME/REVISION") == 0121f4e0503a75ebd017a8eec96734807c4d2fc2 ]]
+[[ $(cat "$CELEBORN_HOME/REVISION") == db1aa881f8d5a68eed9c6507634d392e6d645660 ]]
 bin/ci-maven clean package
 bin/distribution
 release=$(mktemp -d "$PWD/target/installed.XXXXXXXX")

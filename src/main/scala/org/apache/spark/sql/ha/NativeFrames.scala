@@ -5,7 +5,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.control.NonFatal
 
-import org.apache.comet.{CometShuffleReadFailureHandler, Native}
+import org.apache.comet.{CometShuffleBlockIterator, CometShuffleReadFailureHandler, Native}
 import org.apache.comet.shuffle.{CelebornMapOutputPusher, NativeShuffleFrames}
 import org.apache.comet.vector.NativeUtil
 import org.apache.spark.{Partition, SparkContext, TaskContext}
@@ -144,6 +144,37 @@ private[ha] object NativeFrames {
       true
     }
 
+    /** Each authenticated frame contains exactly one block. Supply its body
+      * to ShuffleScan in one copy without reparsing it via readFully and an
+      * intermediate thread-local byte array. The buffer can be reused only
+      * after native code requests the next block. */
+    def direct(fields: Int): CometShuffleBlockIterator = new CometShuffleBlockIterator(this) {
+      private var data = super.getBuffer()
+      private var length = 0
+      override def getBuffer(): ByteBuffer = data
+      override def getCurrentBlockLength(): Int = length
+      override def hasNext(): Int = Blocks.this.synchronized {
+        try {
+          if (Blocks.this.closed || !availableBlock()) {
+            close()
+            -1
+          } else {
+            // Frames.nextBlock has already checked the little-endian length.
+            require(block.getLong(8) == fields.toLong, "Unexpected IPC column count")
+            block.position(16)
+            length = block.remaining()
+            if (length > data.capacity()) data = ByteBuffer.allocateDirect(length)
+            data.clear()
+            data.put(block)
+            data.flip()
+            length
+          }
+        } catch {
+          case NonFatal(e) => onShuffleReadFailure(e); throw e
+        }
+      }
+    }
+
     override def read(): Int = {
       val b = new Array[Byte](1)
       if (read(b, 0, 1) < 0) -1 else b(0) & 255
@@ -191,7 +222,7 @@ private[ha] object NativeFrames {
         .filter { case (seal, r) => seal.totals(r).bytes > 0 }
       val stream = new Blocks(remote, pieces, ctx)
       reducer match {
-        case Some(op) => return op.read(stream, ctx, partitionCount, split.index)
+        case Some(op) => return op.read(stream.direct(op.inputFields), ctx, partitionCount, split.index)
         case None =>
       }
       val util = new NativeUtil()

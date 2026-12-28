@@ -18,7 +18,7 @@ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partition
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.comet.CometExecPartition
 import org.apache.spark.sql.comet.execution.shuffle.{RecoveryBridge, RecoveryReducer}
-import org.apache.spark.sql.comet.CometColumnarToRowExec
+import org.apache.spark.sql.comet.{CometColumnarToRowExec, CometNativeColumnarToRowExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.sql.execution._
@@ -454,7 +454,12 @@ private[ha] final class FinalizeRetained(session: SparkSession) extends Rule[Spa
 
   override def apply(plan: SparkPlan): SparkPlan = plan match {
     case agg: HashAggregateExec => agg.child match {
-      case ColumnarToRowExec(read) if QueryScopes.current(session).exists(p => retained(read, p._1)) =>
+      // Comet replaces Spark's transition when the native partial is visible
+      // below the read. A coalesced AQE stage can hide that same producer.
+      case c: ColumnarToRowTransition if (c.isInstanceOf[ColumnarToRowExec] ||
+          c.isInstanceOf[CometColumnarToRowExec] || c.isInstanceOf[CometNativeColumnarToRowExec]) &&
+          QueryScopes.current(session).exists(p => retained(c.child, p._1)) =>
+        val read = c.child
         val native = agg.copy(child = read)
         RecoveryReducer.plan(native).map { op =>
           val result = RetainedFinalAggregate(read, agg.output, agg.outputPartitioning, op)

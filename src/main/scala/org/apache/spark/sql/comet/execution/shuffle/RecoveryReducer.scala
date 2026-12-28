@@ -1,7 +1,5 @@
 package org.apache.spark.sql.comet.execution.shuffle
 
-import java.io.InputStream
-
 import org.apache.comet.{CometConf, CometExecIterator, CometShuffleBlockIterator}
 import org.apache.comet.serde.{Compatible, OperatorOuterClass, QueryPlanSerde}
 import org.apache.spark.TaskContext
@@ -52,18 +50,19 @@ private[sql] object RecoveryReducer {
     // pruned or Spark-produced child must pass its stricter mixed-mode test.
     CometHashAggregateExec.convert(agg, builder, input).map { op =>
       val metrics = CometHashAggregateExec.createExec(op, agg).metrics
-      new RecoveryReducer(op.toByteArray, agg.output.map(_.dataType), metrics, CapturedSQLConf.capture())
+      new RecoveryReducer(op.toByteArray, agg.child.output.size, agg.output.map(_.dataType),
+        metrics, CapturedSQLConf.capture())
     }
   }
 }
 
-private[sql] final class RecoveryReducer(plan: Array[Byte], types: Seq[DataType],
+private[sql] final class RecoveryReducer(plan: Array[Byte], val inputFields: Int, types: Seq[DataType],
     val metrics: Map[String, SQLMetric], sqlConf: CapturedSQLConf) extends Serializable {
-  def read(stream: InputStream, ctx: TaskContext, count: Int, index: Int): Iterator[ColumnarBatch] =
+  def read(blocks: CometShuffleBlockIterator, ctx: TaskContext, count: Int, index: Int):
+      Iterator[ColumnarBatch] =
     sqlConf.withConf {
       val node = CometMetricNode(metrics, Seq(CometMetricNode(Map.empty[String, SQLMetric])))
       node.reportSpillMetrics(ctx)
-      val blocks = new CometShuffleBlockIterator(stream)
       // Comet closes its iterator at EOF or task completion. Keep a backstop
       // for errors before the native plan registers its own completion listener.
       ctx.addTaskCompletionListener[Unit](_ => blocks.close())

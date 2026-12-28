@@ -36,8 +36,9 @@ private[ha] object NativeFrames {
       reducers: Int, ctx: TaskContext) extends CelebornMapOutputPusher {
     // Initialize on the Spark thread. Attached Comet workers have no TaskContext.
     private val loader = Thread.currentThread().getContextClassLoader
-    private val client = remote.taskClient(ctx)
-    private val crypto = remote.key.cipher(remote.app, id)
+    private val binding = remote.task(ctx)
+    private val client = binding.client
+    private val crypto = binding.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
     private val totals = Array.fill(reducers)(Proof())
@@ -110,7 +111,7 @@ private[ha] object NativeFrames {
     * A short-circuit consumer still verifies the opened reducer at task completion. */
   private final class Blocks(remote: Endpoint, pieces: Iterator[(Seal, Int)], ctx: TaskContext)
       extends InputStream with CometShuffleReadFailureHandler {
-    private lazy val client = remote.taskClient(ctx)
+    private lazy val binding = remote.task(ctx)
     private var frames: CelebornIO.Frames = _
     private var block = ByteBuffer.allocate(0)
     private var id = 0
@@ -131,11 +132,11 @@ private[ha] object NativeFrames {
           val (seal, reducer) = pieces.next()
           id = seal.shuffle
           if (previous ne seal) {
-            key = remote.key.cipher(seal.producer, id)
+            key = binding.cipher(seal.producer, id)
             previous = seal
           }
           val source = RecoveryMetrics.timed("reader_open") {
-            CelebornIO.stream(remote, client, seal, reducer, ctx, CelebornIO.noMetrics)
+            CelebornIO.stream(remote, binding.client, seal, reducer, ctx, CelebornIO.noMetrics)
           }
           frames = new CelebornIO.Frames(source, Block, seal.totals(reducer), Some(key), reducer,
             Some(seal.winners))

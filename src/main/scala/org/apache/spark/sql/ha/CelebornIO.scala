@@ -22,8 +22,12 @@ import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partition
 case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef,
     wrapped: String = "") {
   override def toString: String = s"Endpoint($app,$host,$port)"
-  def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get())
-  def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx)
+  def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get()).client
+  def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx).client
+  private[ha] def task(ctx: TaskContext): Endpoint.TaskBinding = {
+    require(ctx != null, "Missing shuffle task")
+    Endpoint.acquire(this, ctx)
+  }
 }
 
 /** The fork caches clients by application id in each JVM. A long-lived engine
@@ -31,7 +35,14 @@ case class Endpoint(app: String, host: String, port: Int, tenant: String, user: 
   * reads from native callback threads where TaskContext.get() is unavailable. */
 object Endpoint {
   import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
+  // A deserialized task has a new KeyRef. Use the reference already verified
+  // by this endpoint's wrap/unwrap, after matching the entire endpoint. Only
+  // immutable key material is shared. Every task has its own cipher and MAC.
+  private[ha] final class TaskBinding(val client: ShuffleClient, key: KeyRef) {
+    def cipher(producer: String, shuffle: Int): FrameCipher = key.cipher(producer, shuffle)
+  }
   private class Entry(val endpoint: Endpoint, val client: ShuffleClient, val driver: Boolean) {
+    val binding = new TaskBinding(client, endpoint.key)
     val tasks = scala.collection.mutable.Set.empty[Long]
     var lastUse = System.nanoTime()
     var closing = false
@@ -65,7 +76,7 @@ object Endpoint {
     }
   }
 
-  private def acquire(ep: Endpoint, ctx: TaskContext): ShuffleClient = {
+  private def acquire(ep: Endpoint, ctx: TaskContext): TaskBinding = {
     require(ep.port > 0 && ep.host.nonEmpty, "No live Celeborn manager")
     val entry = clients.compute(ep.app, (_, old) => {
       if (old != null && old.endpoint != ep) {
@@ -109,7 +120,7 @@ object Endpoint {
       }
       current
     })
-    entry.client
+    entry.binding
   }
 
   private[ha] def release(ep: Endpoint): Unit = {
@@ -227,7 +238,8 @@ object CelebornIO {
   def write(endpoint: Endpoint, shuffle: Int, first: Int, maps: Int,
       layout: Partitioning, attrs: Seq[Attribute], context: TaskContext,
       rows: Iterator[InternalRow], bounds: Option[org.apache.spark.Partitioner] = None): Receipt = {
-    val client = endpoint.client
+    val binding = endpoint.task(context)
+    val client = binding.client
     val map = context.partitionId() - first
     val attempt = Math.toIntExact(context.taskAttemptId())
     val reducers = layout.numPartitions
@@ -250,7 +262,7 @@ object CelebornIO {
     require(budget >= TargetFrame && budget <= 1024L * 1024 * 1024)
     var buffered = 0L
     val threshold = TargetFrame
-    val crypto = endpoint.key.cipher(endpoint.app, shuffle)
+    val crypto = binding.cipher(endpoint.app, shuffle)
     val totals = Array.fill(reducers)(Proof())
     var sequence = 0
     def flush(reducer: Int): Unit = {
@@ -345,7 +357,7 @@ object CelebornIO {
 
   // Keep a single completion callback per task, even for large coalesced reads.
   final class Reader(endpoint: Endpoint, fields: Int, context: TaskContext) {
-    private lazy val client = endpoint.client
+    private lazy val binding = endpoint.task(context)
     private val stats = context.taskMetrics().createTempShuffleReadMetrics()
     private val metrics = new MetricsCallback {
       override def incBytesRead(bytes: Long): Unit = stats.incRemoteBytesRead(bytes)
@@ -373,9 +385,9 @@ object CelebornIO {
       val target = seal.totals(reducer)
       if (target == Proof()) return Iterator.empty
       shuffle = seal.shuffle
-      val crypto = endpoint.key.cipher(seal.producer, shuffle)
+      val crypto = binding.cipher(seal.producer, shuffle)
       checked {
-        val input = stream(endpoint, client, seal, reducer, context, metrics)
+        val input = stream(endpoint, binding.client, seal, reducer, context, metrics)
         val frames = new Frames(input, fields, target, Some(crypto), reducer, Some(seal.winners))
         active = Some(frames)
         new Iterator[InternalRow] {

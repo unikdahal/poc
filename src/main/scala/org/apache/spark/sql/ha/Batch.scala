@@ -145,9 +145,8 @@ private[ha] final class Batch(config: String, val id: String) {
 }
 
 private[ha] object Batch {
-  // mapperEnd polls until all pushes are acknowledged. On fast workers the
-  // upstream 50 ms poll can exceed the entire map's compute time. Preserve
-  // site overrides (including the legacy key), limits and acknowledgement rules.
+  // Mapper end wakes on the last push acknowledgement. Keep a bounded poll
+  // for errors without callbacks and for backpressure while pushing.
   def clientSettings(conf: SparkConf): org.apache.celeborn.common.CelebornConf = {
     val ce = SparkUtils.fromSparkConf(conf)
     val interval = "celeborn.client.push.limit.inFlight.sleepInterval"
@@ -156,10 +155,17 @@ private[ha] object Batch {
     // per-executor client. The fork starts at least 16 dispatch loops per
     // environment by default. Leave room for endpoint verification plus two
     // or more request handlers, preserving explicit site and role overrides.
+    val cores = Runtime.getRuntime.availableProcessors()
     val dispatch = "celeborn.rpc.dispatcher.threads"
     if (!ce.contains(dispatch) && !ce.contains("celeborn.rpc.dispatcher.numThreads")) {
-      val cores = Runtime.getRuntime.availableProcessors()
       ce.set(dispatch, math.min(8, math.max(3, cores)).toString)
+    }
+    // Netty starts even unused event loops on shutdown. Private clients
+    // should not each create eight data loops on a two-core executor or
+    // a full host's worth of control loops on a shared driver.
+    val loops = math.min(8, math.max(2, cores)).toString
+    Seq("celeborn.data.io.threads", "celeborn.rpc.io.threads").foreach { setting =>
+      if (!ce.contains(setting)) ce.set(setting, loops)
     }
     require(ce.clientPushLimitInFlightSleepDeltaMs > 0 &&
       ce.clientPushLimitInFlightSleepDeltaMs <= ce.clientPushLimitInFlightTimeoutMs,

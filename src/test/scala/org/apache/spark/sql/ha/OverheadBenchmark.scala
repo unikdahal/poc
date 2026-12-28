@@ -172,7 +172,8 @@ object OverheadBenchmark {
                 val plan = data.queryExecution.executedPlan.treeString.split("\n")
                   .takeWhile(!_.contains("== Initial Plan ==")).mkString(" ")
                 require(plan.contains("SingleReducerExchange") == size, plan)
-                if (attempt == 1) require(plan.contains("RetainedFinalAggregate") == direct, plan)
+                if (attempt == 1 || size) require(plan.contains("RetainedFinalAggregate") == direct, plan)
+                require(!plan.contains("!RetainedFinalAggregate"), plan)
               }
               if (attempt == 1) db.retry(owner)
               else db.publish(owner, "summary", "verified", last = true)

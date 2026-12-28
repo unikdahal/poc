@@ -58,6 +58,8 @@ private[sql] object RecoveryReducer {
 
 private[sql] final class RecoveryReducer(plan: Array[Byte], val inputFields: Int, types: Seq[DataType],
     val metrics: Map[String, SQLMetric], sqlConf: CapturedSQLConf) extends Serializable {
+  override def toString: String = "CometShuffleScan"
+
   def read(blocks: CometShuffleBlockIterator, ctx: TaskContext, count: Int, index: Int):
       Iterator[ColumnarBatch] =
     sqlConf.withConf {

@@ -43,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/f39003c8d07c6837cf92ba6d51a382a0db95fd51",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/dfbc3b76e711a05be73a25a34c320bb9cc4361b9",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq

@@ -14,12 +14,12 @@ groups:
         annotations:
           summary: Repeated HA lease retries on {{ $labels.instance }}
           description: Inspect the writer route and promotion state. Verify acknowledged WAL before proceeding with failover.
-      - alert: SparkHACheckpointFailure
-        expr: increase(spark_ha_archive_failures_total[10m]) > 0
+      - alert: SparkHARetainedReadFailure
+        expr: increase(spark_ha_retained_read_failures_total[10m]) > 0
         labels: {severity: warning}
         annotations:
-          summary: An archive job failed
-          description: Inspect the producer, S3 throttling and failed frame verification. Keep the original generation until reconciliation.
+          summary: A retained shuffle read failed
+          description: Check the producer timeout, worker replicas and frame verification. Investigate a quarantine before authorizing selective replay.
       - alert: SparkHAResultCleanupFailure
         expr: increase(spark_ha_result_cleanup_failures_total[30m]) > 0
         labels: {severity: warning}

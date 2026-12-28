@@ -144,6 +144,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     val failurePattern = "HA_LIVE_READ_FAILED"
     (failurePattern + """\[(\d+)\]""").r.findAllMatchIn(messages)
       .flatMap(m => used.get(m.group(1).toInt)).take(1).foreach { saved =>
+      RecoveryMetrics.retainedReadFailures.increment()
       if (store.invalidate(owner, saved.key, saved.digest, strict)) {
         println(s"HA INVALIDATE ${saved.key} shuffle=${saved.seal.shuffle}")
       }
@@ -283,7 +284,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
           RecoveryMetrics.timed("seal") {
             store.seal(owner, item, data, count, 0L)
           }
-          println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count bytes=${seal.totals.iterator.map(_.bytes).sum} producer=${seal.producer}")
+          val logicalBytes = seal.totals.iterator.map(_.bytes).sum
+          RecoveryMetrics.retainedLogicalBytes.add(logicalBytes)
+          println(s"HA SEALED key=$key shuffle=$id first=$first maps=$count bytes=$logicalBytes producer=${seal.producer}")
           SavedRange(item, seal, Digest(data))
       }
       used.put(saved.seal.shuffle, saved)

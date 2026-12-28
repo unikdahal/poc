@@ -21,6 +21,8 @@ private[ha] object RecoveryMetrics {
   val journalNanos = new LongAdder
   val jdbcFailures = new LongAdder
   val fenced = new LongAdder
+  val retainedLogicalBytes = new LongAdder
+  val retainedReadFailures = new LongAdder
   val restoredMaps = new LongAdder
   val producedMaps = new LongAdder
   val resultBytes = new LongAdder
@@ -52,6 +54,8 @@ private[ha] object RecoveryMetrics {
        |spark_ha_journal_seconds_total ${journalNanos.sum() / 1e9}
        |spark_ha_jdbc_failures_total ${jdbcFailures.sum()}
        |spark_ha_fenced_total ${fenced.sum()}
+       |spark_ha_retained_logical_bytes_total ${retainedLogicalBytes.sum()}
+       |spark_ha_retained_read_failures_total ${retainedReadFailures.sum()}
        |spark_ha_engine_reused_maps_total ${restoredMaps.sum()}
        |spark_ha_engine_produced_maps_total ${producedMaps.sum()}
        |spark_ha_published_result_bytes_total ${resultBytes.sum()}

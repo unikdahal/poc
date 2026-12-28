@@ -15,14 +15,25 @@ import org.apache.spark.sql.vectorized.ColumnarBatch
   * A protected stage already has an elected set of authenticated IPC streams.
   * Supply those as the single ShuffleScan input to Comet's regular final aggregate. */
 private[sql] object RecoveryReducer {
+  private def scanFor(agg: HashAggregateExec): Option[OperatorOuterClass.Operator] = {
+    val fields = agg.child.output.map(a => QueryPlanSerde.serializeDataType(a.dataType))
+    if (fields.exists(_.isEmpty)) return None
+    val scan = OperatorOuterClass.ShuffleScan.newBuilder().setSource("RetainedShuffle")
+    fields.foreach(field => scan.addFields(field.get))
+    Some(OperatorOuterClass.Operator.newBuilder().setPlanId(agg.child.id).setShuffleScan(scan).build())
+  }
+
   /** Comet checks the partial that supplied the intermediate buffers when
     * serializing a native final COUNT. Re-derive just that operator from the
     * matched exchange, with a schema-only input. No producer runs on a hit. */
   def describe(agg: HashAggregateExec): Option[RecoveryPartial] = {
     if (agg.aggregateExpressions.isEmpty || !agg.aggregateExpressions.forall(_.mode == Partial) ||
         CometHashAggregateExec.getSupportLevel(agg) != Compatible()) return None
-    val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.id)
-    CometHashAggregateExec.convert(agg, builder).map { op =>
+    // Comet requires the child operator both in the builder and in the
+    // converter arguments. Only this metadata copy sees the raw input schema.
+    val input = scanFor(agg).getOrElse(return None)
+    val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.id).addChildren(input)
+    CometHashAggregateExec.convert(agg, builder, input).map { op =>
       new RecoveryPartial(CometHashAggregateExec.createExec(op, agg))
     }
   }
@@ -53,10 +64,7 @@ private[sql] object RecoveryReducer {
         } ||
         CometHashAggregateExec.getSupportLevel(agg) != Compatible()) return None
 
-    val scan = OperatorOuterClass.ShuffleScan.newBuilder().setSource("RetainedShuffle")
-    agg.child.output.foreach(a => scan.addFields(QueryPlanSerde.serializeDataType(a.dataType).get))
-    val input = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.child.id)
-      .setShuffleScan(scan).build()
+    val input = scanFor(agg).getOrElse(return None)
     val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.id).addChildren(input)
     // The only native plan input is the ShuffleScan above. The descriptor
     // is visible to the serializer's buffer checks, never to Spark execution.

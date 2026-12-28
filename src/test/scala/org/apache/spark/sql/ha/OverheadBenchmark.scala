@@ -136,7 +136,15 @@ object OverheadBenchmark {
         val n = (rows - 1 - k) / 4096 + 1
         require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
       }
-      if (restore) println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
+      if (restore) {
+        if (rows == 1000000L && repeats.toInt >= 20) {
+          val executed = observed.queryExecution.executedPlan.treeString.split("\n")
+            .takeWhile(!_.contains("== Initial Plan ==")).mkString(" ")
+          require(executed.contains("RetainedFinalAggregate") && executed.contains("RetainedInput") &&
+            !executed.contains("CometNativeScan") && !executed.contains("FileScan"), executed)
+        }
+        println(f"RETRY $mode $elapsed%.3f $setup%.3f $maps%d $reused%d")
+      }
       else if (paired) {
         val label = if (control) "off" else "retained"
         println(f"PAIR $label $elapsed%.3f $cpuMillis%.3f")

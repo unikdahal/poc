@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.LongAdder
   * operation, user, exception message, object path or database configuration. */
 private[ha] object RecoveryMetrics {
   // Process totals. Nested measurements overlap and must not be added.
-  private val timings = Vector("planning", "manager", "register", "producer", "commit",
+  private val timings = Vector("planning", "startup", "manager", "register", "producer", "commit",
     "seal", "collect", "teardown", "physical", "publish", "fingerprint",
     "manifest", "admission").map(_ -> new LongAdder).toMap
   def timed[A](phase: String)(body: => A): A = {

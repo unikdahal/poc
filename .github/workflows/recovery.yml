@@ -37,6 +37,7 @@ jobs:
           key: release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('bin/build-forks') }}
           # Reuse the exact original control stack, including optimized Comet.
           restore-keys: |
+            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-84de0de48d00343ec643a62cc510796c987671b4d2b96a5f6322e36cc616b326
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-6260c5f79e232cd88288b9cdc8d067433a528c8e0f31fee5636e3213f02f468d
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-84f6d90c7fdb29c977982a898b0441fb7d287733e390003b63ec640ac8ce6365
           path: fork-bundle
@@ -125,11 +126,12 @@ jobs:
           cd "$RUNNER_TEMP/celeborn"
           git merge-base --is-ancestor "$sha" HEAD
           git checkout --detach "$sha"
-          "$GITHUB_WORKSPACE/bin/ci-maven" -pl client -am -Pspark-3.5 \
+          "$GITHUB_WORKSPACE/bin/ci-maven" -pl client,worker -am -Pspark-3.5 \
             -Dscalastyle.skip=true -Dspotless.check.skip=true \
             -DwildcardSuites=org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
-            -Dtest=RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+            -Dtest=ChunkStreamManagerSuiteJ,RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
           grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt
+          grep -q 'testRetainedReaderOwnsChunks' worker/target/surefire-reports/TEST-*ChunkStreamManagerSuiteJ.xml
           grep 'RetainedApplicationSuite' common/target/surefire-reports/TestSuite.txt
           grep 'NettyRpcEnvSuite' common/target/surefire-reports/TestSuite.txt
   validate:

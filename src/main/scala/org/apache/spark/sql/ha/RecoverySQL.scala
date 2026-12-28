@@ -63,6 +63,9 @@ object RecoverySQL {
       val parser = spark.sessionState.sqlParser
       parser.parsePlan(query)
       val parsed = CTESubstitution(parser.parseQuery(query))
+      // Overlap authenticated setup with analysis only for explicit protection
+      // or a replacement. Optional first attempts stay lazy for cheap reads.
+      if (required || owner.term > 1) shuffle.prepare()
       prepareInputs(parsed)
       Replay.checkParsed(parsed, spark, inputs)
       val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)

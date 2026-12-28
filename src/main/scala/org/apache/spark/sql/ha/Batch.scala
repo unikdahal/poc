@@ -2,6 +2,7 @@ package org.apache.spark.sql.ha
 
 import java.nio.file.{Files, Paths}
 import java.util.Properties
+import java.util.concurrent.{Callable, ExecutionException, FutureTask, SynchronousQueue, ThreadPoolExecutor, TimeUnit}
 import scala.collection.JavaConverters._
 
 import org.apache.hadoop.fs.Path
@@ -42,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/da7886c20a9a0dc6fa13e6f17b4d5cc035291606",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/0121f4e0503a75ebd017a8eec96734807c4d2fc2",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -191,6 +192,14 @@ private[ha] object Batch {
   }
 }
 
+private[ha] object DriverShuffle {
+  // No queuing behind blocked master requests. On saturation the first caller
+  // that actually needs the endpoint initializes it synchronously.
+  private val starters = new ThreadPoolExecutor(0, 8, 30L, TimeUnit.SECONDS,
+    new SynchronousQueue[Runnable](), org.apache.spark.util.ThreadUtils.namedThreadFactory("ha-manager"),
+    new ThreadPoolExecutor.DiscardPolicy)
+}
+
 /** Each authenticated attempt owns a separate Celeborn writer. The master's
   * heartbeat renews earlier terms of this same run, even on an all-hit retry. */
 private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef) {
@@ -203,7 +212,34 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
   def admits(producer: String): Boolean =
     if (secure) RetainedApplication.canFetch(app, producer) else producer == run
 
-  def writer(): Endpoint = synchronized {
+  private val startup = new FutureTask[Endpoint](new Callable[Endpoint] {
+    override def call(): Endpoint = RecoveryMetrics.timed("startup")(open())
+  })
+
+  def prepare(): Unit = if (secure && !startup.isDone) {
+    val loader = Thread.currentThread().getContextClassLoader
+    DriverShuffle.starters.execute(new Runnable {
+      override def run(): Unit = {
+        val thread = Thread.currentThread()
+        val previous = thread.getContextClassLoader
+        try {
+          thread.setContextClassLoader(loader)
+          startup.run()
+        } finally thread.setContextClassLoader(previous)
+      }
+    })
+  }
+
+  def writer(): Endpoint = {
+    // FutureTask.run is atomic. An eager start and concurrent AQE producers
+    // always join the same manager, including on authentication failure.
+    startup.run()
+    val ep = try startup.get() catch { case e: ExecutionException => throw e.getCause }
+    synchronized { require(!closed, "Closed shuffle manager") }
+    ep
+  }
+
+  private def open(): Endpoint = synchronized {
     require(!closed, "Closed shuffle manager")
     manager.getOrElse {
       val wrapped = if (secure) {
@@ -213,11 +249,16 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
       } else ""
       val lm = new LifecycleManager(app, settings)
       try {
-        if (secure) lm.acquireRetention()
         val user = lm.getUserIdentifier
         val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped)
+        if (secure) {
+          Endpoint.install(current._2, lm.newRetainedDriverClient())
+          try lm.acquireRetention() catch {
+            case t: Throwable => RunStore.preserve(t)(Endpoint.release(current._2)); throw t
+          }
+          println(s"HA RETAINED app=$app authenticated=true")
+        }
         manager = Some(current)
-        if (secure) println(s"HA RETAINED app=$app authenticated=true")
         current
       } catch {
         case t: Throwable => RunStore.preserve(t)(lm.stop()); throw t
@@ -268,7 +309,7 @@ object Driver {
       sink.get.publish(decision.get)
       return
     }
-    if (owner.term > 1) shuffle.writer()
+    if (owner.term > 1) shuffle.prepare()
     // Input directories must be immutable snapshots. Recheck file identity without opening
     // data pages on restart. Reuse the admitted schema to avoid Parquet inference jobs.
     batch.inputs.foreach { case (name, path) =>

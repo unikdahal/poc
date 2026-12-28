@@ -240,7 +240,6 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
           session.conf.set("spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled", false)
           def prepare(plan: LogicalPlan): Unit = {
             val bindings = authorizedInputs(plan)
-            if (owner.term > 1) shuffle.writer()
             bindings.foreach { case (name, path) =>
               db.record(owner, s"snapshot/$name", Storage.manifest(path, sc.hadoopConfiguration))
               val savedSchema = if (owner.term == 1) None else db.read(s"schema/$name")

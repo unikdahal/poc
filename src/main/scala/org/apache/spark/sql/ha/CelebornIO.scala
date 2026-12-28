@@ -56,6 +56,15 @@ object Endpoint {
     null
   }
 
+  // Pin the driver's local RPC client before distributing this endpoint.
+  // No RPC references or raw credentials enter the task closure.
+  private[ha] def install(ep: Endpoint, client: ShuffleClient): Unit = {
+    if (clients.putIfAbsent(ep.app, new Entry(ep, client, driver = true)) != null) {
+      client.shutdown()
+      throw new IllegalStateException("Duplicate retained driver endpoint")
+    }
+  }
+
   private def acquire(ep: Endpoint, ctx: TaskContext): ShuffleClient = {
     require(ep.port > 0 && ep.host.nonEmpty, "No live Celeborn manager")
     val entry = clients.compute(ep.app, (_, old) => {

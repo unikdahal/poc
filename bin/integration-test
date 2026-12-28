@@ -23,7 +23,8 @@ WORK = Path(tempfile.mkdtemp(dir=TARGET, prefix="crash-"))
 CHILDREN = []
 PORTS = set()
 POSTGRES = "--postgres" in sys.argv
-AUTHENTICATED = POSTGRES or "--authenticated" in sys.argv
+LEASE_DRILL = "--lease-only" in sys.argv
+AUTHENTICATED = POSTGRES or LEASE_DRILL or "--authenticated" in sys.argv
 SHUFFLE_SERVICES = []
 
 
@@ -139,7 +140,8 @@ celeborn.worker.http.port {port()}
 celeborn.worker.storage.dirs {disk}:capacity=2g
 celeborn.worker.storage.disk.reserve.size 32m
 celeborn.worker.monitor.disk.enabled false
-celeborn.master.heartbeat.application.timeout 600s
+celeborn.master.heartbeat.application.timeout {12 if LEASE_DRILL else 600}s
+celeborn.master.heartbeat.worker.timeout {16 if LEASE_DRILL else 120}s
 """)
     if AUTHENTICATED:
         internal = port()
@@ -162,6 +164,26 @@ celeborn.master.internal.port {internal}
         SHUFFLE_SERVICES.append(process)
     if not any("Register worker successfully" in line for line in lines(process, prefix + "worker.log", 60)):
         raise RuntimeError("Celeborn worker failed to register")
+
+
+def retained_lease(master):
+    process = start("lease.log", [JAVA, OPENS, "-Xmx512m", "-cp",
+                    f"{TARGET}/test-classes:{TARGET}/batch-ha-0.1.0.jar:{CP}",
+                    "org.apache.spark.sql.ha.RetainedLeaseIT", str(master)])
+    output = "".join(lines(process, "lease.log", timeout=120))
+    assert process.returncode == 0 and "HA STALE_HEARTBEAT_REJECTED" in output
+    producer, idle = re.search(r"HA RENEWED producer=(\w+) idle=(\w+)", output).groups()
+    def expired(app):
+        return f"Cleaned up expired shuffle {app}-1" in (WORK / "worker.log").read_text()
+    def present(app):
+        return any(f.is_file() and f.stat().st_size for f in (WORK / "disk").rglob(f"{app}/1/*"))
+    assert expired(idle) and not present(idle), "Unrelated run retained beyond the expiry window"
+    assert not expired(producer) and present(producer), "Renewed range lost"
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and (not expired(producer) or present(producer)):
+        time.sleep(.5)
+    assert expired(producer) and not present(producer), "Worker retained files after the last reader left"
+    print("Authenticated renewal, stale rejection, run isolation and expiry passed", flush=True)
 
 
 def job(master, name, sql=None, cluster=False):
@@ -429,16 +451,19 @@ if __name__ == "__main__":
     print(f"Logs in {WORK}", flush=True)
     try:
         endpoint = services()
-        if POSTGRES and "--ranges-only" not in sys.argv and "--celeborn-only" not in sys.argv:
-            database_outage(endpoint)
-        if "--ranges-only" not in sys.argv and "--outage-only" not in sys.argv:
-            retained(endpoint)
-        if "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
-            if "--ranges-only" not in sys.argv:
-                join(endpoint)
-                corruption(endpoint)
-                frozen(endpoint)
-            partial_and_full(endpoint)
+        if LEASE_DRILL:
+            retained_lease(endpoint)
+        else:
+            if POSTGRES and "--ranges-only" not in sys.argv and "--celeborn-only" not in sys.argv:
+                database_outage(endpoint)
+            if "--ranges-only" not in sys.argv and "--outage-only" not in sys.argv:
+                retained(endpoint)
+            if "--celeborn-only" not in sys.argv and "--outage-only" not in sys.argv:
+                if "--ranges-only" not in sys.argv:
+                    join(endpoint)
+                    corruption(endpoint)
+                    frozen(endpoint)
+                partial_and_full(endpoint)
     finally:
         for child in reversed(CHILDREN):
             if child.poll() is None:

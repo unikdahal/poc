@@ -142,7 +142,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [benchmark, release, kubernetes, retained-full, s3, routed, gateways, promotion, adbc, planner, kyuubi, polaris, image, retained-partial, concurrent]
+        suite: [benchmark, release, kubernetes, retained-full, retained-lease, s3, routed, gateways, promotion, adbc, planner, kyuubi, polaris, image, retained-partial, concurrent]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -207,6 +207,8 @@ jobs:
           "$RUNNER_TEMP/s3/bin/pip" install 'moto[server]==5.1.17'
       - if: matrix.suite == 's3'
         run: '"$RUNNER_TEMP/s3/bin/python" bin/test-s3 bin/ci-maven -Dtest=S3StorageTest test'
+      - if: matrix.suite == 'retained-lease'
+        run: bin/integration-test --lease-only
       - if: matrix.suite == 'retained-full'
         run: bin/integration-test --celeborn-only --authenticated
       - if: matrix.suite == 'retained-partial'

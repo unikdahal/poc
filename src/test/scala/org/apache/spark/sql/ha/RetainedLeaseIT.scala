@@ -1,0 +1,73 @@
+package org.apache.spark.sql.ha
+
+import java.util.ArrayList
+import java.util.concurrent.TimeUnit
+
+import org.apache.celeborn.client.ShuffleClientImpl
+import org.apache.celeborn.common.protocol.PartitionLocation
+import org.apache.spark.SparkConf
+
+/** Exercise real SASL clients and worker files independently of Spark job duration.
+  * The backing master uses a 12 s timeout. Only the replacement keeps heartbeating. */
+object RetainedLeaseIT {
+  def main(args: Array[String]): Unit = {
+    val conf = new SparkConf(false).setMaster("local[1]")
+      .set("spark.celeborn.master.endpoints", "127.0.0.1:" + args(0))
+      .set("spark.celeborn.auth.enabled", "true")
+      .set("spark.celeborn.client.application.heartbeatInterval", "1s")
+      .set("spark.celeborn.masterClient.rpc.askTimeout", "8s")
+      .set("spark.celeborn.masterClient.maxRetries", "1")
+      .set("spark.celeborn.client.shuffle.compression.codec", "NONE")
+    val key = KeyRef.admit(sys.env("HA_KEY_FILE"))
+    val active = "ha" + "a" * 32
+    val idle = "ha" + "b" * 32
+    val payload = Array.tabulate[Byte](4096)(_.toByte)
+    def produce(run: String): (String, ArrayList[PartitionLocation]) = {
+      val manager = new DriverShuffle(run, 1, conf, key)
+      try {
+        val endpoint = manager.writer()
+        val client = endpoint.client
+        client.getPartitionLocation(1, 1, 1)
+        try {
+          require(client.pushData(1, 0, 0, 0, payload, 0, payload.length, 1, 1) > 0)
+          client.mapperEnd(1, 0, 0, 1, 1)
+        } finally client.cleanup(1, 0, 0)
+        val files = client.updateFileGroup(1, 0)
+        require(files.mapAttempts.sameElements(Array(0)))
+        val locations = new ArrayList[PartitionLocation](files.partitionGroups.get(0))
+        require(!locations.isEmpty)
+        endpoint.app -> locations
+      } finally manager.close()
+    }
+
+    val (other, foreign) = produce(idle)
+    val (producer, locations) = produce(active)
+    val replacement = new DriverShuffle(active, 2, conf, key)
+    try {
+      val reader = replacement.writer().client.asInstanceOf[ShuffleClientImpl]
+      val start = System.nanoTime()
+      def read(owner: String, files: ArrayList[PartitionLocation]): Array[Byte] =
+        RunStore.use(reader.readRetainedPartition(owner, 1, 0, 0, 0L,
+          new ArrayList[PartitionLocation](files), Array(0), CelebornIO.noMetrics))(_.readAllBytes())
+      require(read(producer, locations).sameElements(payload))
+      try {
+        read(other, foreign)
+        throw new AssertionError("Retained client accepted another run")
+      } catch { case _: SecurityException => () }
+
+      // Even a valid old credential must fail a new producer handshake.
+      val stale = new DriverShuffle(active, 1, conf, key)
+      try {
+        stale.writer()
+        throw new AssertionError("Master admitted an older term")
+      } catch {
+        case e: IllegalArgumentException if e.getMessage.contains("Retained heartbeat rejected") =>
+          println("HA STALE_HEARTBEAT_REJECTED")
+      } finally stale.close()
+      val remaining = TimeUnit.SECONDS.toNanos(27) - (System.nanoTime() - start)
+      if (remaining > 0) TimeUnit.NANOSECONDS.sleep(remaining)
+      require(read(producer, locations).sameElements(payload))
+      println(s"HA RENEWED producer=$producer idle=$other")
+    } finally replacement.close()
+  }
+}

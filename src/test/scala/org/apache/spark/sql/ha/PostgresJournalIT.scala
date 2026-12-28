@@ -96,6 +96,8 @@ object PostgresJournalIT {
       require(Try(db.recordPlan(owner, "old", "different", "lost")).failed.get
         .isInstanceOf[IllegalArgumentException])
       require(db.read("roots/old").isEmpty && db.read("replay/old").contains("existing"))
+      db.recordPlan(owner, "old", "existing", "matched")
+      require(db.read("replay/old").contains("existing") && db.read("roots/old").contains("matched"))
       PostgresCommitLoss(url, props, db.id)(_.recordPlan(owner, "detached", "same", "sameRoots"))
       require(db.read("replay/detached").contains("same") && db.read("roots/detached").contains("sameRoots"))
       db.recordPlan(owner, "detached", "same", "sameRoots")
@@ -111,6 +113,7 @@ object PostgresJournalIT {
       require(savedLayout.contains("physical") && starts == (0 until 128).toSet)
       require(Try(db.seal(owner, s"seal/$exchange/0", "other", 2, 10)).failed.get
         .isInstanceOf[IllegalArgumentException])
+      require(db.history.head.produced == 256 && db.history.head.storedBytes == 1280)
       db.renew(owner, 60000)
       db.retry(owner)
       val replacement = db.admit("same", 60000, 3).get
@@ -137,6 +140,24 @@ object PostgresJournalIT {
       require(db.admit("same", 60000, 3).isEmpty)
       require(db.read("output/done").contains("ok"))
       db.close()
+
+      val closed = handle("missing_attempt")
+      val abandoned = closed.admit("request", 60000, 1).get
+      closed.transaction { connection =>
+        RunStore.use(connection.prepareStatement("update ha_attempts set ended=1 where run_id=?")) { stmt =>
+          stmt.setString(1, closed.id)
+          require(stmt.executeUpdate() == 1)
+        }
+      }
+      val item = s"seal/$exchange/0"
+      require(Try(closed.seal(abandoned, item, "discard", 1, 2)).failed.get
+        .isInstanceOf[IllegalArgumentException])
+      require(Try(closed.publish(abandoned, "result", "discard", last = true)).failed.get
+        .isInstanceOf[IllegalArgumentException])
+      require(closed.read(item).isEmpty && closed.read("output/result").isEmpty)
+      require(closed.status.state == "RUNNING" && closed.history.head.produced == 0)
+      closed.close()
+      println("JOURNAL partial plans, duplicate counts and closed-attempt rollback verified")
 
       val op = handle("cursor")
       val scope = Digest("server policy")

@@ -74,6 +74,28 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     case None => transaction(action)
   }
 
+  /** A plain INSERT makes a duplicate roll back the entire statement, even
+    * predecessor UPDATEs in writable CTEs. Only a definite unique violation
+    * can take the comparison path. Never retry a timeout or a lost reply.
+    * The fallback uses a new snapshot and rechecks the owner after any wait.
+    */
+  private def insertOnce(write: Connection => Unit)(compare: => Unit): Unit = {
+    def attempt(db: Connection): Boolean = try {
+      write(db)
+      true
+    } catch {
+      case e: SQLException if e.getSQLState == "23505" && db.getAutoCommit => false
+    }
+    // External pools need explicit rollback before checking a duplicate.
+    val fresh = if (client.isDefined) single(attempt) else try {
+      transaction(write)
+      true
+    } catch {
+      case e: SQLException if e.getSQLState == "23505" => false
+    }
+    if (!fresh) compare
+  }
+
   private def statement[A](db: Connection, sql: String, args: Seq[Any])(f: PreparedStatement => A): A =
     RunStore.use(db.prepareStatement(sql)) { p =>
       args.zipWithIndex.foreach { case (v, n) => p.setObject(n + 1, v) }
@@ -374,19 +396,19 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     // SHARE together, while revocation and publication always require UPDATE.
     val packed = RunStore.pack(value)
     val digest = Digest(value)
-    if (postgres) transaction { db =>
-      val counts = one(db, fence("share") + """,
-        saved as (insert into ha_artifacts (run_id,item,payload,digest)
-          select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
+    if (postgres) insertOnce { db =>
+      val saved = one(db, fence("share") + """,
         counted as (update ha_attempts a set produced=produced+?,stored_bytes=stored_bytes+?
-          from saved where a.run_id=saved.run_id and a.term=? and a.ended=0 returning a.run_id)
-        select exists(select 1 from live), exists(select 1 from saved), exists(select 1 from counted)""",
-        id, owner.term, owner.token, key, packed, digest, maps, bytes, owner.term) { r =>
-        (r.getBoolean(1), r.getBoolean(2), r.getBoolean(3))
-      }.get
-      if (!counts._1) throw new Fenced
-      require(counts._2 == counts._3, "Missing open attempt")
-      if (!counts._2) require(get(db, key).contains(value), "Conflicting range seal")
+          from live where a.run_id=live.run_id and a.term=live.term and a.ended=0 returning a.run_id),
+        saved as (insert into ha_artifacts (run_id,item,payload,digest)
+          select run_id,?,?,? from counted returning run_id)
+        select exists(select 1 from saved) from live""",
+        id, owner.term, owner.token, maps, bytes, key, packed, digest)(_.getBoolean(1))
+      require(saved.getOrElse(throw new Fenced), "Missing open attempt")
+    } {
+      owned(owner) { db =>
+        require(get(db, key).contains(value), "Conflicting range seal")
+      }
     } else owned(owner) { db =>
       if (get(db, key).isEmpty) update(db, """update ha_attempts set produced=produced+?,
         stored_bytes=stored_bytes+? where run_id=? and term=?""", maps, bytes, id, owner.term)
@@ -506,31 +528,27 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, RunStore.pack(value), Digest(value))
     }
 
-  /** Pin a new strict plan in one commit, retaining the two existing keys.
-    * On a race either item can already exist. Compare both in a new statement
-    * under the same fence so a disagreement rolls back even the other insert. */
+  /** A single two-row INSERT either pins both values or pins neither. */
   private[ha] def recordPlan(owner: Owner, step: String, replay: String, roots: String): Unit = {
     val identity = s"replay/$step"
     val exchanges = s"roots/$step"
-    if (!postgres) owned(owner) { db =>
+    def reconcile(): Unit = owned(owner) { db =>
       insert(db, identity, replay)
       insert(db, exchanges, roots)
-    } else {
+    }
+    if (!postgres) reconcile()
+    else {
       val items = Seq(identity, RunStore.pack(replay), Digest(replay),
         exchanges, RunStore.pack(roots), Digest(roots))
-      transaction { db =>
-        val count = one(db, fence("update") + """,
-          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+      insertOnce { db =>
+        val count = update(db, fence("update") + """
+          insert into ha_artifacts (run_id,item,payload,digest)
             select run_id,p.item,p.payload,p.digest from live
-            cross join (values (?,?,?),(?,?,?)) as p(item,payload,digest)
-            on conflict (run_id,item) do nothing returning run_id)
-          select (select count(*) from saved) from live""",
-          (Seq[Any](id, owner.term, owner.token) ++ items): _*)(_.getInt(1)).getOrElse(throw new Fenced)
-        if (count != 2) {
-          require(get(db, identity).contains(replay), s"Conflicting value for $identity")
-          require(get(db, exchanges).contains(roots), s"Conflicting value for $exchanges")
-        }
-      }
+            cross join (values (?,?,?),(?,?,?)) as p(item,payload,digest)""",
+          (Seq[Any](id, owner.term, owner.token) ++ items): _*)
+        if (count == 0) throw new Fenced
+        require(count == 2, "Incomplete plan registration")
+      }(reconcile())
     }
   }
 
@@ -565,23 +583,19 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     else {
       val packed = RunStore.pack(output)
       val digest = Digest(output)
-      transaction { db =>
-        val (live, inserted, done) = one(db, fence("update") + s""",
-          saved as (insert into ha_artifacts (run_id,item,payload,digest)
-            select run_id,?,?,? from live on conflict (run_id,item) do nothing returning run_id),
+      insertOnce { db =>
+        val done = one(db, fence("update") + s""",
           finished as (update ha_attempts a set ended=$clockMs,reason='succeeded' from live
             where a.run_id=live.run_id and a.term=live.term and a.ended=0 returning a.run_id),
-          published as (update ha_runs r set state='SUCCEEDED',owner='',deadline=0 from finished
-            where r.run_id=finished.run_id returning r.run_id)
-          select exists(select 1 from live),exists(select 1 from saved),exists(select 1 from published)""",
-          id, owner.term, owner.token, item, packed, digest) { r =>
-          (r.getBoolean(1), r.getBoolean(2), r.getBoolean(3))
-        }.get
-        if (!live) throw new Fenced
-        require(done, "Missing or closed journal attempt")
-        // A collision may have waited for another commit. Check its full
-        // value in a fresh statement before committing either state change.
-        if (!inserted) require(get(db, item).contains(output), s"Conflicting value for $item")
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,?,?,? from finished returning run_id),
+          published as (update ha_runs r set state='SUCCEEDED',owner='',deadline=0 from saved
+            where r.run_id=saved.run_id returning r.run_id)
+          select exists(select 1 from published) from live""",
+          id, owner.term, owner.token, item, packed, digest)(_.getBoolean(1))
+        require(done.getOrElse(throw new Fenced), "Missing or closed journal attempt")
+      } {
+        owned(owner)(db => publish(db, owner, step, output, last))
       }
     }
   }

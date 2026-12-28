@@ -106,6 +106,9 @@ object PostgresJournalIT {
       seals.foreach(_.get(30, TimeUnit.SECONDS))
       require(db.history.head.produced == 256 && db.history.head.storedBytes == 1280)
       require(db.readSeals(exchange).size == 128)
+      db.record(owner, s"layout/$exchange", "physical")
+      val (savedLayout, starts) = db.exchangeIndex(exchange)
+      require(savedLayout.contains("physical") && starts == (0 until 128).toSet)
       require(Try(db.seal(owner, s"seal/$exchange/0", "other", 2, 10)).failed.get
         .isInstanceOf[IllegalArgumentException])
       db.renew(owner, 60000)

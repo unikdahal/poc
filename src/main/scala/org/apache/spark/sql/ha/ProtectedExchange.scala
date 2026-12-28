@@ -128,15 +128,25 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }.toVector
   }
 
-  // A first owner has no earlier term to adopt. Within a scope submit()
-  // already shares the exchange future, including AQE replans. A duplicate
-  // layout reservation still falls through to the full journal read below.
-  def complete(key: String): Option[Layout] =
+  // Keep only the immutable layout and whether the original plan can be
+  // pruned. AQE can revisit this decision many times. Work produced by this
+  // scope is shared by submit(), never discovered through an older index.
+  private val indexesByKey = new java.util.concurrent.ConcurrentHashMap[String, Option[(Layout, Boolean)]]()
+
+  private def previousLayout(key: String): Option[(Layout, Boolean)] =
     if (owner.term == 1) None
-    else store.read(s"layout/$key").map(Codec.decode(_, classOf[Layout])).filter { layout =>
-      val present = store.sealedStarts(key)
-      present.size == layout.starts.size && layout.starts.forall(present.contains)
-    }
+    else indexesByKey.computeIfAbsent(key, _ => {
+      val (saved, present) = store.exchangeIndex(key)
+      require(saved.nonEmpty || present.isEmpty, "Sealed ranges without a layout")
+      saved.map { data =>
+        val layout = Codec.decode(data, classOf[Layout])
+        require(present.forall(layout.starts.contains), "Unexpected range index")
+        layout -> (present.size == layout.starts.size)
+      }
+    })
+
+  def complete(key: String): Option[Layout] =
+    previousLayout(key).collect { case (layout, true) => layout }
 
   def invalidate(failure: Throwable): Unit = {
     val messages = Iterator.iterate(failure)(_.getCause).takeWhile(_ != null)
@@ -199,7 +209,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     // A range sample is specific to this generation. Never mix its boundaries
     // with an independently sampled partial retry.
     def savedLayout = store.read(meta).map(Codec.decode(_, classOf[Layout]))
-    val previous = if (owner.term == 1) None else savedLayout
+    val previous = previousLayout(key).map(_._1)
     lazy val physical = layout match {
       case _: RangePartitioning =>
         Layout(rdd.partitions.length, math.max(1, rdd.partitions.length), layout.numPartitions, "")

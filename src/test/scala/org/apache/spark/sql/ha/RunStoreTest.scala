@@ -24,6 +24,27 @@ class RunStoreTest {
     assertEquals(2, store.allocate(next))
   }
 
+  @Test def retryIndexChecksLayoutAndScopesSealKeys(): Unit = {
+    val owner = claim()
+    val exchange = Digest("retained")
+    val other = Digest("unrelated")
+    val layout = "saved-layout" * 2048
+    assertEquals(None -> Set.empty[Int], store.exchangeIndex(exchange))
+    store.record(owner, s"layout/$exchange", layout)
+    store.seal(owner, s"seal/$other/2", "unrelated", 2, 0L)
+    assertEquals(Some(layout) -> Set.empty[Int], store.exchangeIndex(exchange))
+    store.seal(owner, s"seal/$exchange/0", "location" * 4096, 2, 0L)
+    assertEquals(Some(layout) -> Set(0), store.exchangeIndex(exchange))
+    RunStore.use(DriverManager.getConnection(url)) { db =>
+      RunStore.use(db.prepareStatement("update ha_artifacts set payload='bad' where item=?")) { sql =>
+        sql.setString(1, s"layout/$exchange")
+        assertEquals(1, sql.executeUpdate())
+      }
+    }
+    assertThrows(classOf[IllegalArgumentException], () => store.exchangeIndex(exchange))
+    assertThrows(classOf[IllegalArgumentException], () => store.exchangeIndex("%"))
+  }
+
   @Test def oneClaimAndFencedPublication(): Unit = {
     val workers = Executors.newFixedThreadPool(6)
     try {

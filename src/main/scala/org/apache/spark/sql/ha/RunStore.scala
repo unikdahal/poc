@@ -470,17 +470,35 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
 
   def read(key: String): Option[String] = single(get(_, key))
 
-  def sealedStarts(exchange: String): Set[Int] = transaction { db =>
+  /** One statement snapshot for pruning a retry plan. Only fetch the layout
+    * payload here. Seal locations and proofs can dwarf the rest of the plan. */
+  private[ha] def exchangeIndex(exchange: String): (Option[String], Set[Int]) = single { db =>
     require(exchange.matches("[a-f0-9]{64}"))
+    val layout = s"layout/$exchange"
     val prefix = s"seal/$exchange/"
-    statement(db, "select item from ha_artifacts where run_id=? and item like ?",
-      Seq(id, prefix + "%")) { p =>
+    statement(db, """select item,payload,digest from ha_artifacts where run_id=? and item=?
+      union all select item,null,null from ha_artifacts where run_id=? and item like ?""",
+      Seq(id, layout, id, prefix + "%")) { p =>
       val rows = p.executeQuery()
-      val ids = Set.newBuilder[Int]
-      while (rows.next()) ids += rows.getString(1).stripPrefix(prefix).toInt
-      ids.result()
+      val starts = Set.newBuilder[Int]
+      var saved = Option.empty[String]
+      while (rows.next()) {
+        val key = rows.getString(1)
+        if (key == layout) {
+          val value = RunStore.unpack(rows.getString(2))
+          require(Digest(value) == rows.getString(3), s"Corrupt artifact $layout")
+          saved = Some(value)
+        } else {
+          val first = key.stripPrefix(prefix).toInt
+          require(first >= 0 && key == prefix + first, "Invalid range index")
+          starts += first
+        }
+      }
+      saved -> starts.result()
     }
   }
+
+  def sealedStarts(exchange: String): Set[Int] = exchangeIndex(exchange)._2
 
   private def insert(db: Connection, key: String, value: String): Unit =
     get(db, key) match {

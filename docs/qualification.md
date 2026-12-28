@@ -1,10 +1,10 @@
 # Spark driver recovery qualification
 
-**Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. The optimized shared-engine comparison exceeds the 10% overhead target. Keep short reads on the ordinary route.
+**Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. The same grouped query met the shared-engine target on two runners. The separate-JVM run missed it. Production workload latency remains unqualified. Keep short reads on the ordinary route.
 
 ## Retained recovery evidence
 
-The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/52238161114) used Spark 3.5.8, Comet `c0ed423f` and Celeborn `0121f4e0`. All 19 jobs passed. The measurements below precede the later conditional timeout and authenticated manager RPC changes. The [master and worker suite at 4dbbb2d](https://github.com/unikdahal/poc/actions/runs/52239530427/job/161545592646) verified the conditional deletion through Raft message conversion, the stale timeout decision and the reader identity checks on Celeborn `70c9edf6`. Keep the tested commit, release checksum, image digest, logs, build inputs and timings with each deployment.
+The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/52238161114) used Spark 3.5.8, Comet `c0ed423f` and Celeborn `0121f4e0`. All 19 jobs passed. The following drill table predates the later conditional timeout and authenticated manager RPC changes. The [master and worker suite at 4dbbb2d](https://github.com/unikdahal/poc/actions/runs/52239530427/job/161545592646) verified the conditional deletion through Raft message conversion, the stale timeout decision and the reader identity checks on Celeborn `70c9edf6`. Keep the tested commit, release checksum, image digest, logs, build inputs and timings with each deployment.
 
 | Drill | What was observed | Boundary |
 | --- | --- | --- |
@@ -15,35 +15,37 @@ The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/522
 
 ## What retention costs
 
-The [optimized benchmark](https://github.com/unikdahal/poc/actions/runs/52238161114/job/161541841316) groups one million Parquet rows into 4,096 keys from eight input files with eight shuffle partitions. The harness uses two local Spark cores with native Comet, authenticated Celeborn and PostgreSQL on the same runner. Each mode had five warmups and 40 measured trials. All group sums and counts were checked. The protected timer includes admission, input inventory, planning, execution, sealing, output digest, publication and teardown. It excludes client transport, session creation, remote catalog traffic, S3 and Arrow delivery.
+The primary comparison alternates a protected and an unprotected session in the **same Spark engine**, with order reversed each pair. Both use the optimized fork, SASL, native Comet and 1 ms push polling. The [prior run](https://github.com/unikdahal/poc/actions/runs/52240495413/job/161548789141) measured 122.36 ms with recovery off and 159.09 ms with retention, a 30.02% median premium.
 
-The most useful comparison for an upgraded engine alternates two sessions in the same JVM. Both share the optimized fork and the same 1 ms polling interval. The control uses the native shuffle without entering a recovery scope. Every retained trial creates a new request and its own sealed shuffle.
+The [native merge run at 839cf14](https://github.com/unikdahal/poc/actions/runs/52287891929/job/161704109431) used Spark 3.5.8, Comet `c0ed423f`, Celeborn `f39003c8` and PostgreSQL. The query aggregates one million Parquet rows into 4,096 keys from eight input files. Both sessions request eight shuffle partitions. The control writes eight destinations and AQE combines them for reading. The protected plan selects one destination before writing, retains all eight map outputs and merges verified IPC in Comet. The executed plans and raw samples are in the job log.
 
-| Shared engine | Median ms | Mean ms | p95 ms | Max ms | Median process CPU ms |
+| Shared engine | Median ms | Mean ms | p95 ms | Maximum ms | Median process CPU ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Recovery off | 117.08 | 118.16 | 150.86 | 158.54 | 300 |
-| Retained | 150.59 | 155.97 | 203.65 | 226.36 | 370 |
-| Extra cost | +28.62% | +31.99% | +34.99% | +42.78% | +23.33% |
+| Recovery off | 119.48 | 123.87 | 168.28 | 199.17 | 300 |
+| Retained | 125.61 | 126.54 | 154.62 | 169.17 | 310 |
+| Extra cost | +5.13% | +2.16% | −8.12% | −15.06% | +3.33% |
 
-A [second run](https://github.com/unikdahal/poc/actions/runs/52237364659/job/161541688963) measured +37.01% median in the paired comparison. The runner is sensitive to JVM warmup, scheduling and load. Neither result meets the 10% requirement. With 40 trials the nearest-rank p99 and p99.9 each equal the maximum. They give little information about production tails.
+An [independent repeat at 553fb88](https://github.com/unikdahal/poc/actions/runs/52288837080/job/161707237799) kept native aggregate planning on takeover. Shared-engine medians were 145.33 ms with recovery off and 152.99 ms with retention. This was **+5.28% median**, +3.18% mean, +3.57% p95 and −9.34% maximum. Median process CPU increased from 385 to 390 ms. The five interrupted runs reused 40 of 40 maps with a 102.33 ms median warm retry. Both jobs reported `PAIRED_BUDGET` success for the measured workload.
 
-The release gate also compares separate JVMs against the original stack. These control runs help separate the polling and RPC improvements from the cost of recovery.
+The runner uses two local Spark cores, five warmups and 40 timed trials per mode. Each fresh retained query gets a new identity, six journal transactions, a new authenticated producer and one seal. The harness checks every key, sum and count. Timing includes admission, source inventory, planning, computation, seal publication, output digest, result publication and shutdown. It excludes engine startup, client transport, remote catalogs, S3 and Arrow delivery. With 40 trials the nearest-rank p99 and p99.9 both equal the sample maximum. Lower observed tails on one runner do not predict a production improvement.
 
-| Stack | Median ms | Mean ms | p95 ms | Max ms | Serial queries/s | Median process CPU ms | Peak RSS MiB |
+### Independent JVMs
+
+The first job at `839cf14` also launches separate JVMs for each configuration. Startup is outside the timer but each process warms its own compiler and services. Retained execution exceeded the optimized control by 16.44% at the median and 10.72% at the mean. The independent repeat measured a 15.75% median premium in separate processes (164.08 ms to 189.93 ms). The old stack includes unrelated RPC and polling costs. A release passing its original-stack limit can still miss the shared-engine target.
+
+| Stack | Median ms | Mean ms | p95 ms | Maximum ms | Serial queries/s | Median process CPU ms | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Original Celeborn `3a696bb4` | 304.64 | 319.84 | 425.43 | 466.62 | 3.13 | 320 | 760 |
-| Original with 1 ms polling | 252.96 | 260.66 | 312.67 | 325.47 | 3.84 | 360 | 713 |
-| Optimized fork, extension absent | 128.31 | 132.70 | 173.57 | 212.63 | 7.54 | 330 | 732 |
-| Optimized fork, extension installed and idle | 132.92 | 136.79 | 190.64 | 200.70 | 7.31 | 355 | 869 |
-| Optimized fork, retained | 194.67 | 200.24 | 259.95 | 298.17 | 4.99 | 470 | 1,117 |
-
-The retained median was 36.10% below the original and 51.73% above the optimized fork with the extension absent. The original comparison includes the RPC and polling improvements. Retained planning, manager startup, worker registration and map execution overlap. Do not add their individual timers.
+| Original Celeborn `3a696bb4` | 335.43 | 341.53 | 435.88 | 476.16 | 2.93 | 325 | 771 |
+| Original with 1 ms polling | 244.41 | 250.37 | 291.99 | 332.52 | 3.99 | 330 | 723 |
+| Optimized fork, extension absent | 139.65 | 150.70 | 205.67 | 271.08 | 6.64 | 350 | 751 |
+| Optimized fork, extension installed and idle | 133.83 | 137.54 | 192.73 | 196.22 | 7.27 | 350 | 804 |
+| Optimized fork, retained | 162.60 | 166.85 | 224.31 | 247.52 | 5.99 | 390 | 1,001 |
 
 ### What a retry saved
 
-Five warm pre-publication interruptions reused **40 of 40 maps**. Median interrupted work took 172.90 ms and the replacement took 97.27 ms after takeover. The latter is about 31 ms below a fresh 128.31 ms run on the optimized control. A fresh retained query cost about 66 ms more than that control. Even one such warm retry per request would not recover the normal-path cost on this small workload. This calculation compares isolated medians. It excludes failure detection, scheduling and cold startup. No production dollar savings have been established.
+Five pre-publication interruptions reused **40 of 40 maps**. Median warm retry time was 88.95 ms, about 51 ms less than starting over on the independent optimized control. The fresh premium on that comparison was about 23 ms per query. Those two medians alone imply roughly 45 warm retries per 100 requests just to offset the extra latency. This excludes failure detection, scheduling and cold startup. Short requests are unlikely to justify protection on that basis. The protected process retained 13,526,250 logical bytes over 50 generations, including warmups and interrupted setups. Measure replication, orphaned files, storage duration and the actual incident rate before estimating dollar savings.
 
-Across 50 generations including warmups and interrupted setups, the test sealed 15,685,000 logical bytes on workers. No additional shuffle object was written. These bytes exclude replication, physical file overhead and orphaned attempts. Measure actual occupancy through expiry and use the deployment's storage and network prices. Repeat at production concurrency and estimate avoided work from the observed rate, timing and size of failures. Long scans with expensive upstream work need their own measurements.
+The [release benchmark](architecture.md#normal-path-measurement) now requires `--max-paired-overhead-percent 10`. This checks unrounded median, mean, p95 and maximum overhead independently of the original-stack comparison. The job prints `PAIRED_BUDGET` even without enforcement. Rerun with representative data sizes, cardinalities, concurrent tenants and separate executor hosts before rollout.
 
 ## Independent component evidence
 

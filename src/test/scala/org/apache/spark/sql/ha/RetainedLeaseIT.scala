@@ -4,6 +4,7 @@ import java.util.ArrayList
 import java.util.concurrent.TimeUnit
 
 import org.apache.celeborn.client.ShuffleClientImpl
+import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PartitionLocation
 import org.apache.spark.SparkConf
 
@@ -26,17 +27,23 @@ object RetainedLeaseIT {
       val manager = new DriverShuffle(run, 1, conf, key)
       try {
         val endpoint = manager.writer()
-        val client = endpoint.client
-        client.getPartitionLocation(1, 1, 1)
+        // Exercise the remote executor path, including authenticated manager
+        // RPC and worker writes. The replacement below uses local dispatch.
+        val client = new ShuffleClientImpl(endpoint.app, Batch.clientSettings(conf),
+          UserIdentifier(endpoint.tenant, endpoint.user), key.unwrap(endpoint.app, endpoint.wrapped))
         try {
-          require(client.pushData(1, 0, 0, 0, payload, 0, payload.length, 1, 1) > 0)
-          client.mapperEnd(1, 0, 0, 1, 1)
-        } finally client.cleanup(1, 0, 0)
-        val files = client.updateFileGroup(1, 0)
-        require(files.mapAttempts.sameElements(Array(0)))
-        val locations = new ArrayList[PartitionLocation](files.partitionGroups.get(0))
-        require(!locations.isEmpty)
-        endpoint.app -> locations
+          client.setupLifecycleManagerRef(endpoint.host, endpoint.port)
+          client.getPartitionLocation(1, 1, 1)
+          try {
+            require(client.pushData(1, 0, 0, 0, payload, 0, payload.length, 1, 1) > 0)
+            client.mapperEnd(1, 0, 0, 1, 1)
+          } finally client.cleanup(1, 0, 0)
+          val files = client.updateFileGroup(1, 0)
+          require(files.mapAttempts.sameElements(Array(0)))
+          val locations = new ArrayList[PartitionLocation](files.partitionGroups.get(0))
+          require(!locations.isEmpty)
+          endpoint.app -> locations
+        } finally client.shutdown()
       } finally manager.close()
     }
 

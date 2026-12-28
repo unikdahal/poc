@@ -80,9 +80,9 @@ object Endpoint {
         val user = UserIdentifier(ep.tenant, ep.user)
         val client = if (conf.authEnabledOnClient) {
           val password = ep.key.unwrap(ep.app, ep.wrapped)
-          val dedicated = new ShuffleClientImpl(ep.app, conf, user)
+          val dedicated = new ShuffleClientImpl(ep.app, conf, user, password)
           try {
-            dedicated.setupRetainedManagerRef(ep.host, ep.port, password)
+            dedicated.setupLifecycleManagerRef(ep.host, ep.port)
             dedicated
           } catch {
             case t: Throwable => RunStore.preserve(t)(dedicated.shutdown()); throw t

@@ -50,7 +50,7 @@ private[ha] case class SavedRange(key: String, seal: Seal, digest: String)
 
 /** One instance per SQL step in the supervised driver. Only immutable read metadata goes to tasks. */
 private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store: RunStore,
-    owner: Owner, policy: RecoveryPolicy, val required: Boolean) {
+    owner: Owner, policy: RecoveryPolicy, val required: Boolean, val replay: String) {
   private val strict = policy.strict
   private val pipeline = new RangePipeline(policy)
   def worthwhile(exchange: ShuffleExchangeExec): Boolean =
@@ -88,7 +88,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
 
   @volatile private var admitted = false
 
-  def pinRoots(plan: SparkPlan, required: Boolean, replay: String): Unit = {
+  def pinRoots(plan: SparkPlan, required: Boolean): Unit = {
     // Compare only the outermost protected exchanges. A complete exchange correctly
     // hides any number of upstream exchanges on the next attempt.
     def roots(p: SparkPlan): Seq[String] = p match {
@@ -540,7 +540,10 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
       val terminal = if (sized ne prepared) Some(sized.children.head) else None
       sized.transformDown {
         case e: ShuffleExchangeExec if eligible(e) && recovery.worthwhile(e) =>
-          val key = keyFor(e)
+          val single = e.outputPartitioning.numPartitions == 1 && terminal.exists(_ eq e)
+          val key = if (!single) keyFor(e) else RecoveryMetrics.timed("terminal_fingerprint") {
+            TerminalFingerprint(recovery.step, recovery.replay, e)
+          }.getOrElse(keyFor(e))
           val input = recovery.complete(key).map { layout =>
             // EnsureRequirements may insert an exchange with no logical link of its own.
             // AQE finds the link by walking down the original child during stage creation.
@@ -552,7 +555,7 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
             }
             leaf
           }.getOrElse(e.child)
-          val result = if (e.outputPartitioning.numPartitions == 1 && terminal.exists(_ eq e)) {
+          val result = if (single) {
             // A complete native seal attests to this exact partial aggregate.
             // Preserve its buffer description for Comet, never its file scan.
             val partial = (input, e.child) match {

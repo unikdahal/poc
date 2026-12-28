@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.LongAdder
 private[ha] object RecoveryMetrics {
   // Process totals. Nested measurements overlap and must not be added.
   private val timings = Vector("planning", "startup", "manager", "register", "producer", "commit",
-    "seal", "collect", "teardown", "physical", "publish", "fingerprint",
+    "seal", "collect", "teardown", "physical", "publish", "fingerprint", "terminal_fingerprint",
     "manifest", "admission", "materialize", "manager_init", "initial_ack", "reader_open").map(_ -> new LongAdder).toMap
   def timed[A](phase: String)(body: => A): A = {
     val clock = timings(phase)

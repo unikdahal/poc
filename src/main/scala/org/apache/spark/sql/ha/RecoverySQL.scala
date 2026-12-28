@@ -80,12 +80,12 @@ object RecoverySQL {
       if (owner.term != 1 || !policy.strict) db.record(owner, s"replay/$step", replay)
       (data, replay)
     }
-    val recovery = new Recovery(step, shuffle, db, owner, policy, required)
+    val recovery = new Recovery(step, shuffle, db, owner, policy, required, replay)
     QueryScopes.within(spark, recovery) {
       try {
         val plan = RecoveryMetrics.timed("physical") {
           val executed = data.queryExecution.executedPlan
-          recovery.pinRoots(executed, required, replay)
+          recovery.pinRoots(executed, required)
           executed
         }
         if (options.get("mode").contains("local")) println(s"HA PLAN step=$step\n${plan.treeString}")

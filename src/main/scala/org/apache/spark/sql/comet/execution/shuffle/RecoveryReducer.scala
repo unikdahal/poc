@@ -40,7 +40,7 @@ private[sql] object RecoveryReducer {
             case _: Count | _: Min | _: Max | _: Sum => true
             case _ => false
           })
-        } || QueryPlanSerde.aggsNotSupportingSparkPartialToNativeFinal(agg.aggregateExpressions).nonEmpty ||
+        } ||
         CometHashAggregateExec.getSupportLevel(agg) != Compatible()) return None
 
     val scan = OperatorOuterClass.ShuffleScan.newBuilder().setSource("RetainedShuffle")
@@ -48,6 +48,8 @@ private[sql] object RecoveryReducer {
     val input = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.child.id)
       .setShuffleScan(scan).build()
     val builder = OperatorOuterClass.Operator.newBuilder().setPlanId(agg.id).addChildren(input)
+    // Comet checks the actual partial below AQE before accepting COUNT. A
+    // pruned or Spark-produced child must pass its stricter mixed-mode test.
     CometHashAggregateExec.convert(agg, builder, input).map { op =>
       val metrics = CometHashAggregateExec.createExec(op, agg).metrics
       new RecoveryReducer(op.toByteArray, agg.output.map(_.dataType), metrics, CapturedSQLConf.capture())

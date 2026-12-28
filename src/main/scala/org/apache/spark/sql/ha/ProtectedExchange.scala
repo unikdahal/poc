@@ -504,7 +504,8 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
           materialized.copyTagsFrom(b.child)
           b.withNewChildren(Seq(materialized))
       }
-      prepared.transformDown {
+      val sized = if (recovery.required) RetainedFanout(prepared, session.sessionState.conf) else prepared
+      sized.transformDown {
         case e: ShuffleExchangeExec if eligible(e) && recovery.worthwhile(e) =>
           val key = keyFor(e)
           val input = recovery.complete(key).map { layout =>

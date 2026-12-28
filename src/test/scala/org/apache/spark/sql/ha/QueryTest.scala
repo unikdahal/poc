@@ -7,6 +7,18 @@ import org.junit.Assert._
 import org.junit.Test
 
 class QueryTest {
+  @Test def adaptiveFanoutHonorsBoundsAndAvoidsSizeOverflow(): Unit = {
+    val mib = 1024L * 1024
+    val target = 64 * mib
+    assertEquals(1, RetainedFanout.partitions(8, 8 * mib, target, 1))
+    assertEquals(2, RetainedFanout.partitions(8, 8 * mib + 1, target, 1))
+    assertEquals(4, RetainedFanout.partitions(8, mib, target, 4))
+    assertEquals(2, RetainedFanout.partitions(2, mib, target, 4))
+    assertEquals(200, RetainedFanout.partitions(200, 0L, target, 1))
+    assertEquals(200, RetainedFanout.partitions(200, Long.MaxValue, target, 1))
+    assertEquals(200, RetainedFanout.partitions(200, target + 1, target, 1))
+  }
+
   @Test def preserveExplicitPushIntervals(): Unit = {
     val key = "spark.celeborn.client.push.limit.inFlight.sleepInterval"
     val settings = new org.apache.spark.SparkConf(false).setMaster("local[2]")

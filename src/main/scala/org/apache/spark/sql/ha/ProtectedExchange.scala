@@ -17,7 +17,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.comet.CometExecPartition
-import org.apache.spark.sql.comet.execution.shuffle.{RecoveryBridge, RecoveryReducer}
+import org.apache.spark.sql.comet.execution.shuffle.{RecoveryBridge, RecoveryPartial, RecoveryReducer}
 import org.apache.spark.sql.comet.{CometColumnarToRowExec, CometNativeColumnarToRowExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -427,17 +427,11 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
   * same protected producer and reader, without publishing a virtual shuffle
   * to MapOutputTracker and re-optimizing the logical query between them. */
 private case class SingleReducerExchange(scope: String, key: String,
-    override val outputPartitioning: Partitioning, child: SparkPlan, sealedNative: Boolean)
+    override val outputPartitioning: Partitioning, child: SparkPlan, partial: Option[RecoveryPartial])
     extends UnaryExecNode {
   require(outputPartitioning.numPartitions == 1)
-  // A completed native file aggregate keeps its partial in the planning tree
-  // so Comet can check the merge state (notably COUNT). Only the non-executable
-  // leaf reaches the producer. Even a missing seal cannot launch the scan.
-  @transient private lazy val stage = {
-    val source = if (sealedNative) RetainedInput(key, child.output, native = true) else child
-    ProtectedExchange(scope, key, outputPartitioning, source,
-      org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS, None)
-  }
+  @transient private lazy val stage = ProtectedExchange(scope, key, outputPartitioning, child,
+    org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS, None)
   override def output: Seq[Attribute] = child.output
   override def supportsColumnar: Boolean = stage.supportsColumnar
   override lazy val metrics: Map[String, SQLMetric] = stage.metrics
@@ -468,7 +462,11 @@ private[ha] final class FinalizeRetained(session: SparkSession) extends Rule[Spa
           QueryScopes.current(session).exists(p => retained(c.child, p._1)) =>
         val read = c.child
         val native = agg.copy(child = read)
-        RecoveryReducer.plan(native).map { op =>
+        val partial = read match {
+          case single: SingleReducerExchange => single.partial
+          case _ => None
+        }
+        RecoveryReducer.plan(native, partial).map { op =>
           val result = RetainedFinalAggregate(read, agg.output, agg.outputPartitioning, op)
           result.copyTagsFrom(agg)
           CometColumnarToRowExec(result)
@@ -555,12 +553,14 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
             leaf
           }.getOrElse(e.child)
           val result = if (e.outputPartitioning.numPartitions == 1 && terminal.exists(_ eq e)) {
-            val completeNative = input match {
-              case r: RetainedInput => r.native
-              case _ => false
+            // A complete native seal attests to this exact partial aggregate.
+            // Preserve its buffer description for Comet, never its file scan.
+            val partial = (input, e.child) match {
+              case (r: RetainedInput, a: HashAggregateExec) if r.native =>
+                RecoveryReducer.describe(a.copy(child = RetainedInput(key, a.child.output)))
+              case _ => None
             }
-            SingleReducerExchange(token, key, e.outputPartitioning,
-              if (completeNative) e.child else input, completeNative)
+            SingleReducerExchange(token, key, e.outputPartitioning, input, partial)
           } else ProtectedExchange(token, key, e.outputPartitioning, input,
             e.shuffleOrigin, e.advisoryPartitionSize)
           result.copyTagsFrom(e)

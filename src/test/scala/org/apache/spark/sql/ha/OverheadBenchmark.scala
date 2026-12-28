@@ -174,6 +174,10 @@ object OverheadBenchmark {
                 require(plan.contains("SingleReducerExchange") == size, plan)
                 if (attempt == 1 || size) require(plan.contains("RetainedFinalAggregate") == direct, plan)
                 require(!plan.contains("!RetainedFinalAggregate"), plan)
+                if (attempt == 2) {
+                  require(plan.contains("RetainedInput") && !plan.contains("CometNativeScan") &&
+                    !plan.contains("FileScan"), plan)
+                }
               }
               if (attempt == 1) db.retry(owner)
               else db.publish(owner, "summary", "verified", last = true)

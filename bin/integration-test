@@ -38,10 +38,10 @@ def port():
                 return value
 
 
-def start(name, cmd):
+def start(name, cmd, *, env=None):
     with (WORK / name).open("wb") as out:
         process = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
-                                   start_new_session=True, cwd=WORK)
+                                   start_new_session=True, cwd=WORK, env=env)
     CHILDREN.append(process)
     return process
 
@@ -155,12 +155,17 @@ celeborn.master.internal.port {internal}
     logging.write_text("""<Configuration><Appenders><Console name="stdout">
 <PatternLayout pattern="%level %msg%n"/></Console></Appenders>
 <Loggers><Root level="info"><AppenderRef ref="stdout"/></Root></Loggers></Configuration>""")
+    # Workers must resolve term secrets via the internal master endpoint.
+    # Neither service needs the driver payload key or database credentials.
     for role in ["master", "worker"]:
+        service_env = {k: v for k, v in os.environ.items() if not k.startswith("HA_")}
+        if role != "master":
+            service_env.pop("CELEBORN_RETAINED_KEY_FILE", None)
         process = start(prefix + role + ".log", [
             JAVA, "-Xmx512m", OPENS, f"-Dlog4j.configurationFile={logging}",
             "-cp", str(home / (role + "-jars") / "*"),
             f"org.apache.celeborn.service.deploy.{role}.{role.title()}",
-            "--properties-file", str(settings)])
+            "--properties-file", str(settings)], env=service_env)
         SHUFFLE_SERVICES.append(process)
     if not any("Register worker successfully" in line for line in lines(process, prefix + "worker.log", 60)):
         raise RuntimeError("Celeborn worker failed to register")

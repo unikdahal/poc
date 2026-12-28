@@ -66,6 +66,14 @@ class FramesTest {
     assertThrows(classOf[IllegalArgumentException], () => reader().nextBlock())
   }
 
+  @Test def keepRetentionAuthorityOffExecutors(): Unit = {
+    Seq("spark.executorEnv.", "spark.kubernetes.executor.secretKeyRef.").foreach { prefix =>
+      val conf = new org.apache.spark.SparkConf(false).setMaster("local[1]")
+        .set(prefix + "CELEBORN_RETAINED_KEY_FILE", "/authority/key")
+      assertThrows(classOf[IllegalArgumentException], () => Batch.shuffleSettings(conf))
+    }
+  }
+
   @Test def onlyCelebornCanBackProtectedExchanges(): Unit = {
     RecoveryPolicy(Map.empty)
     RecoveryPolicy(Map("shuffleStorage" -> "celeborn"))

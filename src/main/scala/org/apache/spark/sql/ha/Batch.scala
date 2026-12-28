@@ -159,6 +159,9 @@ private[ha] object Batch {
   }
 
   def shuffleSettings(conf: SparkConf): org.apache.celeborn.common.CelebornConf = {
+    require(!conf.contains("spark.executorEnv.CELEBORN_RETAINED_KEY_FILE") &&
+      !conf.contains("spark.kubernetes.executor.secretKeyRef.CELEBORN_RETAINED_KEY_FILE"),
+      "The retained authority key belongs only on trusted drivers and masters")
     val ce = clientSettings(conf)
     val master = conf.get("spark.master")
     val local = master == "local" || master.startsWith("local[") || master.startsWith("local-cluster[")
@@ -216,7 +219,8 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
     override def call(): Endpoint = RecoveryMetrics.timed("startup")(open())
   })
 
-  def prepare(): Unit = if (secure && !startup.isDone) {
+  private val scheduled = new java.util.concurrent.atomic.AtomicBoolean()
+  def prepare(): Unit = if (secure && !startup.isDone && scheduled.compareAndSet(false, true)) {
     val loader = Thread.currentThread().getContextClassLoader
     DriverShuffle.starters.execute(new Runnable {
       override def run(): Unit = {
@@ -285,18 +289,22 @@ object Driver {
   private[ha] def run(batch: Batch, owner: Owner): Unit = {
     batch.db.verify(batch.hash)
     val conf = batch.sparkConf
-    val spark = SparkSession.builder().config(conf).getOrCreate()
-    val health = new DriverHealth(batch, owner, spark.sparkContext)
     val shuffle = new DriverShuffle(batch.db.status.application, owner.term, conf, batch.key)
     try {
-      require(spark.version == "3.5.8" &&
-        spark.sparkContext.getConf.get("spark.comet.version") == "1.2.0")
-      println(s"HA DRIVER Spark=${spark.version} Comet=1.2.0 term=${owner.term}")
-      execute(batch, owner, shuffle, spark)
-    } finally {
-      health.close()
-      try shuffle.close() finally spark.stop()
-    }
+      // Resume retention while the replacement starts Spark. Catalog calls,
+      // scheduling and executor startup can otherwise consume the entire gap.
+      if (owner.term > 1 || batch.requireProtection.nonEmpty) shuffle.prepare()
+      val spark = SparkSession.builder().config(conf).getOrCreate()
+      try {
+        val health = new DriverHealth(batch, owner, spark.sparkContext)
+        try {
+          require(spark.version == "3.5.8" &&
+            spark.sparkContext.getConf.get("spark.comet.version") == "1.2.0")
+          println(s"HA DRIVER Spark=${spark.version} Comet=1.2.0 term=${owner.term}")
+          execute(batch, owner, shuffle, spark)
+        } finally health.close()
+      } finally spark.stop()
+    } finally shuffle.close()
   }
 
   private def execute(batch: Batch, owner: Owner, shuffle: DriverShuffle, spark: SparkSession): Unit = {
@@ -309,7 +317,6 @@ object Driver {
       sink.get.publish(decision.get)
       return
     }
-    if (owner.term > 1) shuffle.prepare()
     // Input directories must be immutable snapshots. Recheck file identity without opening
     // data pages on restart. Reuse the admitted schema to avoid Parquet inference jobs.
     batch.inputs.foreach { case (name, path) =>

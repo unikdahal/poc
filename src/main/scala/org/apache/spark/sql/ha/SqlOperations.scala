@@ -226,6 +226,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
               }
             }
           }, leaseMs / 4, leaseMs / 4, TimeUnit.MILLISECONDS)
+          if (required || owner.term > 1) shuffle.prepare()
           // The shared engine keeps its production Comet shuffle policy for
           // unscoped statements. Only this private session needs Spark exchanges
           // for Protect to replace before the native Comet writer runs.

@@ -48,6 +48,7 @@ object RecoverySQL {
     extensions.injectQueryStagePrepRule(s => new Protect(s))
     extensions.injectColumnar(s => new org.apache.spark.sql.execution.ColumnarRule {
       override def preColumnarTransitions = new Protect(s)
+      override def postColumnarTransitions = new FinalizeRetained(s)
     })
   }
 

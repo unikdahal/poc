@@ -17,11 +17,13 @@ import org.apache.spark.sql.catalyst.plans.logical.Statistics
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.comet.CometExecPartition
-import org.apache.spark.sql.comet.execution.shuffle.RecoveryBridge
+import org.apache.spark.sql.comet.execution.shuffle.{RecoveryBridge, RecoveryReducer}
+import org.apache.spark.sql.comet.CometColumnarToRowExec
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AQEShuffleReadExec, AdaptiveSparkPlanExec, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin}
 import org.apache.spark.util.ThreadUtils
@@ -417,6 +419,44 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
     else getShuffleRDD(specs).asInstanceOf[RDD[InternalRow]]
   override protected def withNewChildInternal(newChild: SparkPlan): ProtectedExchange =
     copy(child = newChild)
+}
+
+/** Apply only to the root of a materialized AQE read after normal Comet
+  * conversion. Keep AQE's exact partition specs and the exchange's seal checks. */
+private[ha] final class FinalizeRetained(session: SparkSession) extends Rule[SparkPlan] {
+  private def retained(read: SparkPlan, scope: String): Boolean = read match {
+    case a: AQEShuffleReadExec => retained(a.child, scope)
+    case s: ShuffleQueryStageExec if s.isMaterialized => s.plan match {
+      case p: ProtectedExchange => p.scope == scope && p.supportsColumnar
+      case _ => false
+    }
+    case _ => false
+  }
+
+  override def apply(plan: SparkPlan): SparkPlan = plan match {
+    case agg: HashAggregateExec => agg.child match {
+      case ColumnarToRowExec(read) if QueryScopes.current(session).exists(p => retained(read, p._1)) =>
+        val native = agg.copy(child = read)
+        RecoveryReducer.plan(native).map { op =>
+          val result = RetainedFinalAggregate(read, agg.output, agg.outputPartitioning, op)
+          result.copyTagsFrom(agg)
+          CometColumnarToRowExec(result)
+        }.getOrElse(plan)
+      case _ => plan
+    }
+    case _ => plan
+  }
+}
+
+private case class RetainedFinalAggregate(child: SparkPlan, output: Seq[Attribute],
+    override val outputPartitioning: Partitioning, reducer: RecoveryReducer) extends UnaryExecNode {
+  override def supportsColumnar: Boolean = true
+  override lazy val metrics: Map[String, SQLMetric] = reducer.metrics
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] =
+    child.executeColumnar().asInstanceOf[NativeFrames.Batches].aggregate(reducer)
+  override protected def doExecute(): RDD[InternalRow] = CometColumnarToRowExec(this).execute()
+  override protected def withNewChildInternal(next: SparkPlan): RetainedFinalAggregate =
+    copy(child = next)
 }
 
 private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {

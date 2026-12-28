@@ -10,7 +10,7 @@ import org.apache.comet.shuffle.{CelebornMapOutputPusher, NativeShuffleFrames}
 import org.apache.comet.vector.NativeUtil
 import org.apache.spark.{Partition, SparkContext, TaskContext}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.comet.execution.shuffle.{NativeBatchDecoderIterator, RecoveryWriter}
+import org.apache.spark.sql.comet.execution.shuffle.{NativeBatchDecoderIterator, RecoveryReducer, RecoveryWriter}
 import org.apache.spark.sql.execution.{CoalescedPartitionSpec, ShufflePartitionSpec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -175,7 +175,12 @@ private[ha] object NativeFrames {
   }
 
   final class Batches(sc: SparkContext, remote: Endpoint, seals: Vector[Seal],
-      schema: Array[Byte], specs: Array[ShufflePartitionSpec]) extends RDD[ColumnarBatch](sc, Nil) {
+      schema: Array[Byte], specs: Array[ShufflePartitionSpec],
+      reducer: Option[RecoveryReducer] = None) extends RDD[ColumnarBatch](sc, Nil) {
+    def aggregate(op: RecoveryReducer): Batches =
+      new Batches(sparkContext, remote, seals, schema, specs, Some(op))
+
+    private val partitionCount = specs.length
     private val decode: SQLMetric = SQLMetrics.createNanoTimingMetric(sc, "native recovery decode")
     override def getPartitions: Array[Partition] =
       Array.tabulate(specs.length)(i => RetainedPartition(i, specs(i)))
@@ -185,6 +190,10 @@ private[ha] object NativeFrames {
       val pieces = partition.slices(seals)
         .filter { case (seal, r) => seal.totals(r).bytes > 0 }
       val stream = new Blocks(remote, pieces, ctx)
+      reducer match {
+        case Some(op) => return op.read(stream, ctx, partitionCount, split.index)
+        case None =>
+      }
       val util = new NativeUtil()
       val decoder = try NativeBatchDecoderIterator(stream, decode, new Native(), util,
         tracingEnabled = false, expectedSchema = Some(schema))

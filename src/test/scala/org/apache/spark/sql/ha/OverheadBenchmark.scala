@@ -72,7 +72,7 @@ object OverheadBenchmark {
         observed = df
         val tree = df.queryExecution.executedPlan.treeString
         require(tree.contains("CometNativeScan") && tree.contains("CometNativeShuffle"), tree)
-        require(!tree.contains("ProtectedExchange") && RecoveryMetrics.journalCalls.sum() == calls &&
+        require(!tree.contains("ProtectedExchange") && !tree.contains("SingleReducerExchange") && RecoveryMetrics.journalCalls.sum() == calls &&
           RecoveryMetrics.producedMaps.sum() == produced)
         out
       } else {
@@ -123,6 +123,8 @@ object OverheadBenchmark {
           val plan = observed.queryExecution.executedPlan.treeString.split("\n")
             .takeWhile(!_.contains("== Initial Plan ==")).map(_.take(180)).mkString(" | ")
           println(s"EXECUTED_PLAN $label $plan")
+          if (!control) require(plan.contains("RetainedFinalAggregate"),
+            s"Retained grouped merge left native execution: $plan")
         }
         if (!control) {
           require(RecoveryMetrics.producedMaps.sum() > produced, "Fresh query did not produce protected maps")
@@ -140,6 +142,49 @@ object OverheadBenchmark {
         println(f"PAIR $label $elapsed%.3f $cpuMillis%.3f")
       } else println(f"BENCH $mode $elapsed%.3f $cpuMillis%.3f")
     }
+    // Keep adversarial and fallback cases outside the latency samples. Use
+    // the same data across the unscoped session and both retained owners.
+    def verifyMerges(): Unit = {
+      val mixed = directory + "/nullable"
+      spark.range(0, 16384, 1, 8).selectExpr(
+        "if(id % 23 = 0, null, id % 17) AS k",
+        "if(id % 17 = 0, null, 8192 - id) AS v").write.parquet(mixed)
+      spark.read.parquet(mixed).createOrReplaceTempView("mixed")
+      val query = "SELECT k, sum(v) s, min(v) lo, max(v) hi, count(v) n, count(*) m FROM mixed GROUP BY k"
+      def bag(frame: org.apache.spark.sql.DataFrame) =
+        (frame.schema.json, frame.collect().map(_.toString).sorted.toVector)
+      val expected = bag(spark.sql(query))
+      for ((size, direct) <- Seq((true, true), (false, true), (true, false))) {
+        val session = spark.newSession()
+        session.conf.set("spark.comet.shuffle.enabled", false)
+        session.conf.set("spark.sql.ha.retained.adaptiveFanout.enabled", size)
+        session.conf.set("spark.comet.shuffle.directRead.enabled", direct)
+        session.read.parquet(mixed).createOrReplaceTempView("mixed")
+        val db = new RunStore(url, UUID.randomUUID().toString, creds)
+        try {
+          (1 to 2).foreach { attempt =>
+            val owner = db.admit(Digest(query), 120000, 2).get
+            val remote = new DriverShuffle(db.applicationId, owner.term, conf, key)
+            try {
+              RecoverySQL.execute(session, query, "result", Set("mixed"), remote, db, owner,
+                Map("rangeMaps" -> "2"), required = true) { data =>
+                require(bag(data) == expected, s"Nullable merge failed: $size $direct $attempt")
+                val plan = data.queryExecution.executedPlan.treeString.split("\n")
+                  .takeWhile(!_.contains("== Initial Plan ==")).mkString(" ")
+                require(plan.contains("SingleReducerExchange") == size, plan)
+                if (attempt == 1) require(plan.contains("RetainedFinalAggregate") == direct, plan)
+              }
+              if (attempt == 1) db.retry(owner)
+              else db.publish(owner, "summary", "verified", last = true)
+            } finally remote.close()
+          }
+          val history = db.history
+          require(history.head.produced == 8 && history.last.reused == 8 && history.last.produced == 0)
+        } finally db.close()
+      }
+      println("RETAINED MERGE DIFFERENTIAL PASSED")
+    }
+
     try {
       if (!Files.exists(Paths.get(path))) spark.range(0, rows, 1, 8)
         .selectExpr("id", "id % 4096 AS k").write.parquet(path)
@@ -168,7 +213,7 @@ object OverheadBenchmark {
             val data = spark.sql(sql)
             val result = data.collect()
             val tree = data.queryExecution.executedPlan.treeString
-            require(tree.contains("CometNativeShuffle") && !tree.contains("ProtectedExchange"), tree)
+            require(tree.contains("CometNativeShuffle") && !tree.contains("ProtectedExchange") && !tree.contains("SingleReducerExchange"), tree)
             require(result.length == 4096 && result.map(_.getLong(1)).sum == rows * (rows - 1) / 2)
           }
         })
@@ -194,6 +239,7 @@ object OverheadBenchmark {
           "JOIN (SELECT k FROM bench WHERE id < 3) b ON a.k = b.k")
         require(result.rows == 1 && ops.rows(broadcast, 0).head.getLong(0) ==
           3L * (rows / 4096) + math.min(3L, rows % 4096))
+        verifyMerges()
         println("CONCURRENT PASSED")
       } else {
         (1 to warmups.toInt + repeats.toInt).foreach(_ => measured())

@@ -94,6 +94,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     def roots(p: SparkPlan): Seq[String] = p match {
       case a: AdaptiveSparkPlanExec => roots(a.initialPlan)
       case e: ProtectedExchange => Seq(e.key)
+      case e: SingleReducerExchange => Seq(e.key)
       case _ => p.children.flatMap(roots)
     }
     val initial = plan match {
@@ -101,7 +102,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       case _ => plan
     }
     def covered(p: SparkPlan): Boolean = p match {
-      case _: ProtectedExchange => true
+      case _: ProtectedExchange | _: SingleReducerExchange => true
       case _ => p.children.nonEmpty && p.children.forall(covered)
     }
     if (required) require(covered(initial),
@@ -421,10 +422,28 @@ private case class ProtectedExchange(scope: String, key: String, override val ou
     copy(child = newChild)
 }
 
-/** Apply only to the root of a materialized AQE read after normal Comet
+/** A terminal merge with one physical reducer has no join strategy, skew
+  * split, local read or partition coalescing decision left for AQE. Keep the
+  * same protected producer and reader, without publishing a virtual shuffle
+  * to MapOutputTracker and re-optimizing the logical query between them. */
+private case class SingleReducerExchange(scope: String, key: String,
+    override val outputPartitioning: Partitioning, child: SparkPlan) extends UnaryExecNode {
+  require(outputPartitioning.numPartitions == 1)
+  @transient private lazy val stage = ProtectedExchange(scope, key, outputPartitioning, child,
+    org.apache.spark.sql.execution.exchange.ENSURE_REQUIREMENTS, None)
+  override def output: Seq[Attribute] = child.output
+  override def supportsColumnar: Boolean = stage.supportsColumnar
+  override lazy val metrics: Map[String, SQLMetric] = stage.metrics
+  override protected def doExecuteColumnar(): RDD[ColumnarBatch] = stage.executeColumnar()
+  override protected def doExecute(): RDD[InternalRow] = stage.execute()
+  override protected def withNewChildInternal(next: SparkPlan): SingleReducerExchange = copy(child = next)
+}
+
+/** Apply only to a terminal merge or materialized AQE read after normal Comet
   * conversion. Keep AQE's exact partition specs and the exchange's seal checks. */
 private[ha] final class FinalizeRetained(session: SparkSession) extends Rule[SparkPlan] {
   private def retained(read: SparkPlan, scope: String): Boolean = read match {
+    case p: SingleReducerExchange => p.scope == scope && p.supportsColumnar
     case a: AQEShuffleReadExec => retained(a.child, scope)
     case s: ShuffleQueryStageExec if s.isMaterialized => s.plan match {
       case p: ProtectedExchange => p.scope == scope && p.supportsColumnar
@@ -505,6 +524,9 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
           b.withNewChildren(Seq(materialized))
       }
       val sized = if (recovery.required) RetainedFanout(prepared, session.sessionState.conf) else prepared
+      // RetainedFanout only rewrites a direct file scan -> partial -> final.
+      // Never apply the shortcut to an arbitrary one-partition child.
+      val terminal = if (sized ne prepared) Some(sized.children.head) else None
       sized.transformDown {
         case e: ShuffleExchangeExec if eligible(e) && recovery.worthwhile(e) =>
           val key = keyFor(e)
@@ -519,7 +541,9 @@ private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
             }
             leaf
           }.getOrElse(e.child)
-          val result = ProtectedExchange(token, key, e.outputPartitioning, input,
+          val result = if (e.outputPartitioning.numPartitions == 1 && terminal.exists(_ eq e))
+            SingleReducerExchange(token, key, e.outputPartitioning, input)
+          else ProtectedExchange(token, key, e.outputPartitioning, input,
             e.shuffleOrigin, e.advisoryPartitionSize)
           result.copyTagsFrom(e)
           result

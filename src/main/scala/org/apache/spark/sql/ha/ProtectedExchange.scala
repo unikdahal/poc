@@ -65,6 +65,9 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   // or launches a producer through the tracker.
   private val indexes = scala.collection.mutable.ArrayBuffer.empty[(MapOutputTrackerMaster, Int)]
   private var closed = false
+  private case class Reservation(key: String, layout: Layout, id: Int,
+      registration: Option[RangePipeline.Registration])
+  private var early: Option[Reservation] = None
   def statistics(sc: SparkContext, groups: Vector[Seal], reducers: Int): MapOutputStatistics = synchronized {
     require(!closed, "Expired shuffle statistics")
     val id = sc.newShuffleId()
@@ -82,6 +85,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
   }
   def close(): Unit = synchronized {
     closed = true
+    early.flatMap(_.registration).foreach(_.drain())
     indexes.foreach { case (tracker, id) => tracker.unregisterShuffle(id) }
     indexes.clear()
   }
@@ -113,6 +117,34 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     println(s"HA COVERAGE step=$step roots=${keys.size}")
     if (strict && owner.term == 1) store.recordPlan(owner, step, replay, Codec.encode(keys))
     else if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
+    // Only after fencing the exact step and root. A direct native scan
+    // already has the map count. Start the service RPC while Spark prepares
+    // its SQL execution event and final AQE plan. No Spark job starts here.
+    val conf = SparkSession.active.sparkContext.getConf
+    if (strict && owner.term == 1 && !policy.adaptive &&
+        conf.getBoolean("spark.ha.overlapRegistration", true) &&
+        conf.getBoolean("spark.ha.earlyRegistration", true)) initial match {
+      case a: HashAggregateExec => a.child match {
+        case e: SingleReducerExchange if e.supportsColumnar =>
+          RecoveryBridge.fixedInputMaps(e.child).filter(n =>
+            n > 0 && (policy.width == 0 || n <= policy.width)).foreach { n =>
+            val layout = Layout(n, n, 1, "", native = true)
+            store.reserveLayout(owner, e.key, Codec.encode(layout)).foreach { id =>
+              val pending = RangePipeline.prefetch {
+                val remote = shuffle.writer()
+                RecoveryMetrics.timed("register") {
+                  remote.client.getPartitionLocation(id, n, 1)
+                  ()
+                }
+              }
+              early = Some(Reservation(e.key, layout, id, pending))
+              if (pending.isDefined) RecoveryMetrics.earlyRegistrations.increment()
+            }
+          }
+        case _ =>
+      }
+      case _ =>
+    }
     admitted = true
   }
 
@@ -218,8 +250,12 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
         Layout(rdd.partitions.length, math.max(1, rdd.partitions.length), layout.numPartitions, "")
       case _ => layoutFor(rdd, layout.numPartitions, previous.map(_.width)).copy(native = native)
     }
-    val reserved = if (owner.term == 1 && physical.maps > 0)
-      store.reserveLayout(owner, key, Codec.encode(physical)) else None
+    val prepared = early.filter(_.key == key)
+    prepared.foreach(p => require(p.layout == physical, "Reserved native input layout changed"))
+    val reserved = prepared.map(_.id).orElse {
+      if (owner.term == 1 && physical.maps > 0)
+        store.reserveLayout(owner, key, Codec.encode(physical)) else None
+    }
     val existing = if (owner.term == 1 && reserved.isEmpty && physical.maps > 0)
       Some(savedLayout.getOrElse(throw new IllegalStateException("Missing competing layout")))
     else previous
@@ -283,12 +319,15 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                   first until (first + count), receipts.accept _)
               }
             }
-            RangePipeline.registered(overlap) {
-              RecoveryMetrics.timed("register") {
-                remote.client.getPartitionLocation(id, count, reducers)
-                ()
-              }
-            }(produce())
+            prepared.flatMap(_.registration) match {
+              case Some(pending) => pending.during(produce())
+              case None => RangePipeline.registered(overlap) {
+                RecoveryMetrics.timed("register") {
+                  remote.client.getPartitionLocation(id, count, reducers)
+                  ()
+                }
+              }(produce())
+            }
             RecoveryMetrics.timed("commit")(receipts.commit(remote, id, first))
           }
           val id = seal.shuffle

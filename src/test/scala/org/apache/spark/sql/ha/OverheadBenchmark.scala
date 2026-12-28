@@ -61,6 +61,7 @@ object OverheadBenchmark {
       val before = RecoveryMetrics.nanos
       val calls = RecoveryMetrics.journalCalls.sum()
       val produced = RecoveryMetrics.producedMaps.sum()
+      val registrations = RecoveryMetrics.earlyRegistrations.sum()
       var start = System.nanoTime()
       var cpuStart = cpu.getProcessCpuTime
       var setup = 0.0
@@ -117,6 +118,7 @@ object OverheadBenchmark {
         val phases = RecoveryMetrics.nanos.map { case (k, v) => k -> ((v - before(k)) / 1e6) }
         println("PHASES " + Codec.encode(phases ++ Map(
           "threads_started" -> (threadStats.getTotalStartedThreadCount - threadsBefore).toDouble,
+          "early_registrations" -> (RecoveryMetrics.earlyRegistrations.sum() - registrations).toDouble,
           "transactions" -> (RecoveryMetrics.journalCalls.sum() - calls).toDouble)))
         if (paired && explained.add(control)) {
           val label = if (control) "off" else "retained"

@@ -7,6 +7,33 @@ import org.junit.Assert._
 import org.junit.Test
 
 class RegistrationTest {
+  @Test def earlyRegistrationIsBoundedAndDrainedEvenWithoutAJob(): Unit = {
+    val entered = new CountDownLatch(4)
+    val release = new CountDownLatch(1)
+    val calls = (1 to 4).map { _ =>
+      RangePipeline.prefetch {
+        entered.countDown()
+        assertTrue(release.await(15, TimeUnit.SECONDS))
+      }.get
+    }
+    try {
+      assertTrue(entered.await(10, TimeUnit.SECONDS))
+      assertTrue(RangePipeline.prefetch(fail("Saturated prefetch ran")).isEmpty)
+      val ready = new AtomicBoolean()
+      RangePipeline.registered(overlap = true)(ready.set(true))(())
+      assertTrue(ready.get())
+    } finally {
+      release.countDown()
+      calls.foreach(_.close())
+    }
+    val failed = new IllegalStateException("early RPC")
+    val pending = RangePipeline.prefetch(throw failed).get
+    pending.drain()
+    assertSame(failed, assertThrows(classOf[IllegalStateException], () => pending.during(())))
+    val next = RangePipeline.prefetch(()).get
+    assertEquals(42, next.during(42))
+  }
+
   @Test def producersCanStartButCannotCommitBeforeRegistration(): Unit = {
     val started = new CountDownLatch(1)
     val produced = new CountDownLatch(1)

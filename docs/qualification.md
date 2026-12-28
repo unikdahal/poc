@@ -1,6 +1,6 @@
 # Spark driver recovery qualification
 
-**Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. The same grouped query met the shared-engine target on two runners. The separate-JVM run missed it. Production workload latency remains unqualified. Keep short reads on the ordinary route.
+**Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. Repeated runs of the same grouped query crossed the 10% threshold in both directions. Compare the full latency distribution on the intended deployment. Production workload latency remains unqualified. Keep short reads on the ordinary route.
 
 ## Retained recovery evidence
 
@@ -15,17 +15,21 @@ The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/522
 
 ## What retention costs
 
-The primary comparison alternates a protected and an unprotected session in the **same Spark engine**, with order reversed each pair. Both use the optimized fork, SASL, native Comet and 1 ms push polling. The [prior run](https://github.com/unikdahal/poc/actions/runs/52240495413/job/161548789141) measured 122.36 ms with recovery off and 159.09 ms with retention, a 30.02% median premium.
+The primary comparison alternates a protected and an unprotected session in the **same Spark engine**, with order reversed each pair. Both use the optimized fork, SASL, native Comet and a 1 ms push check interval. The [prior run](https://github.com/unikdahal/poc/actions/runs/52240495413/job/161548789141) measured 122.36 ms with recovery off and 159.09 ms with retention, a 30.02% median premium.
 
-The [native merge run at 839cf14](https://github.com/unikdahal/poc/actions/runs/52287891929/job/161704109431) used Spark 3.5.8, Comet `c0ed423f`, Celeborn `f39003c8` and PostgreSQL. The query aggregates one million Parquet rows into 4,096 keys from eight input files. Both sessions request eight shuffle partitions. The control writes eight destinations and AQE combines them for reading. The protected plan selects one destination before writing, retains all eight map outputs and merges verified IPC in Comet. The executed plans and raw samples are in the job log.
+The query aggregates one million Parquet rows into 4,096 keys from eight files. Both sessions request eight shuffle partitions. The control writes eight destinations and AQE combines them for reading. The protected plan selects one destination before writing, retains all eight map outputs and merges verified IPC in Comet. Every row below uses Spark 3.5.8, Comet `c0ed423f` and PostgreSQL. The first four use Celeborn `f39003c8`. From `02009b2` both sessions use Celeborn `dfbc3b76` with callback-driven mapper completion. The interval remains the fallback for push errors and backpressure.
 
-| Shared engine | Median ms | Mean ms | p95 ms | Maximum ms | Median process CPU ms |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Recovery off | 119.48 | 123.87 | 168.28 | 199.17 | 300 |
-| Retained | 125.61 | 126.54 | 154.62 | 169.17 | 310 |
-| Extra cost | +5.13% | +2.16% | −8.12% | −15.06% | +3.33% |
+| Shared engine run | Off → retained median ms | Median | Mean | p95 | Maximum | Under 10% on all four |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| [839cf14](https://github.com/unikdahal/poc/actions/runs/52287891929/job/161704109431) | 119.48 → 125.61 | +5.13% | +2.16% | −8.12% | −15.06% | Yes |
+| [553fb88](https://github.com/unikdahal/poc/actions/runs/52288837080/job/161707237799) | 145.33 → 152.99 | +5.28% | +3.18% | +3.57% | −9.34% | Yes |
+| [c9f5217](https://github.com/unikdahal/poc/actions/runs/52289642494/job/161709983506) | 138.00 → 152.71 | +10.66% | +9.09% | +11.17% | +8.58% | No |
+| [f5b228c](https://github.com/unikdahal/poc/actions/runs/52336461946/job/161868689681) | 149.07 → 154.71 | +3.78% | +6.52% | −1.22% | +8.95% | Yes |
+| [02009b2](https://github.com/unikdahal/poc/actions/runs/52336994153/job/161873364234) | 113.55 → 125.10 | +10.17% | +8.96% | +12.90% | +11.82% | No |
+| [3cabf8f](https://github.com/unikdahal/poc/actions/runs/52337778990/job/161873717600) | 130.77 → 134.06 | +2.52% | +5.48% | +10.04% | −7.31% | No |
+| [e524034](https://github.com/unikdahal/poc/actions/runs/52338755961/job/161876526310) | 96.23 → 104.12 | +8.20% | +8.92% | +12.21% | +55.36% | No |
 
-An [independent repeat at 553fb88](https://github.com/unikdahal/poc/actions/runs/52288837080/job/161707237799) kept native aggregate planning on takeover. Shared-engine medians were 145.33 ms with recovery off and 152.99 ms with retention. This was **+5.28% median**, +3.18% mean, +3.57% p95 and −9.34% maximum. Median process CPU increased from 385 to 390 ms. The five interrupted runs reused 40 of 40 maps with a 102.33 ms median warm retry. Both jobs reported `PAIRED_BUDGET` success for the measured workload.
+A passing benchmark row only describes the latency measurements. At `553fb88` and `c9f5217` the original scan remained visible on recovery. [Pruning recovered producers](https://github.com/unikdahal/poc/actions/runs/52336461946/job/161868689676) removed it, but the [nullable aggregate test](https://github.com/unikdahal/poc/actions/runs/52336461946/job/161868693073) then caught a fallback to Spark for a recovered COUNT. The serializer needs a schema-only child operator even for an aggregate description. From `decb3c5` each release benchmark retry also checks the final native operator and rejects file scans. Earlier retry timings cannot establish native merge performance.
 
 The runner uses two local Spark cores, five warmups and 40 timed trials per mode. Each fresh retained query gets a new identity, six journal transactions, a new authenticated producer and one seal. The harness checks every key, sum and count. Timing includes admission, source inventory, planning, computation, seal publication, output digest, result publication and shutdown. It excludes engine startup, client transport, remote catalogs, S3 and Arrow delivery. With 40 trials the nearest-rank p99 and p99.9 both equal the sample maximum. Lower observed tails on one runner do not predict a production improvement.
 

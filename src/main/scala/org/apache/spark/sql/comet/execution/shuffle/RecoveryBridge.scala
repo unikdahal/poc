@@ -6,7 +6,7 @@ import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
-import org.apache.spark.sql.comet.{CapturedSQLConf, CometMetricNode, CometNativeExec}
+import org.apache.spark.sql.comet.{CapturedSQLConf, CometHashAggregateExec, CometMetricNode, CometNativeExec, CometNativeScanExec}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampNTZType, TimestampType}
@@ -31,6 +31,20 @@ private[sql] object RecoveryBridge {
         }
         case _ => false
       })
+
+  /** Use the very same partition descriptors as buildNativeContext. Never
+    * force subqueries or DPP when preparing a worker reservation. */
+  def fixedInputMaps(child: SparkPlan): Option[Int] = child match {
+    case a: CometHashAggregateExec => a.child match {
+      case s: CometNativeScanExec if s.scan != null && s.dataFilters.isEmpty &&
+          s.partitionFilters.isEmpty && s.scan.dataFilters.isEmpty && s.scan.partitionFilters.isEmpty &&
+          s.originalPlan.dataFilters.isEmpty && s.originalPlan.partitionFilters.isEmpty &&
+          s.relation.bucketSpec.isEmpty && s.relation.partitionSchema.isEmpty =>
+        Some(s.perPartitionData.length)
+      case _ => None
+    }
+    case _ => None
+  }
 
   def schema(output: Seq[Attribute]): Array[Byte] = {
     val scan = OperatorOuterClass.ShuffleScan.newBuilder()

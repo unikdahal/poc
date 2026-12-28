@@ -81,13 +81,34 @@ private[ha] object RangePipeline {
     new ArrayBlockingQueue[Runnable](MapSlots), ThreadUtils.namedThreadFactory("ha-registration"))
   registrations.allowCoreThreadTimeOut(true)
 
-  private[ha] def registered[A](overlap: Boolean)(register: => Unit)(produce: => A): A = {
-    if (!overlap) {
-      register
-      return produce
+  final class Registration private[RangePipeline] (pending: java.util.concurrent.Future[Unit])
+      extends AutoCloseable {
+    // The normal exit observes the RPC outcome before commit. On cancellation
+    // the scope also joins submissions that never reached a producer.
+    def drain(): Unit = {
+      try com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(pending)
+      catch { case _: ExecutionException => () }
     }
+    override def close(): Unit = {
+      try com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(pending)
+      catch {
+        case failed: ExecutionException => failed.getCause match {
+          case interrupted: InterruptedException =>
+            throw new IllegalStateException("Registration worker interrupted", interrupted)
+          case cause => throw cause
+        }
+      }
+    }
+    def during[A](produce: => A): A = {
+      val value = RunStore.use(this)(_ => produce)
+      if (Thread.currentThread().isInterrupted) throw new InterruptedException()
+      value
+    }
+  }
+
+  private def start(register: => Unit): Registration = {
     val loader = Thread.currentThread().getContextClassLoader
-    val pending = registrations.submit(new Callable[Unit] {
+    new Registration(registrations.submit(new Callable[Unit] {
       override def call(): Unit = {
         val thread = Thread.currentThread()
         val previous = thread.getContextClassLoader
@@ -96,26 +117,27 @@ private[ha] object RangePipeline {
           register
         } finally thread.setContextClassLoader(previous)
       }
-    })
-    // A cancelled job may still have a live client RPC. Join on every exit
-    // before cleanup can release that client. Preserve the original failure.
-    val barrier = new AutoCloseable {
-      override def close(): Unit = {
-        try com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(pending)
-        catch {
-          case failed: ExecutionException => failed.getCause match {
-            case interrupted: InterruptedException =>
-              throw new IllegalStateException("Registration worker interrupted", interrupted)
-            case cause => throw cause
-          }
-        }
-      }
+    }))
+  }
+
+  // At most four early calls in the same bounded pool. Leave room for all
+  // sixteen demand registrations even when the first four RPCs stall.
+  private val early = new Semaphore(4)
+  def prefetch(register: => Unit): Option[Registration] = {
+    if (!early.tryAcquire()) return None
+    try Some(start(try register finally early.release()))
+    catch {
+      case _: RejectedExecutionException => early.release(); None
+      case failure: Throwable => early.release(); throw failure
     }
-    val value = RunStore.use(barrier)(_ => produce)
-    // getUninterruptibly restores the caller's interrupt flag. Surface it
-    // only on success, so cancellation cannot mask the original map failure.
-    if (Thread.currentThread().isInterrupted) throw new InterruptedException()
-    value
+  }
+
+  private[ha] def registered[A](overlap: Boolean)(register: => Unit)(produce: => A): A = {
+    if (overlap) start(register).during(produce)
+    else {
+      register
+      produce
+    }
   }
 
   private final class Capacity(name: String, max: Int) {

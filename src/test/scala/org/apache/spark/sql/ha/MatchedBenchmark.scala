@@ -205,7 +205,16 @@ object MatchedBenchmark {
         require(result.rows == 4096 && reused > 0 && before == RecoveryMetrics.producedMaps.sum())
         println(s"ICEBERG RETRY PASSED reused=$reused produced=0")
       }
-      if (distributed) require(pids.forall(p => ProcessHandle.of(p).isPresent))
+      if (distributed) {
+        val counts = sc.parallelize(1 to 2, 2).barrier().mapPartitions { _ =>
+          require(Endpoint.idleClients <= 8)
+          val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+          while (Endpoint.activeClients != 0 && System.nanoTime() < until) Thread.sleep(100)
+          Iterator.single((ProcessHandle.current().pid(), Endpoint.activeClients))
+        }.collect()
+        require(counts.map(_._1).toSet == pids.toSet && counts.forall(_._2 == 0),
+          "Executor replacement or stale retained clients")
+      }
       // The manager must not wait for its own RPC thread during shutdown.
       val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
       def stuck = Thread.getAllStackTraces.asScala.count { case (_, frames) =>

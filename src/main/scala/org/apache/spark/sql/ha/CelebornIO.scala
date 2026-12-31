@@ -48,20 +48,56 @@ object Endpoint {
     var closing = false
   }
   private val clients = new ConcurrentHashMap[String, Entry]()
+  // An executor used to keep every operation's clients for 30–45 seconds.
+  // Limit idle credentials and associated channels independently of the
+  // submission rate. The task set changes only inside the per-app map lock.
+  private val idle = new java.util.LinkedHashMap[String, Entry]()
   private val cleanup = org.apache.spark.util.ThreadUtils.newDaemonSingleThreadScheduledExecutor("ha-client-cleanup")
-  cleanup.scheduleWithFixedDelay(new Runnable {
-    override def run(): Unit = clients.keySet().asScala.foreach { id =>
-      try clients.computeIfPresent(id, (_, entry) => {
-        if (!entry.driver && entry.tasks.isEmpty &&
-            System.nanoTime() - entry.lastUse > TimeUnit.SECONDS.toNanos(30)) remove(entry)
-        else entry
-      }) catch { case NonFatal(e) =>
-        System.err.println(s"HA CLIENT_CLEANUP_FAILED cause=${e.getClass.getName}")
+  private val IdleNanos = TimeUnit.SECONDS.toNanos(3)
+  private val IdleLimit = 8
+
+  private[ha] def activeClients: Int = clients.size()
+  private[ha] def idleClients: Int = idle.synchronized(idle.size())
+  private def forget(entry: Entry): Unit = idle.synchronized {
+    idle.remove(entry.endpoint.app, entry)
+  }
+  private def trim(): Unit = {
+    var more = true
+    while (more) {
+      val candidate = idle.synchronized {
+        val iterator = idle.values().iterator()
+        if (!iterator.hasNext) None else {
+          val oldest = iterator.next()
+          if (idle.size() <= IdleLimit && System.nanoTime() - oldest.lastUse < IdleNanos) None
+          else {
+            iterator.remove()
+            Some(oldest)
+          }
+        }
+      }
+      // Never acquire a map bin under the idle lock. A task can have
+      // reacquired or even replaced the client since candidate selection.
+      candidate match {
+        case None => more = false
+        case Some(old) =>
+          clients.computeIfPresent(old.endpoint.app, (_, current) => {
+            if ((old eq current) && current.tasks.isEmpty && !current.driver &&
+                !idle.synchronized(idle.containsKey(current.endpoint.app))) {
+              try remove(old) catch { case NonFatal(e) =>
+                System.err.println(s"HA CLIENT_CLEANUP_FAILED cause=${e.getClass.getName}")
+                null
+              }
+            } else current
+          })
       }
     }
-  }, 15L, 15L, TimeUnit.SECONDS)
+  }
+  cleanup.scheduleWithFixedDelay(new Runnable {
+    override def run(): Unit = trim()
+  }, 1L, 1L, TimeUnit.SECONDS)
 
   private def remove(entry: Entry): Entry = {
+    forget(entry)
     if (entry.endpoint.wrapped.nonEmpty) entry.client.shutdown()
     else ShuffleClient.removeInstance(entry.client)
     null
@@ -108,14 +144,21 @@ object Endpoint {
       }
       require(!current.closing, "Retired Celeborn endpoint")
       if (ctx != null && current.tasks.add(ctx.taskAttemptId())) {
+        if (!current.driver) forget(current)
         ctx.addTaskCompletionListener[Unit] { _ =>
+          var pressure = false
           clients.computeIfPresent(ep.app, (_, held) => {
             if (held eq current) {
               held.tasks.remove(ctx.taskAttemptId())
-              held.lastUse = System.nanoTime()
+              if (!held.driver && !held.closing && held.tasks.isEmpty) idle.synchronized {
+                held.lastUse = System.nanoTime()
+                idle.put(ep.app, held)
+                pressure = idle.size() > IdleLimit
+              }
             }
             if (held.closing && held.tasks.isEmpty) remove(held) else held
           })
+          if (pressure) trim()
         }
       }
       current

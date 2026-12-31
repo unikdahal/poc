@@ -60,7 +60,7 @@ def cohort(name, phases, warmups, repeats):
     rc = proc.wait(timeout=900)
     lines = log.read_text(errors="replace").splitlines()
     for line in lines:
-        if line.startswith(("ENGINE ", "MATCHED_PLAN ", "MATCHED PASSED")):
+        if line.startswith(("ENGINE ", "MATCHED_PLAN ", "MATCHED PASSED", "ICEBERG RETRY", "Cross-tenant")):
             print(line, flush=True)
     if rc or "MATCHED PASSED" not in lines:
         print("\n".join(lines[-110:])[-16000:])

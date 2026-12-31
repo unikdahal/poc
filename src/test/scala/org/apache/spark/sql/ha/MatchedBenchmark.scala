@@ -15,9 +15,9 @@ import org.apache.spark.sql.execution.arrow.ArrowConverters
   * Sample CPU across the actual engine and executor processes once per wave.
   */
 object MatchedBenchmark {
-  private val table = "lake.sales.fact"
+  private def table(i: Int) = s"lake.sales.fact$i"
   private val total = 1000000L
-  private val query = s"SELECT k, sum(id), count(*) FROM $table GROUP BY k"
+  private def query(i: Int) = s"SELECT k, sum(id), count(*) FROM ${table(i)} GROUP BY k"
   private val threads = java.lang.management.ManagementFactory.getThreadMXBean
 
   def main(args: Array[String]): Unit = {
@@ -25,7 +25,7 @@ object MatchedBenchmark {
     val distributed = master.startsWith("spark://")
     val width = if (distributed) 4 else 1
     val options = Map("spark.sql.catalog.lake" -> "org.apache.iceberg.spark.SparkCatalog",
-      "spark.sql.catalog.lake.type" -> "hadoop", "icebergReadTables" -> table,
+      "spark.sql.catalog.lake.type" -> "hadoop",
       "celebornRetentionSeconds" -> "600",
       "spark.sql.catalog.lake.warehouse" -> Paths.get(dir, "lake").toUri.toString)
     val conf = new SparkConf(false).setMaster(master).setAppName("matched-recovery")
@@ -81,18 +81,32 @@ object MatchedBenchmark {
       def cpu(pid: Long): Long = ProcessHandle.of(pid).get().info().totalCpuDuration().get().toMillis
       def rss(pid: Long): Long = Files.readAllLines(Paths.get(s"/proc/$pid/status")).asScala
         .find(_.startsWith("VmRSS:")).get.trim.split("\\s+")(1).toLong
-      if (!Files.exists(Paths.get(dir, "lake", "sales", "fact"))) {
-        spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.sales")
-        spark.sql(s"""CREATE TABLE $table (id BIGINT, k BIGINT) USING iceberg
-          TBLPROPERTIES ('read.split.target-size'='4194304', 'write.distribution-mode'='none')""")
-        spark.range(0L, total, 1L, 8).selectExpr("id", "id % 4096 AS k").writeTo(table).append()
-      }
+      spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.sales")
       val variants = phases.split(",").toVector
-      val services = variants.map { arm =>
-        val policies = options ++ Map("requireProtection" -> (arm == "retained").toString,
-          "ordinaryAdaptiveFanout" -> (arm == "optimized").toString)
-        arm -> new SqlOperations(spark, store, key, dir, "matched", policies)
-      }.toMap
+      val services = (0 until width).map { tenant =>
+        val name = table(tenant)
+        if (!spark.catalog.tableExists(name)) {
+          spark.sql(s"""CREATE TABLE $name (id BIGINT, k BIGINT) USING iceberg
+            TBLPROPERTIES ('read.split.target-size'='4194304', 'write.distribution-mode'='none')""")
+          spark.range(0L, total, 1L, 8).selectExpr(s"id + ${4096L * tenant} AS id",
+            "id % 4096 AS k").writeTo(name).append()
+        }
+        variants.map { arm =>
+          val policies = options ++ Map("requireProtection" -> (arm == "retained").toString,
+            "icebergReadTables" -> name, "ordinaryAdaptiveFanout" -> (arm == "optimized").toString)
+          arm -> new SqlOperations(spark, store, key, dir, "matched", policies)
+        }.toMap
+      }
+      if (distributed && variants.contains("optimized")) {
+        val id = OperationId("tenant0", "reader", UUID.randomUUID())
+        try {
+          services(0)("optimized").stream(id, query(1), StreamMode.Ordinary)(_ => ())
+          sys.error("Cross-tenant table access unexpectedly succeeded")
+        } catch {
+          case e: IllegalArgumentException if e.getMessage.contains("Input not authorized") =>
+            println("Cross-tenant table access denied")
+        }
+      }
       val rng = new Random(seed.toLong)
       val seen = new java.util.concurrent.ConcurrentHashMap[String, java.lang.Boolean]()
       def wave(arm: String, iteration: Int): Unit = {
@@ -116,7 +130,7 @@ object MatchedBenchmark {
               var first = 0L
               barrier.await(60, TimeUnit.SECONDS)
               val begin = System.nanoTime()
-              val result = services(arm).streamObserved(id, query,
+              val result = services(tenant)(arm).streamObserved(id, query(tenant),
                 if (retained) StreamMode.ShuffleOnly else StreamMode.Ordinary, p => plan = p) { page =>
                 if (first == 0L) first = System.nanoTime()
                 pages += page.ipc
@@ -135,7 +149,7 @@ object MatchedBenchmark {
         val registrations = RecoveryMetrics.earlyRegistrations.sum() - early
         val maps = RecoveryMetrics.producedMaps.sum() - produced
         require(RecoveryMetrics.restoredMaps.sum() == reused)
-        work.foreach { case (_, _, pages, plan) =>
+        work.zipWithIndex.foreach { case ((_, _, pages, plan), tenant) =>
           val tree = plan.treeString.split("== Initial Plan ==")(0)
           if (seen.putIfAbsent(arm, true) == null) println(s"MATCHED_PLAN $arm " + tree.replace('\n', ' ').take(1800))
           require(tree.contains("CometIcebergNativeScan"), tree)
@@ -151,7 +165,7 @@ object MatchedBenchmark {
               val n = (total - 1 - k) / 4096 + 1
               require(k >= 0 && k < 4096 && !keys.get(k.toInt))
               keys.set(k.toInt)
-              require(row.getLong(2) == n && row.getLong(1) == n * k + n * (n - 1) / 2 * 4096)
+              require(row.getLong(2) == n && row.getLong(1) == n * (k + tenant * 4096L) + n * (n - 1) / 2 * 4096)
             }
           }
           require(keys.cardinality() == 4096)
@@ -167,6 +181,29 @@ object MatchedBenchmark {
       }
       for (iteration <- -warmups.toInt until trials.toInt) {
         rng.shuffle(variants).foreach(arm => wave(arm, iteration))
+      }
+      // Run last so no timed cohort sees a different snapshot. A failed
+      // callback leaves all maps sealed and no successful publication.
+      if (phases == "retained") {
+        val service = services(0)("retained")
+        val id = OperationId("tenant0", "reader", UUID.randomUUID())
+        val interrupted = new IllegalStateException("consumer disconnected")
+        try {
+          service.stream(id, query(0), StreamMode.ShuffleOnly)(_ => throw interrupted)
+          sys.error("Expected interrupted delivery")
+        } catch { case e: IllegalStateException if e eq interrupted => () }
+        spark.sql(s"INSERT INTO ${table(0)} VALUES (12345, 10000)")
+        require(spark.table(table(0)).count() == total + 1)
+        val before = RecoveryMetrics.producedMaps.sum()
+        val hits = RecoveryMetrics.restoredMaps.sum()
+        val result = service.streamObserved(id, query(0), StreamMode.ShuffleOnly, plan => {
+          val executed = plan.treeString.split("== Initial Plan ==")(0)
+          require(executed.contains("RetainedInput") && executed.contains("RetainedFinalAggregate") &&
+            !executed.contains("CometIcebergNativeScan") && !executed.contains("BatchScan"), executed)
+        })(_ => ())
+        val reused = RecoveryMetrics.restoredMaps.sum() - hits
+        require(result.rows == 4096 && reused > 0 && before == RecoveryMetrics.producedMaps.sum())
+        println(s"ICEBERG RETRY PASSED reused=$reused produced=0")
       }
       if (distributed) require(pids.forall(p => ProcessHandle.of(p).isPresent))
       // The manager must not wait for its own RPC thread during shutdown.

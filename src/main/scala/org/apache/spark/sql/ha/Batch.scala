@@ -43,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/d838d161ea710ead92c303cb7688c6ec0ed3eade",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/6eba05637f3c0b30fe174a9ba7f3963681e43220",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -152,6 +152,10 @@ private[ha] object Batch {
     // Share only Netty outbound I/O loops. Channels and credentials remain per attempt.
     val loopsKey = "celeborn.client.io.shareEventLoops.enabled"
     if (!ce.contains(loopsKey)) ce.set(loopsKey, "true")
+    // Reuse an idle listener exclusively. Each retained term brings its own
+    // authenticated endpoint, manager state and SASL credential.
+    val reuse = "celeborn.client.retained.reuseListener.enabled"
+    if (!ce.contains(reuse)) ce.set(reuse, "true")
     val interval = "celeborn.client.push.limit.inFlight.sleepInterval"
     if (!ce.contains(interval)) ce.set(interval, "1ms")
     // Each retained query has a private manager, service RPC environment and

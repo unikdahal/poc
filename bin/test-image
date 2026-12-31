@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 : "${1:?Usage: bin/test-image IMAGE}"
 : "${CELEBORN_HOME:?Use the distribution from bin/build-forks}"
 dist=$(cd "$CELEBORN_HOME" && pwd -P)
-[[ $(cat "$dist/REVISION") == d838d161ea710ead92c303cb7688c6ec0ed3eade ]]
+[[ $(cat "$dist/REVISION") == 6eba05637f3c0b30fe174a9ba7f3963681e43220 ]]
 "${HA_CONTAINER_CLI:-docker}" run --rm --network=none --hostname localhost -i \
   -v "$dist:/celeborn:ro,z" -v "$PWD/examples/rollup.properties:/tmp/job.properties:ro,z" \
   --entrypoint /bin/bash "$1" -s <<'CONTAINER'

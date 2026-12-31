@@ -2,6 +2,24 @@
 
 **Staging only.** The only protected shuffle path is authenticated Celeborn retention. The system can preserve a completed range across a driver failure while its worker files remain readable. It cannot inherit running tasks or restore lost copies. A query without a reusable sealed exchange can repeat all work. Repeated runs of the same grouped query crossed the 10% threshold in both directions. Compare the full latency distribution on the intended deployment. Production workload latency remains unqualified. Keep short reads on the ordinary route.
 
+## Matched Iceberg cost gate
+
+The [matched runner](../bin/test-matched) measures the actual SqlOperations provisional Arrow stream on Spark 3.5.8. It runs with PostgreSQL and authenticated Celeborn, a Hadoop Iceberg catalog, local Parquet data and a pinned optimized Comet build. Each one-million-row tenant table has different expected aggregates. Queries use a common request UUID across tenants in a wave and a new UUID on every wave. The distributed test checks table grants, both executor PIDs, recovery after an interrupted consumer and removal of idle clients.
+
+| Arm | Writer destinations | Retention and journal |
+| --- | ---: | --- |
+| ordinary | 8 | None |
+| optimized | 1 | None |
+| retained | 1 | Authenticated, with a new operation and verified seal |
+
+The optimized arm is the denominator for the HA cost gate. This controls for the number of destinations. The writers, authentication paths and final merge implementations still differ. The existing stock comparison measures the full change against the original fork. Both checks remain mandatory.
+
+The runner shuffles the order within a round using seed 358. The single-engine cohort runs 20 warmups and 120 rounds. Two standalone workers run four concurrent tenants per arm for eight warmups and 30 rounds. Each worker hosts one executor JVM. All processes share one runner. Elapsed time includes tenant admission, catalog resolution, Spark execution, Arrow encoding and synchronous delivery. The first callback stops the first-batch timer. Result validation and plan inspection run outside the timed call. Each arm must return every key with the correct count and sum. PostgreSQL traffic must remain zero for ordinary reads. A warm retry after a new Iceberg commit must reuse the original maps without scanning again.
+
+Each job publishes JSON for every wave including warmups. Inspect `shared.json` for latency and CPU, and the two fresh JVM cohorts for memory. The [release check](../bin/qualify-cost) requires less than 10% additional median, mean, p95, p99, maximum, median time to first batch, mean combined driver and executor CPU per query, and sampled driver and executor RSS. CPU is process time across a wave. RSS is sampled after waves, so brief peaks can be missed. Fresh JVM measurements exclude the final retry. The gate rejects missing and nonfinite samples. The sample size cannot establish a production p99.9.
+
+The data path ends at the service callback. Flight RPC, remote object storage, production Polaris credential vending, worker-host network latency, and competing node loads require staging evidence. A failed budget blocks rollout even when correctness tests pass. Preserve every sample and gate report with the release revision.
+
 ## Retained recovery evidence
 
 The [retention run at cfde075](https://github.com/unikdahal/poc/actions/runs/52238161114) used Spark 3.5.8, Comet `c0ed423f` and Celeborn `0121f4e0`. All 19 jobs passed. The following drill table predates the later conditional timeout and authenticated manager RPC changes. The [master and worker suite at 4dbbb2d](https://github.com/unikdahal/poc/actions/runs/52239530427/job/161545592646) verified the conditional deletion through Raft message conversion, the stale timeout decision and the reader identity checks on Celeborn `70c9edf6`. Keep the tested commit, release checksum, image digest, logs, build inputs and timings with each deployment.

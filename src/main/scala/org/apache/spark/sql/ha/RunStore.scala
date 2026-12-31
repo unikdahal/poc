@@ -536,10 +536,45 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
       case None => update(db, "insert into ha_artifacts values (?,?,?,?)", id, key, RunStore.pack(value), Digest(value))
     }
 
-  /** A single two-row INSERT either pins both values or pins neither. */
+  /** Only the first successful insert may dispatch a prefetch. A lost response
+    * leaves an allocated, unpublished id. A subsequent attempt must never
+    * infer ownership of that id merely from the presence of the layout.
+    */
+  private[ha] def reservePlan(owner: Owner, step: String, replay: String,
+      roots: String, exchange: String, layout: String): Option[Int] = {
+    require(owner.term == 1 && exchange.matches("[a-f0-9]{64}"))
+    val descriptor = s"layout/$exchange"
+    val entries = Vector(s"replay/$step" -> replay, s"roots/$step" -> roots, descriptor -> layout)
+    def reconcile(): Option[Int] = owned(owner) { db =>
+      val exists = get(db, descriptor).isDefined
+      entries.foreach { case (key, value) => insert(db, key, value) }
+      if (exists) None else Some(nextId(db))
+    }
+    if (!postgres) reconcile()
+    else {
+      val values = entries.flatMap { case (key, value) =>
+        Seq(key, RunStore.pack(value), Digest(value))
+      }
+      var reserved = Option.empty[Int]
+      insertOnce { db =>
+        reserved = one(db, fence("update") + """,
+          saved as (insert into ha_artifacts (run_id,item,payload,digest)
+            select run_id,p.item,p.payload,p.digest from live cross join
+              (values (?,?,?),(?,?,?),(?,?,?)) as p(item,payload,digest) returning run_id)
+          update ha_runs r set next_shuffle=r.next_shuffle+1
+          from (select run_id from saved group by run_id having count(*)=3) s
+          where r.run_id=s.run_id returning r.next_shuffle-1""",
+          (Seq[Any](id, owner.term, owner.token) ++ values): _*)(_.getInt(1))
+        if (reserved.isEmpty) throw new Fenced
+      } { reserved = reconcile() }
+      reserved
+    }
+  }
+
   private[ha] def recordPlan(owner: Owner, step: String, replay: String, roots: String): Unit =
     recordPair(owner, s"replay/$step", replay, s"roots/$step", roots)
 
+  /** A single two-row INSERT either pins both values or pins neither. */
   private[ha] def recordPair(owner: Owner, identity: String, replay: String,
       exchanges: String, roots: String): Unit = {
     require(identity != exchanges)

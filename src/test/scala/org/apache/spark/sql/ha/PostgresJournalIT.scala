@@ -54,7 +54,24 @@ object PostgresJournalIT {
         registered.recordPair(first, "iceberg/a", "pin", "iceberg-inputs/result", "set")
         require(Try(registered.recordPair(first, "iceberg/b", "pin", "iceberg-inputs/result", "changed")).isFailure)
         require(registered.read("iceberg/b").isEmpty)
+        val fixed = Digest("fixed")
+        def reserve(db: RunStore, step: String, exchange: String, value: String = "maps") =
+          db.reservePlan(first, step, "semantics", "roots", exchange, value)
+        val reservations = (1 to 16).map(_ => workers.submit(new Callable[Option[Int]] {
+          def call(): Option[Int] = reserve(registered, "fixed", fixed)
+        })).flatMap(_.get(15, TimeUnit.SECONDS))
+        require(reservations == Seq(1))
+        require(Try(reserve(registered, "conflict", fixed, "different")).isFailure)
+        require(registered.read("roots/conflict").isEmpty && registered.read("replay/conflict").isEmpty)
+        val lost = Digest("lost")
+        PostgresCommitLoss(url, props, registered.id)(db => { reserve(db, "lost", lost); () })
+        require(registered.read(s"layout/$lost").contains("maps") &&
+          registered.read("roots/lost").contains("roots") &&
+          registered.read("replay/lost").contains("semantics"))
+        require(reserve(registered, "lost", lost).isEmpty && registered.allocate(first) == 3)
         registered.retry(first)
+        require(Try(reserve(registered, "late", Digest("late"))).failed.get.isInstanceOf[Fenced])
+        require(registered.read("replay/late").isEmpty)
         val next = registered.admission("registered", 60000, 2, Some(Digest("domain") -> "")).get
         require(!registered.takeFreshOperation(next))
         require(Try(registered.recordPair(first, "iceberg/c", "pin", "new", "set")).failed.get.isInstanceOf[Fenced])

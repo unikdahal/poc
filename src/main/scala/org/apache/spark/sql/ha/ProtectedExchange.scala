@@ -115,36 +115,38 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     println(s"HA OPERATORS step=$step names=${names.distinct.mkString(",")}")
     val keys = roots(plan)
     println(s"HA COVERAGE step=$step roots=${keys.size}")
-    if (strict && owner.term == 1) store.recordPlan(owner, step, replay, Codec.encode(keys))
-    else if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
-    // Only after fencing the exact step and root. A direct native scan
-    // already has the map count. Start the service RPC while Spark prepares
-    // its SQL execution event and final AQE plan. No Spark job starts here.
-    val conf = SparkSession.active.sparkContext.getConf
-    if (strict && owner.term == 1 && !policy.adaptive &&
-        conf.getBoolean("spark.ha.overlapRegistration", true) &&
-        conf.getBoolean("spark.ha.earlyRegistration", true)) initial match {
-      case a: HashAggregateExec => a.child match {
-        case e: SingleReducerExchange if e.supportsColumnar =>
-          RecoveryBridge.fixedInputMaps(e.child).filter(n =>
-            n > 0 && (policy.width == 0 || n <= policy.width)).foreach { n =>
-            val layout = Layout(n, n, 1, "", native = true)
-            store.reserveLayout(owner, e.key, Codec.encode(layout)).foreach { id =>
-              val pending = RangePipeline.prefetch {
-                val remote = shuffle.writer()
-                RecoveryMetrics.timed("register") {
-                  remote.client.getPartitionLocation(id, n, 1)
-                  ()
-                }
-              }
-              early = Some(Reservation(e.key, layout, id, pending))
-              if (pending.isDefined) RecoveryMetrics.earlyRegistrations.increment()
-            }
-          }
-        case _ =>
+    if (strict && owner.term == 1) {
+      // Pin the semantic contract, roots and fixed layout under a single
+      // owner fence. Start the service RPC only after that commit returns.
+      val conf = SparkSession.active.sparkContext.getConf
+      val eager = !policy.adaptive && conf.getBoolean("spark.ha.overlapRegistration", true) &&
+        conf.getBoolean("spark.ha.earlyRegistration", true)
+      val candidate = initial match {
+        case a: HashAggregateExec if eager => a.child match {
+          case e: SingleReducerExchange if e.supportsColumnar =>
+            RecoveryBridge.fixedInputMaps(e.child)
+              .filter(n => n > 0 && (policy.width == 0 || n <= policy.width))
+              .map(n => e.key -> Layout(n, n, 1, "", native = true))
+          case _ => None
+        }
+        case _ => None
       }
-      case _ =>
-    }
+      candidate match {
+        case Some((key, layout)) =>
+          store.reservePlan(owner, step, replay, Codec.encode(keys), key, Codec.encode(layout)).foreach { id =>
+            val pending = RangePipeline.prefetch {
+              val remote = shuffle.writer()
+              RecoveryMetrics.timed("register") {
+                remote.client.getPartitionLocation(id, layout.maps, 1)
+                ()
+              }
+            }
+            early = Some(Reservation(key, layout, id, pending))
+            if (pending.isDefined) RecoveryMetrics.earlyRegistrations.increment()
+          }
+        case None => store.recordPlan(owner, step, replay, Codec.encode(keys))
+      }
+    } else if (strict) store.record(owner, s"roots/$step", Codec.encode(keys))
     admitted = true
   }
 

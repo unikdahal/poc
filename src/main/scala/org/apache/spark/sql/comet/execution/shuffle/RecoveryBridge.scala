@@ -6,7 +6,7 @@ import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
-import org.apache.spark.sql.comet.{CapturedSQLConf, CometHashAggregateExec, CometMetricNode, CometNativeExec, CometNativeScanExec}
+import org.apache.spark.sql.comet.{CapturedSQLConf, CometHashAggregateExec, CometIcebergNativeScanExec, CometMetricNode, CometNativeExec, CometNativeScanExec}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampNTZType, TimestampType}
@@ -40,6 +40,11 @@ private[sql] object RecoveryBridge {
           s.partitionFilters.isEmpty && s.scan.dataFilters.isEmpty && s.scan.partitionFilters.isEmpty &&
           s.originalPlan.dataFilters.isEmpty && s.originalPlan.partitionFilters.isEmpty &&
           s.relation.bucketSpec.isEmpty && s.relation.partitionSchema.isEmpty =>
+        Some(s.perPartitionData.length)
+      case s: CometIcebergNativeScanExec if s.originalPlan != null &&
+          s.runtimeFilters.isEmpty && s.originalPlan.runtimeFilters.isEmpty =>
+        // The real native writer uses this same lazy array. Never touch it
+        // before runtime filters have run, or for an already pruned producer.
         Some(s.perPartitionData.length)
       case _ => None
     }

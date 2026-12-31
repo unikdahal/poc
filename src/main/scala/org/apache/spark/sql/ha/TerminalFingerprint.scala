@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Max, Min, Partial, Sum}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, ShuffleExchangeExec}
@@ -40,12 +41,16 @@ private[ha] object TerminalFingerprint {
           a.aggregateAttributes.forall(column) && a.resultExpressions.forall(column) => a
       case _ => return None
     }
-    val scan = agg.child match {
+    val descriptor = agg.child match {
       case s: FileSourceScanExec if s.partitionFilters.isEmpty && s.dataFilters.isEmpty &&
           s.optionalBucketSet.isEmpty && s.optionalNumCoalescedBuckets.isEmpty &&
           s.tableIdentifier.isEmpty && s.relation.bucketSpec.isEmpty &&
           s.relation.partitionSchema.isEmpty && s.output.forall(column) &&
-          s.relation.fileFormat.getClass == classOf[ParquetFileFormat] => s
+          s.relation.fileFormat.getClass == classOf[ParquetFileFormat] =>
+        (Replay.parquet(s.relation), s.requiredSchema.json, s.disableBucketedScan)
+      case s: BatchScanExec if s.output.forall(column) =>
+        val table = RetainedFanout.pinned(s).getOrElse(return None)
+        ("iceberg/" + Replay.iceberg(table), s.scan.readSchema().json, false)
       case _ => return None
     }
     val functions = agg.aggregateExpressions
@@ -65,7 +70,7 @@ private[ha] object TerminalFingerprint {
     val slots = mutable.Map.empty[ExprId, Int]
     def slot(id: ExprId): Int = slots.getOrElseUpdate(id, slots.size)
     def field(a: Attribute) = (slot(a.exprId), a.name, a.dataType.typeName, a.nullable)
-    val input = scan.output.map(field)
+    val input = agg.child.output.map(field)
     val grouping = agg.groupingExpressions.map(a => field(a.toAttribute))
     val operations = functions.map { e =>
       val f = e.aggregateFunction
@@ -77,7 +82,7 @@ private[ha] object TerminalFingerprint {
       (f.getClass.getName, mode, slot(e.resultId), args,
         f.aggBufferAttributes.map(field), f.inputAggBufferAttributes.map(field))
     }
-    val source = (Replay.parquet(scan.relation), scan.requiredSchema.json, scan.disableBucketedScan, input)
+    val source = (descriptor._1, descriptor._2, descriptor._3, input)
     val buffers = (agg.aggregateAttributes.map(field), agg.output.map(field))
     val routes = hash.expressions.map(e => field(e.asInstanceOf[AttributeReference]))
     Some(Codec.digest(("terminal-hash-1-v1", step, replay, source, grouping, operations, buffers, routes)))

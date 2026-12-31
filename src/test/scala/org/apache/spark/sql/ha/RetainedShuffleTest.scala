@@ -16,6 +16,26 @@ class RetainedShuffleTest {
     finally Files.delete(path)
   }
 
+  @Test def onlySizePinnedIcebergScansWithCompleteStatistics(): Unit = {
+    val summary = new java.util.HashMap[String, String]()
+    def estimate = RetainedFanout.summaryBytes(summary)
+    assertEquals(None, estimate)
+    summary.put("total-files-size", "1048576")
+    summary.put("total-records", "500")
+    assertEquals(None, estimate)
+    summary.put("total-delete-files", "0")
+    assertEquals(Some(1048576L), estimate)
+    Seq("1", "-1", "unknown").foreach { v =>
+      summary.put("total-delete-files", v)
+      assertEquals(None, estimate)
+    }
+    summary.put("total-delete-files", "0")
+    Seq("0", "-99", "18446744073709551615").foreach { v =>
+      summary.put("total-files-size", v)
+      assertEquals(None, estimate)
+    }
+  }
+
   @Test def scopedCredentials(): Unit = withKey { key =>
     val run = "ha" + "1" * 32
     val first = RetainedApplication.name(run, 1)

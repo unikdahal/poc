@@ -548,7 +548,13 @@ private case class RetainedFinalAggregate(child: SparkPlan, output: Seq[Attribut
 
 private[ha] final class Protect(session: SparkSession) extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = QueryScopes.current(session) match {
-    case None => plan
+    case None =>
+      // Optional ordinary-session optimization. No scope, journal, or private
+      // writer. Spark and Comet still own this shuffle end to end.
+      val conf = session.sessionState.conf
+      if (conf.getConfString("spark.sql.ha.ordinary.adaptiveFanout.enabled", "false").toBoolean)
+        RetainedFanout(plan, conf)
+      else plan
     case Some((token, recovery)) =>
       // A parent has the same computation whether its input has already been sealed,
       // is still a Spark exchange, or was re-planned as an adaptive query stage.

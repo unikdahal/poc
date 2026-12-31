@@ -120,7 +120,7 @@ try:
                 if variant == "off":
                     assert all(p["transactions"] == 0 for p in records)
                 elif args.postgres and args.rows == 1000000:
-                    assert all(p["transactions"] == 6 for p in records), "Fresh retained journal shape changed"
+                    assert all(p["transactions"] == 5 for p in records), "Fresh retained journal shape changed"
                     assert all(p["early_registrations"] == 1 for p in records), "Fixed-input registration was deferred"
                 slowest = max(range(len(samples)), key=samples.__getitem__)
                 print("PAIRED_PHASES", json.dumps(dict(mode=variant, slowest_trial=slowest + 1,

@@ -113,6 +113,7 @@ object MatchedBenchmark {
         val retained = arm == "retained"
         val barrier = new CyclicBarrier(width)
         val handle = UUID.randomUUID()
+        val phasesBefore = RecoveryMetrics.nanos
         val tx = RecoveryMetrics.journalCalls.sum()
         val early = RecoveryMetrics.earlyRegistrations.sum()
         val produced = RecoveryMetrics.producedMaps.sum()
@@ -145,6 +146,9 @@ object MatchedBenchmark {
         val cpuDriver = cpu(driver) - driverCpu
         val cpuExecutor = pids.map(cpu).sum - executorCpu
         val started = threads.getTotalStartedThreadCount - before
+        val phaseMs = RecoveryMetrics.nanos.map { case (name, ns) =>
+          name -> ((ns - phasesBefore(name)) / 1e6 / width)
+        }
         val calls = RecoveryMetrics.journalCalls.sum() - tx
         val registrations = RecoveryMetrics.earlyRegistrations.sum() - early
         val maps = RecoveryMetrics.producedMaps.sum() - produced
@@ -170,14 +174,14 @@ object MatchedBenchmark {
           }
           require(keys.cardinality() == 4096)
         }
-        if (retained) require(calls > 0 && registrations == width && maps >= width,
+        if (retained) require(calls == 5L * width && registrations == width && maps >= width,
           s"transactions=$calls early=$registrations maps=$maps")
         else require(calls == 0 && registrations == 0 && maps == 0)
         println("WAVE " + Codec.encode(Map[String, Any]("arm" -> arm, "round" -> iteration,
           "elapsed_ms" -> work.map(_._1), "first_ms" -> work.map(_._2), "wall_ms" -> wall,
           "driver_cpu_ms" -> cpuDriver, "executor_cpu_ms" -> cpuExecutor,
           "driver_rss_kib" -> rss(driver), "executor_rss_kib" -> pids.map(rss).sum,
-          "threads" -> started, "transactions" -> calls, "maps" -> maps)))
+          "threads" -> started, "transactions" -> calls, "maps" -> maps, "phase_ms" -> phaseMs)))
       }
       for (iteration <- -warmups.toInt until trials.toInt) {
         rng.shuffle(variants).foreach(arm => wave(arm, iteration))

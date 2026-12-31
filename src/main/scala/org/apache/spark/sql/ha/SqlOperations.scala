@@ -133,17 +133,17 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       (consume: ArrowBatch => Unit): StreamResult = admitted(id) {
     mode match {
       case StreamMode.Ordinary =>
-        val frame = ordinaryPlan(id, sql)
-        val output = deliverOrdinary(id, frame, () => (), consume)
+        val frame = RecoveryMetrics.timed("planning")(ordinaryPlan(id, sql))
+        val output = RecoveryMetrics.timed("collect")(deliverOrdinary(id, frame, () => (), consume))
         observe(frame.queryExecution.executedPlan)
         output
       case StreamMode.ShuffleOnly =>
         run[StreamResult](id, sql, durable = false, _ =>
           throw new IllegalStateException("Cannot resume a provisional stream")) {
           (db, owner, data, _, check) =>
-            val output = ArrowResults.stream(data, limits, check, consume)
+            val output = RecoveryMetrics.timed("collect")(ArrowResults.stream(data, limits, check, consume))
             observe(data.queryExecution.executedPlan)
-            db.publish(owner, "stream", Codec.digest(output), last = true)
+            RecoveryMetrics.timed("publish")(db.publish(owner, "stream", Codec.digest(output), last = true))
             output
         }
     }
@@ -284,7 +284,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         } finally {
           if (timer != null) timer.cancel(true)
           sc.setLocalProperties(saved)
-          shuffle.close()
+          RecoveryMetrics.timed("teardown")(shuffle.close())
         }
     }
   }

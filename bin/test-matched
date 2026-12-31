@@ -84,6 +84,11 @@ def cohort(name, phases, warmups, repeats):
         metrics["cpu_ms"] = metrics["driver_cpu_ms"] + metrics["executor_cpu_ms"]
         for field in ("driver_rss_kib", "executor_rss_kib"):
             metrics[field] = max(w[field] for w in samples)
+        slowest = max(samples, key=lambda w: max(w["elapsed_ms"]))
+        print("PHASES", name, arm, json.dumps(dict(
+            median={k: round(statistics.median(w["phase_ms"][k] for w in samples), 3)
+                    for k in slowest["phase_ms"]},
+            slowest_round=slowest["round"], slowest=slowest["phase_ms"])), flush=True)
         print("METRICS", name, arm, json.dumps(metrics), flush=True)
         result[arm] = metrics
     return result

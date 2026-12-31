@@ -123,16 +123,26 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
   /** The consumer must discard provisional rows after any failure. Only
     * durable execution offers acknowledged, resumable delivery. */
   def stream(id: OperationId, sql: String, mode: StreamMode)
+      (consume: ArrowBatch => Unit): StreamResult =
+    streamObserved(id, sql, mode, _ => ())(consume)
+
+  // Trusted engine observer. Read the final physical plan while the operation
+  // still owns its scope. No SQL or plan text is sent to the caller.
+  private[ha] def streamObserved(id: OperationId, sql: String, mode: StreamMode,
+      observe: org.apache.spark.sql.execution.SparkPlan => Unit)
       (consume: ArrowBatch => Unit): StreamResult = admitted(id) {
     mode match {
       case StreamMode.Ordinary =>
         val frame = ordinaryPlan(id, sql)
-        deliverOrdinary(id, frame, () => (), consume)
+        val output = deliverOrdinary(id, frame, () => (), consume)
+        observe(frame.queryExecution.executedPlan)
+        output
       case StreamMode.ShuffleOnly =>
         run[StreamResult](id, sql, durable = false, _ =>
           throw new IllegalStateException("Cannot resume a provisional stream")) {
           (db, owner, data, _, check) =>
             val output = ArrowResults.stream(data, limits, check, consume)
+            observe(data.queryExecution.executedPlan)
             db.publish(owner, "stream", Codec.digest(output), last = true)
             output
         }
@@ -143,6 +153,8 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
     require(!required && sql.trim.nonEmpty && sql.length <= 1024 * 1024,
       "Cannot run provisional statement")
     val session = parent.newSession()
+    options.get("ordinaryAdaptiveFanout").foreach(value =>
+      session.conf.set("spark.sql.ha.ordinary.adaptiveFanout.enabled", value.toBoolean))
     session.withActive {
       sc.setJobGroup(id.run + "-ordinary", "Interactive planning", interruptOnCancel = true)
       Replay.checkText(sql)

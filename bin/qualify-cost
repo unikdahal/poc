@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Fail closed on missing evidence, mismatched commits and resource regressions."""
+import json
+import math
+import os
+from pathlib import Path
+
+missed = []
+for mode in ("matched", "distributed"):
+    report = json.loads((Path("target") / mode / "summary.json").read_text())
+    assert report["mode"] == mode and report["sha"] == os.environ["GITHUB_SHA"]
+    for field in ("median_ms", "mean_ms", "first_ms", "p95_ms", "p99_ms", "p100_ms", "cpu_ms",
+                  "driver_rss_kib", "executor_rss_kib"):
+        if field == "executor_rss_kib" and mode == "matched":
+            continue
+        values = report["isolated" if field.endswith("_kib") else "shared"]
+        a, b = (values[k][field] for k in ("optimized", "retained"))
+        assert a > 0 and b > 0 and math.isfinite(a + b)
+        change = 100 * (b / a - 1)
+        print(f"{mode} {field} {a:.3f} -> {b:.3f} {change:+.2f}%")
+        if change >= 10:
+            missed.append(f"{mode}/{field}")
+if missed:
+    raise SystemExit("Canary blocked. At least 10% overhead on " + ", ".join(missed))

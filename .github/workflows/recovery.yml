@@ -149,7 +149,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        suite: [benchmark, release, kubernetes, retained-full, retained-lease, s3, routed, gateways, promotion, adbc, planner, kyuubi, polaris, image, retained-partial, concurrent]
+        suite: [matched, distributed, benchmark, release, kubernetes, retained-full, retained-lease, s3, routed, gateways, promotion, adbc, planner, kyuubi, polaris, image, retained-partial, concurrent]
     name: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -192,6 +192,15 @@ jobs:
       - name: Build test harness
         if: matrix.suite != 'release' && matrix.suite != 'gateways' && matrix.suite != 'adbc' && matrix.suite != 'routed' && matrix.suite != 'kyuubi'
         run: bin/ci-maven -DskipTests package
+      - if: matrix.suite == 'matched' || matrix.suite == 'distributed'
+        run: bin/test-matched --postgres ${{ matrix.suite == 'distributed' && '--distributed' || '' }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always() && (matrix.suite == 'matched' || matrix.suite == 'distributed')
+        with:
+          name: cost-${{ matrix.suite }}-${{ github.sha }}
+          path: target/${{ matrix.suite }}/*.json
+          retention-days: 14
+          if-no-files-found: error
       - if: matrix.suite == 'promotion'
         run: bin/test-promotion
       - if: matrix.suite == 'kubernetes'
@@ -310,3 +319,16 @@ jobs:
           cmp gateways.digest adbc.digest
           cmp gateways.digest kyuubi.digest
           cmp gateways.digest routed.digest
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: cost-matched-${{ github.sha }}
+          path: target/matched
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: cost-distributed-${{ github.sha }}
+          path: target/distributed
+      - name: Enforce matched latency and resource budgets before rollout
+        run: bin/qualify-cost

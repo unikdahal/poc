@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Matched ordinary/optimized/retained Iceberg cohorts on pinned release binaries."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import statistics
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--postgres", required=True, action="store_true")
+parser.add_argument("--distributed", action="store_true")
+args = parser.parse_args()
+lab = runpy.run_path(str(Path(__file__).resolve().with_name("integration-test")))
+root, target, work = lab["ROOT"], lab["TARGET"], lab["WORK"]
+port, start = lab["port"], lab["start"]
+mode = "distributed" if args.distributed else "matched"
+out = target / mode
+out.mkdir(exist_ok=True)
+java = [lab["JAVA"], lab["OPENS"]]
+cp = os.pathsep.join([str(target / "test-classes"), str(target / "batch-ha-0.1.0.jar"), lab["CP"]])
+
+
+def standalone():
+    # No inherited HA credentials on master, workers or executor JVMs.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("HA_") and k != "CELEBORN_RETAINED_KEY_FILE"}
+    env["SPARK_WORKER_CORES"] = "1"
+    url = f"spark://127.0.0.1:{port()}"
+    for i in range(3):
+        name = f"spark-{i}.log"
+        daemon = java + ["-Xmx384m", "-cp", lab["CP"], "org.apache.spark.deploy." +
+                         ("master.Master" if i == 0 else "worker.Worker"),
+                         "--host", "127.0.0.1", "--webui-port", str(port())]
+        if i == 0:
+            daemon += ["--port", url.split(":")[-1]]
+        else:
+            daemon += ["--port", str(port()), "--cores", "1", "--memory", "1536m",
+                       "--work-dir", str(work / f"worker-{i}"), url]
+        proc = start(name, daemon, env=env)
+        for _ in range(180):
+            log = (work / name).read_text(errors="replace")
+            if ("ALIVE" in log if i == 0 else "Successfully registered" in log):
+                break
+            if proc.poll() is not None:
+                raise RuntimeError(log[-3000:])
+            time.sleep(.5)
+        else:
+            raise RuntimeError(log[-3000:])
+    return url
+
+
+def cohort(name, phases, warmups, repeats):
+    log = work / (name + ".log")
+    proc = start(log.name, java + ["-Xmx2g", "-cp", cp, "org.apache.spark.sql.ha.MatchedBenchmark",
+                str(endpoint), str(work), master, phases, str(warmups), str(repeats), "358"])
+    rc = proc.wait(timeout=900)
+    lines = log.read_text(errors="replace").splitlines()
+    for line in lines:
+        if line.startswith(("ENGINE ", "MATCHED_PLAN ", "MATCHED PASSED")):
+            print(line, flush=True)
+    if rc or "MATCHED PASSED" not in lines:
+        print("\n".join(lines[-110:])[-16000:])
+        raise RuntimeError("Matched benchmark failed")
+    waves = [json.loads(line[5:]) for line in lines if line.startswith("WAVE ")]
+    (out / (name + ".json")).write_text(json.dumps(waves))
+    result = {}
+    for arm in phases.split(","):
+        samples = [w for w in waves if w["round"] >= 0 and w["arm"] == arm]
+        assert [w["round"] for w in samples] == list(range(repeats))
+        elapsed = sorted(ms for w in samples for ms in w["elapsed_ms"])
+        first = [ms for w in samples for ms in w["first_ms"]]
+        assert len(elapsed) == repeats * (4 if args.distributed else 1) and min(elapsed + first) > 0
+        metrics = dict(samples=len(elapsed), median_ms=statistics.median(elapsed),
+                       mean_ms=statistics.mean(elapsed), first_ms=statistics.median(first),
+                       qps=len(elapsed) * 1000 / sum(w["wall_ms"] for w in samples))
+        for q in (95, 99, 99.9, 100):
+            metrics[f"p{q}_ms"] = elapsed[math.ceil(len(elapsed) * q / 100) - 1]
+        for field in ("driver_cpu_ms", "executor_cpu_ms", "transactions", "threads", "maps"):
+            metrics[field] = sum(w[field] for w in samples) / len(elapsed)
+        metrics["cpu_ms"] = metrics["driver_cpu_ms"] + metrics["executor_cpu_ms"]
+        for field in ("driver_rss_kib", "executor_rss_kib"):
+            metrics[field] = max(w[field] for w in samples)
+        print("METRICS", name, arm, json.dumps(metrics), flush=True)
+        result[arm] = metrics
+    return result
+
+
+try:
+    endpoint = lab["services"]()
+    master = standalone() if args.distributed else "local[2]"
+    os.environ.update(HA_TEST_OPENS=lab["OPENS"], HA_TEST_CLASSES=str(target / "test-classes"))
+    common = cohort("shared", "ordinary,optimized,retained", 8 if args.distributed else 20,
+                    30 if args.distributed else 120)
+    # RSS comparisons need different fresh JVMs with identical input and query counts.
+    private = {arm: cohort(arm, arm, 6, 12 if args.distributed else 30)[arm]
+               for arm in ("optimized", "retained")}
+    (out / "summary.json").write_text(json.dumps({"mode": mode, "shared": common,
+        "isolated": private, "sha": os.environ.get("GITHUB_SHA")}, indent=2))
+finally:
+    for child in reversed(lab["CHILDREN"]):
+        if child.poll() is None:
+            lab["stop_group"](child)
+    shutil.rmtree(work)

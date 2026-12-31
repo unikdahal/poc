@@ -152,6 +152,13 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
   @volatile private var createdApplication: Option[String] = None
   private[ha] def applicationId: String = createdApplication.getOrElse(status.application)
 
+  // A successful INSERT of a registered SQL operation proves that no earlier
+  // step could have pinned this operation's inputs. Never infer this merely
+  // from a term number, a lookup, a duplicate admission or an ambiguous reply.
+  private val freshOperation = new java.util.concurrent.atomic.AtomicReference[Owner]()
+  private[ha] def takeFreshOperation(owner: Owner): Boolean =
+    freshOperation.compareAndSet(owner, null)
+
   def admit(request: String, leaseMs: Long, maxAttempts: Int): Option[Owner] =
     admission(request, leaseMs, maxAttempts, None)
 
@@ -181,6 +188,7 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
     if (inserted) {
       createdApplication = Some(app)
+      if (registration.nonEmpty) freshOperation.set(first)
       Some(first)
     } else transaction { db =>
       // Use a fresh snapshot to see the winner after a conflicting insert.
@@ -529,9 +537,12 @@ final class RunStore(url: String, val id: String, properties: Properties = new P
     }
 
   /** A single two-row INSERT either pins both values or pins neither. */
-  private[ha] def recordPlan(owner: Owner, step: String, replay: String, roots: String): Unit = {
-    val identity = s"replay/$step"
-    val exchanges = s"roots/$step"
+  private[ha] def recordPlan(owner: Owner, step: String, replay: String, roots: String): Unit =
+    recordPair(owner, s"replay/$step", replay, s"roots/$step", roots)
+
+  private[ha] def recordPair(owner: Owner, identity: String, replay: String,
+      exchanges: String, roots: String): Unit = {
+    require(identity != exchanges)
     def reconcile(): Unit = owned(owner) { db =>
       insert(db, identity, replay)
       insert(db, exchanges, roots)

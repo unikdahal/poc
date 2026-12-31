@@ -45,6 +45,21 @@ object PostgresJournalIT {
       val report = Seq(50,95,99).map(p => s"p${p}_us=${times((p * times.size - 1) / 100) / 1000}")
       println(s"JOURNAL admissions=${times.size} concurrency=16 " + report.mkString(" ") +
         s" published_per_second=${times.size / elapsed}")
+      val registered = handle("fresh_pins")
+      try {
+        val first = registered.admission("registered", 60000, 2, Some(Digest("domain") -> "")).get
+        require(!registered.takeFreshOperation(first.copy(term = 2)))
+        require(registered.takeFreshOperation(first) && !registered.takeFreshOperation(first))
+        registered.recordPair(first, "iceberg/a", "pin", "iceberg-inputs/result", "set")
+        registered.recordPair(first, "iceberg/a", "pin", "iceberg-inputs/result", "set")
+        require(Try(registered.recordPair(first, "iceberg/b", "pin", "iceberg-inputs/result", "changed")).isFailure)
+        require(registered.read("iceberg/b").isEmpty)
+        registered.retry(first)
+        val next = registered.admission("registered", 60000, 2, Some(Digest("domain") -> "")).get
+        require(!registered.takeFreshOperation(next))
+        require(Try(registered.recordPair(first, "iceberg/c", "pin", "new", "set")).failed.get.isInstanceOf[Fenced])
+        registered.publish(next, "done", "ok", last = true)
+      } finally registered.close()
       val db = handle("shared")
       val attempts = (1 to 16).map(_ => workers.submit(new Callable[Option[Owner]] {
         def call(): Option[Owner] = db.admit("same", 60000, 3)

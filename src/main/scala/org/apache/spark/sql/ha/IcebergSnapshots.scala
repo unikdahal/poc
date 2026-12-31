@@ -75,10 +75,12 @@ object IcebergSnapshots {
     // Seal the set before execution so loss of a table record cannot turn a retry
     // into a fresh admission. Keep table pins run-wide across named steps.
     val queryKey = s"iceberg-inputs/$step"
+    val fresh = !options.contains("icebergTagRetentionSeconds") && store.takeFreshOperation(owner)
     lazy val admitted = store.read(queryKey).isDefined
     val pins = mutable.ArrayBuffer.empty[IcebergPin]
     val bound = resolve(plan, spark, options) { (name, table) =>
-      val pin = verifySnapshot(name, table, store, owner, admitted)
+      val pin = if (fresh) describe(name, table, None)
+        else verifySnapshot(name, table, store, owner, admitted)
       options.get("icebergTagRetentionSeconds").foreach { value =>
         protect(table, pin, store.status.application, value.toLong)
       }
@@ -86,7 +88,16 @@ object IcebergSnapshots {
       println(s"HA ICEBERG step=$step table=$name uuid=${pin.uuid} snapshot=${pin.snapshotId}")
       pin.snapshotId
     }
-    if (pins.nonEmpty) store.record(owner, queryKey, Codec.digest(pins.sortBy(_.name).toVector))
+    if (pins.nonEmpty) {
+      val identity = Codec.digest(pins.sortBy(_.name).toVector)
+      if (fresh && pins.size == 1) {
+        val pin = pins.head
+        store.recordPair(owner, "iceberg/" + Digest(pin.name), Codec.encode(pin), queryKey, identity)
+      } else {
+        if (fresh) pins.foreach(p => store.record(owner, "iceberg/" + Digest(p.name), Codec.encode(p)))
+        store.record(owner, queryKey, identity)
+      }
+    }
     bound
   }
 
@@ -133,6 +144,12 @@ object IcebergSnapshots {
     val key = "iceberg/" + Digest(name)
     val previous = store.read(key).map(Codec.decode(_, classOf[IcebergPin]))
     require(!admitted || previous.isDefined, s"Missing Iceberg pin for $name")
+    val pin = describe(name, table, previous)
+    store.record(owner, key, Codec.encode(pin))
+    pin
+  }
+
+  private def describe(name: String, table: Table, previous: Option[IcebergPin]): IcebergPin = {
     val uuid = Option(table.uuid()).getOrElse(
       throw new IllegalArgumentException(s"Missing Iceberg table UUID for $name")).toString
     require(previous.forall(p => p.name == name && p.uuid == uuid),
@@ -150,7 +167,6 @@ object IcebergSnapshots {
     val pin = IcebergPin(name, uuid, snapshot.snapshotId(), schema.schemaId(),
       Digest(SchemaParser.toJson(schema)), Digest(snapshot.manifestListLocation()))
     require(previous.forall(_ == pin), s"Iceberg snapshot metadata changed for $name")
-    store.record(owner, key, Codec.encode(pin))
     pin
   }
 

@@ -37,6 +37,7 @@ jobs:
           key: release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('bin/build-forks') }}
           # Reuse the exact original control stack, including optimized Comet.
           restore-keys: |
+            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-b29ea31b289e4825d9b68f344bedb710c9a89b535754a61140908cb9d430d3a8
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-e9e2ffd317410f4fb58103e47b177737c2a7ae35f46efe70049bcf4468934481
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-c978dc7f3810929e2a45de2d3d8f012f9c02f11e688adfeb4c705e8892124ecc
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-21ce10e96f6be4ee56e48a7f2ff035ee65c5270f18cf2a4c2bcde9bc89f69909

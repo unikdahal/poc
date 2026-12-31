@@ -7,6 +7,30 @@ import org.junit.Assert._
 import org.junit.Test
 
 class RegistrationTest {
+  @Test def nativeWorkOverlapsSetupAndCannotEscapeItsFailure(): Unit = {
+    val begun = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val value = new Object
+    val result = RangePipeline.prepare[Object, Object] {
+      begun.countDown()
+      assertTrue(release.await(10, TimeUnit.SECONDS))
+      value
+    } { ready =>
+      assertTrue(begun.await(10, TimeUnit.SECONDS))
+      release.countDown()
+      assertSame(value, ready())
+      ready()
+    }
+    assertSame(value, result)
+    val denied = new IllegalStateException("denied")
+    assertSame(denied, assertThrows(classOf[IllegalStateException], () =>
+      RangePipeline.prepare[Int, Unit](throw denied)(ready => { ready(); () })))
+    val producer = new IllegalArgumentException("producer")
+    assertSame(producer, assertThrows(classOf[IllegalArgumentException], () =>
+      RangePipeline.prepare[Int, Unit](throw denied)(_ => throw producer)))
+    assertSame(denied, producer.getSuppressed.head)
+  }
+
   @Test def earlyRegistrationIsBoundedAndDrainedEvenWithoutAJob(): Unit = {
     val entered = new CountDownLatch(4)
     val release = new CountDownLatch(1)
@@ -19,6 +43,8 @@ class RegistrationTest {
     try {
       assertTrue(entered.await(10, TimeUnit.SECONDS))
       assertTrue(RangePipeline.prefetch(fail("Saturated prefetch ran")).isEmpty)
+      val caller = Thread.currentThread()
+      RangePipeline.prepare[Thread, Unit](Thread.currentThread())(ready => assertSame(caller, ready()))
       val ready = new AtomicBoolean()
       RangePipeline.registered(overlap = true)(ready.set(true))(())
       assertTrue(ready.get())

@@ -118,7 +118,8 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     if (strict && owner.term == 1) {
       // Pin the semantic contract, roots and fixed layout under a single
       // owner fence. Start the service RPC only after that commit returns.
-      val conf = SparkSession.active.sparkContext.getConf
+      val sc = SparkSession.active.sparkContext
+      val conf = sc.getConf
       val eager = !policy.adaptive && conf.getBoolean("spark.ha.overlapRegistration", true) &&
         conf.getBoolean("spark.ha.earlyRegistration", true)
       val candidate = initial match {
@@ -137,8 +138,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
             val pending = RangePipeline.prefetch {
               val remote = shuffle.writer()
               RecoveryMetrics.timed("register") {
-                remote.client.getPartitionLocation(id, layout.maps, 1)
-                ()
+                remote.registerSingle(id, layout.maps, sc.isLocal)
               }
             }
             early = Some(Reservation(key, layout, id, pending))

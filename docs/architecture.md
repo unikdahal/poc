@@ -290,7 +290,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/6f9fd3db884a8dc679c20f9ccd6e31673e84e463/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/e6ec875e2317bd672e209d3efa7c078379c4217e/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram
@@ -557,3 +557,12 @@ The PostgreSQL outage drill stops the private test primary during a running term
 [comet-part]: https://github.com/unikdahal/datafusion-comet/blob/c0ed423ffd07b9965703b1af94740c71b31dab10/spark/src/main/scala/org/apache/spark/sql/comet/CometExecRDD.scala#L98-L106
 [comet-shuffle-part]: https://github.com/unikdahal/datafusion-comet/blob/c0ed423ffd07b9965703b1af94740c71b31dab10/spark/src/main/scala/org/apache/spark/sql/comet/execution/shuffle/CometNativeShuffleInputRDD.scala#L100-L109
 [comet-manager]: https://github.com/unikdahal/datafusion-comet/blob/c0ed423ffd07b9965703b1af94740c71b31dab10/spark/src/main/scala/org/apache/spark/sql/comet/execution/shuffle/CometCelebornShuffleManager.scala#L609-L635
+
+
+### First native push
+
+A single-destination native exchange can begin SASL negotiation while Comet scans its first input. The local driver uses the existing early registration call. A remote executor starting a new client uses one of four prefetch slots and binds the explicit Spark task context. When the slots are busy the requesting task runs setup synchronously. The first frame and mapper completion both wait for successful registration. The task drains the setup future on failure and cancellation before its completion listeners can retire the client.
+
+Only the primary push address from the registered partition may be warmed. The attempt creates no batch or mapper acknowledgement and does not select a winner. An I/O failure opening the speculative connection leaves retry and revival to the regular push. The client checks the current location and channel liveness again on that push. Set `spark.ha.overlapPushHandshake=false` on the Spark application to revert to demand connection setup.
+
+Protobuf initialization runs once per Celeborn classloader. An outbound client has no RPC inbox, so it needs no queue metrics cleanup thread. A single-destination reservation or commit submits its asynchronous RPC directly. Requests to multiple workers retain parallel submission and the same completion and retry checks.

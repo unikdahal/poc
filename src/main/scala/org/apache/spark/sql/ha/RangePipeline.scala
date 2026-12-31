@@ -132,6 +132,21 @@ private[ha] object RangePipeline {
     }
   }
 
+  /** A native writer may start scanning while its first executor-side client
+    * authenticates. Awaiting the future publishes the binding to the calling
+    * thread. Even a map failing before its first push joins the handshake
+    * before Spark can run its task completion listeners.
+    */
+  private[ha] def prepare[A, B](create: => A)(run: (() => A) => B): B = {
+    val result = new java.util.concurrent.atomic.AtomicReference[A]()
+    prefetch(result.set(create)) match {
+      case Some(call) => call.during(run(() => { call.close(); result.get() }))
+      case None =>
+        val binding = create
+        run(() => binding)
+    }
+  }
+
   private[ha] def registered[A](overlap: Boolean)(register: => Unit)(produce: => A): A = {
     if (overlap) start(register).during(produce)
     else {

@@ -22,23 +22,43 @@ private[ha] object NativeFrames {
 
   def write(writer: RecoveryWriter, planId: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
       reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
-    val pusher = new Pusher(remote, id, first, maps, reducers, ctx)
-    try {
-      writer.write(ctx, input, planId, pusher)
-      pusher.receipt
-    } finally pusher.abort()
+    def run(ready: () => Endpoint.TaskBinding): Receipt = {
+      val pusher = new Pusher(remote, id, first, maps, reducers, ctx, ready)
+      try {
+        writer.write(ctx, input, planId, pusher)
+        pusher.receipt
+      } finally pusher.abort()
+    }
+    if (reducers == 1 && Endpoint.cold(remote)) {
+      RangePipeline.prepare[Endpoint.TaskBinding, Receipt] {
+        val binding = remote.task(ctx)
+        binding.client.asInstanceOf[org.apache.celeborn.client.ShuffleClientImpl]
+          .warmRetainedPush(id, maps)
+        binding
+      }(run)
+    } else {
+      val binding = remote.task(ctx)
+      run(() => binding)
+    }
   }
 
   /** Comet invokes this callback from native worker threads. Never consult Spark's
     * task thread-local state here. A complete block is signed, encrypted and handed
     * to the client before releasing the borrowed native frame. */
   private final class Pusher(remote: Endpoint, id: Int, first: Int, maps: Int,
-      reducers: Int, ctx: TaskContext) extends CelebornMapOutputPusher {
-    // Initialize on the Spark thread. Attached Comet workers have no TaskContext.
+      reducers: Int, ctx: TaskContext, ready: () => Endpoint.TaskBinding)
+      extends CelebornMapOutputPusher {
     private val loader = Thread.currentThread().getContextClassLoader
-    private val binding = remote.task(ctx)
-    private val client = binding.client
-    private val crypto = binding.cipher(remote.app, id)
+    // Only the Spark thread or the registration pool creates a client.
+    // Native callbacks may join that work but cannot create a second client.
+    private var acquired = false
+    private lazy val binding = {
+      val current = ready()
+      acquired = true
+      current
+    }
+    private def client = binding.client
+    private lazy val crypto = binding.cipher(remote.app, id)
     private val map = ctx.partitionId() - first
     private val attempt = Math.toIntExact(ctx.taskAttemptId())
     private val totals = Array.fill(reducers)(Proof())
@@ -99,7 +119,7 @@ private[ha] object NativeFrames {
       sizes
     }
     override def abort(): Unit = synchronized {
-      if (closed.compareAndSet(false, true)) client.cleanup(id, map, attempt)
+      if (closed.compareAndSet(false, true) && acquired) client.cleanup(id, map, attempt)
     }
     def receipt: Receipt = synchronized {
       require(committed)

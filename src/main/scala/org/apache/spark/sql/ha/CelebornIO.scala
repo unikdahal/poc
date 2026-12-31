@@ -24,6 +24,13 @@ case class Endpoint(app: String, host: String, port: Int, tenant: String, user: 
   override def toString: String = s"Endpoint($app,$host,$port)"
   def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get()).client
   def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx).client
+  private[ha] def registerSingle(id: Int, maps: Int, local: Boolean): Unit = {
+    val destination = client
+    if (local && wrapped.nonEmpty && SparkEnv.get.conf.getBoolean("spark.ha.overlapPushHandshake", true))
+      destination.asInstanceOf[ShuffleClientImpl].warmRetainedPush(id, maps)
+    else destination.getPartitionLocation(id, maps, 1)
+    ()
+  }
   private[ha] def task(ctx: TaskContext): Endpoint.TaskBinding = {
     require(ctx != null, "Missing shuffle task")
     Endpoint.acquire(this, ctx)
@@ -56,6 +63,9 @@ object Endpoint {
   private val IdleNanos = TimeUnit.SECONDS.toNanos(3)
   private val IdleLimit = 8
 
+  private[ha] def cold(ep: Endpoint): Boolean = ep.wrapped.nonEmpty &&
+    !clients.containsKey(ep.app) && SparkEnv.get.executorId != "driver" &&
+    SparkEnv.get.conf.getBoolean("spark.ha.overlapPushHandshake", true)
   private[ha] def activeClients: Int = clients.size()
   private[ha] def idleClients: Int = idle.synchronized(idle.size())
   private def forget(entry: Entry): Unit = idle.synchronized {

@@ -3,7 +3,7 @@ package org.apache.spark.sql.ha
 import java.util.ArrayList
 import java.util.concurrent.TimeUnit
 
-import org.apache.celeborn.client.ShuffleClientImpl
+import org.apache.celeborn.client.{RetainedTaskClient, ShuffleClientImpl}
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PartitionLocation
 import org.apache.spark.SparkConf
@@ -45,16 +45,25 @@ object RetainedLeaseIT {
           require(!locations.isEmpty)
           if (run == active) {
             require(endpoint.schedulerWinners)
-            client.getPartitionLocation(2, 2, 1)
-            def push(attempt: Int, data: Array[Byte]): Unit = try {
-              require(client.pushData(2, 0, attempt, 0, data, 0, data.length, 2, 1) > 0)
-              client.drainRetainedAttempt(2, 0, attempt)
-            } finally client.cleanup(2, 0, attempt)
-            // The worker accepted both writes. Spark discarded the first
-            // task's result and accepted the retry and an empty second map.
-            push(5, Array.fill[Byte](4096)(77))
-            push(6, payload)
-            client.drainRetainedAttempt(2, 1, 7)
+            val route = endpoint.singleRoute(2, 2)
+            val routed = new RetainedTaskClient(endpoint.app, Batch.clientSettings(conf),
+              UserIdentifier(endpoint.tenant, endpoint.user), key.unwrap(endpoint.app, endpoint.wrapped),
+              endpoint.host, endpoint.port)
+            try {
+              route.install(endpoint, 2, 2, routed)
+              def push(attempt: Int, data: Array[Byte]): Unit = try {
+                require(routed.pushData(2, 0, attempt, 0, data, 0, data.length, 2, 1) > 0)
+                routed.drainRetainedAttempt(2, 0, attempt)
+              } finally routed.cleanup(2, 0, attempt)
+              // Both writes arrive, then Spark discards the first attempt.
+              push(5, Array.fill[Byte](4096)(77))
+              require(!routed.managerOpened, "Unexpected executor control connection")
+              // A missing route still resolves the authenticated manager.
+              routed.cleanupShuffle(2)
+              push(6, payload)
+              require(routed.managerOpened, "Missing authenticated fallback")
+              routed.drainRetainedAttempt(2, 1, 7)
+            } finally routed.shutdown()
             def reject(ids: Array[Int]): Unit = try {
               manager.elect(endpoint, 2, ids)
               throw new AssertionError("Invalid mapper election accepted")

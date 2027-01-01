@@ -21,7 +21,13 @@ private[ha] object NativeFrames {
   private val Overhead = 16 + 4 + 32
 
   def write(writer: RecoveryWriter, planId: Int, remote: Endpoint, id: Int, first: Int, maps: Int,
-      reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]]): Receipt = {
+      reducers: Int, ctx: TaskContext, input: Iterator[Product2[Int, ColumnarBatch]],
+      route: Option[TaskRoute]): Receipt = {
+    def acquire(): Endpoint.TaskBinding = {
+      val binding = remote.task(ctx)
+      route.foreach(_.install(remote, id, maps, binding.client))
+      binding
+    }
     def run(ready: () => Endpoint.TaskBinding): Receipt = {
       val pusher = new Pusher(remote, id, first, maps, reducers, ctx, ready)
       try {
@@ -31,13 +37,13 @@ private[ha] object NativeFrames {
     }
     if (reducers == 1 && Endpoint.cold(remote)) {
       RangePipeline.prepare[Endpoint.TaskBinding, Receipt] {
-        val binding = remote.task(ctx)
+        val binding = acquire()
         binding.client.asInstanceOf[org.apache.celeborn.client.ShuffleClientImpl]
           .warmRetainedPush(id, maps)
         binding
       }(run)
     } else {
-      val binding = remote.task(ctx)
+      val binding = acquire()
       run(() => binding)
     }
   }

@@ -9,7 +9,7 @@ import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
-import org.apache.celeborn.client.{ShuffleClient, ShuffleClientImpl}
+import org.apache.celeborn.client.{RetainedTaskClient, ShuffleClient, ShuffleClientImpl}
 import org.apache.celeborn.client.read.MetricsCallback
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PbPartitionLocation
@@ -19,8 +19,24 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 
+private[ha] case class TaskRoute(producer: String, shuffle: Int, maps: Int, primary: Array[Byte]) {
+  def install(ep: Endpoint, id: Int, count: Int, destination: ShuffleClient): Unit = {
+    require(ep.schedulerWinners && producer == ep.app && shuffle == id && maps == count,
+      "Task registration does not belong to this range")
+    val location = PbSerDeUtils.fromPbPartitionLocation(PbPartitionLocation.parseFrom(primary))
+    destination.asInstanceOf[RetainedTaskClient].seedSingle(producer, id, location)
+  }
+}
+
 case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef,
-    wrapped: String = "", schedulerWinners: Boolean = false) {
+    wrapped: String = "", schedulerWinners: Boolean = false, taskRoutes: Boolean = false) {
+  require(!taskRoutes || schedulerWinners)
+  private[ha] def singleRoute(id: Int, maps: Int): TaskRoute = {
+    require(schedulerWinners)
+    val locations = client.getPartitionLocation(id, maps, 1)
+    require(locations.size == 1 && locations.containsKey(0), "Missing registered primary")
+    TaskRoute(app, id, maps, PbSerDeUtils.toPbPartitionLocation(locations.get(0)).toByteArray)
+  }
   require(!schedulerWinners || wrapped.nonEmpty, "Scheduler election requires a retained credential")
   private[ha] def finish(client: ShuffleClient, shuffle: Int, map: Int, attempt: Int,
       maps: Int, reducers: Int, empty: Boolean): Unit = {
@@ -149,12 +165,15 @@ object Endpoint {
         val user = UserIdentifier(ep.tenant, ep.user)
         val client = if (conf.authEnabledOnClient) {
           val password = ep.key.unwrap(ep.app, ep.wrapped)
-          val dedicated = new ShuffleClientImpl(ep.app, conf, user, password)
-          try {
-            dedicated.setupLifecycleManagerRef(ep.host, ep.port)
-            dedicated
-          } catch {
-            case t: Throwable => RunStore.preserve(t)(dedicated.shutdown()); throw t
+          if (ep.taskRoutes) new RetainedTaskClient(ep.app, conf, user, password, ep.host, ep.port)
+          else {
+            val dedicated = new ShuffleClientImpl(ep.app, conf, user, password)
+            try {
+              dedicated.setupLifecycleManagerRef(ep.host, ep.port)
+              dedicated
+            } catch {
+              case t: Throwable => RunStore.preserve(t)(dedicated.shutdown()); throw t
+            }
           }
         } else {
           val master = env.conf.get("spark.master")

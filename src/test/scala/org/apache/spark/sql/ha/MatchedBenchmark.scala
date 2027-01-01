@@ -118,6 +118,7 @@ object MatchedBenchmark {
         val early = RecoveryMetrics.earlyRegistrations.sum()
         val produced = RecoveryMetrics.producedMaps.sum()
         val elected = RecoveryMetrics.electedMaps.sum()
+        val routes = RecoveryMetrics.taskRoutes.sum()
         val reused = RecoveryMetrics.restoredMaps.sum()
         val before = threads.getTotalStartedThreadCount
         val driverCpu = cpu(driver)
@@ -155,6 +156,8 @@ object MatchedBenchmark {
         val maps = RecoveryMetrics.producedMaps.sum() - produced
         require(RecoveryMetrics.restoredMaps.sum() == reused)
         require(RecoveryMetrics.electedMaps.sum() - elected == maps, "Missing scheduler election")
+        require(RecoveryMetrics.taskRoutes.sum() - routes == (if (retained && distributed) width else 0),
+          "Unexpected task route count")
         work.zipWithIndex.foreach { case ((_, _, pages, plan), tenant) =>
           val tree = plan.treeString.split("== Initial Plan ==")(0)
           if (seen.putIfAbsent(arm, true) == null) println(s"MATCHED_PLAN $arm " + tree.replace('\n', ' ').take(1800))

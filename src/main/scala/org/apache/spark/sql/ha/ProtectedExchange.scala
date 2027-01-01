@@ -309,10 +309,18 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 // Comet caches prepared scan data by Spark shuffle ID in each
                 // executor JVM. Journal IDs restart at one for every operation.
                 val planId = input.context.newShuffleId()
+                // A single registered primary is small enough to include in the
+                // task binary. Never capture a table of destinations per task.
+                val route = if (remote.taskRoutes && !input.context.isLocal &&
+                    reducers == 1 && prepared.flatMap(_.registration).isDefined) {
+                  val registered = RecoveryMetrics.timed("route_wait")(remote.singleRoute(id, count))
+                  RecoveryMetrics.taskRoutes.increment()
+                  Some(registered)
+                } else None
                 input.context.runJob(input,
                   (ctx: TaskContext, blocks: Iterator[Product2[Int, ColumnarBatch]]) =>
                     NativeFrames.write(writer, planId, remote, id, first,
-                      count, reducers, ctx, blocks),
+                      count, reducers, ctx, blocks, route),
                   first until (first + count), receipts.accept _)
               } else {
                 rdd.context.runJob(rdd.asInstanceOf[RDD[InternalRow]],

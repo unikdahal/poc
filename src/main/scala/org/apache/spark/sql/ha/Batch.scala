@@ -43,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/f07ea978d725ff30a0d6caa38b2cff4617bde775",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/f58c35c504b693f13c0825b9ad2c7fcaa9a10d19",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -280,8 +280,9 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
       val lm = RecoveryMetrics.timed("manager_init")(new LifecycleManager(app, settings))
       try {
         val user = lm.getUserIdentifier
+        val elect = secure && conf.getBoolean("spark.ha.schedulerWinners.enabled", true)
         val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped,
-          secure && conf.getBoolean("spark.ha.schedulerWinners.enabled", true))
+          elect, elect && conf.getBoolean("spark.ha.taskRoutes.enabled", true))
         if (secure) {
           Endpoint.install(current._2, lm.newRetainedDriverClient())
           try RecoveryMetrics.timed("initial_ack")(lm.acquireRetention()) catch {

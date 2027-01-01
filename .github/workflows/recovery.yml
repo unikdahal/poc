@@ -152,6 +152,7 @@ jobs:
             -Dscalastyle.skip=true -Dspotless.check.skip=true \
             -DwildcardSuites=org.apache.celeborn.service.deploy.worker.storage.TierWriterSuite,org.apache.celeborn.common.write.PushDrainSuite,org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.OutboxSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
             -Dtest=ClientLoopsSuiteJ,TransportClientFactoryInterruptSuiteJ,DefaultMetaSystemSuiteJ#testRetainedExpiryComparesObservedHeartbeat,ChunkStreamManagerSuiteJ,FlushNotifierSuiteJ,DiskReducePartitionDataWriterSuiteJ#closeWaitsForAdmittedWriteWithoutHoldingItsMonitor,TierWriterSuite,PushDrainSuite,RetainedApplicationSuite,RpcCompletionSuite,OutboxSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+          grep -q 'retained task routing leaves control cold' client/target/surefire-reports/TestSuite.txt
           grep -q 'split commits drain on last completion' client/target/surefire-reports/TestSuite.txt
           grep -q 'retained winner election is complete' client/target/surefire-reports/TestSuite.txt
           grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt

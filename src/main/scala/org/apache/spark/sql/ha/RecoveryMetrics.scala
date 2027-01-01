@@ -8,7 +8,7 @@ private[ha] object RecoveryMetrics {
   // Process totals. Nested measurements overlap and must not be added.
   private val timings = Vector("planning", "startup", "manager", "register", "producer", "commit",
     "seal", "collect", "teardown", "physical", "publish", "fingerprint", "terminal_fingerprint",
-    "manifest", "admission", "materialize", "manager_init", "initial_ack", "reader_open").map(_ -> new LongAdder).toMap
+    "manifest", "admission", "materialize", "manager_init", "initial_ack", "route_wait", "reader_open").map(_ -> new LongAdder).toMap
   def timed[A](phase: String)(body: => A): A = {
     val clock = timings(phase)
     val start = System.nanoTime()
@@ -23,6 +23,7 @@ private[ha] object RecoveryMetrics {
   val fenced = new LongAdder
   val earlyRegistrations = new LongAdder
   val electedMaps = new LongAdder
+  val taskRoutes = new LongAdder
   val retainedLogicalBytes = new LongAdder
   val retainedReadFailures = new LongAdder
   val restoredMaps = new LongAdder
@@ -56,6 +57,7 @@ private[ha] object RecoveryMetrics {
        |spark_ha_journal_seconds_total ${journalNanos.sum() / 1e9}
        |spark_ha_jdbc_failures_total ${jdbcFailures.sum()}
        |spark_ha_fenced_total ${fenced.sum()}
+       |spark_ha_task_routes_total ${taskRoutes.sum()}
        |spark_ha_scheduler_elected_maps_total ${electedMaps.sum()}
        |spark_ha_early_registrations_total ${earlyRegistrations.sum()}
        |spark_ha_retained_logical_bytes_total ${retainedLogicalBytes.sum()}

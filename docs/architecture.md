@@ -291,7 +291,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/f07ea978d725ff30a0d6caa38b2cff4617bde775/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/f58c35c504b693f13c0825b9ad2c7fcaa9a10d19/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram
@@ -581,3 +581,9 @@ The worker marks a partition closing before draining pending writes. A push rese
 After the last accepted write completes, the worker locks the current storage tier, submits the final flush and waits for the last flush completion. The wait uses a monotonic deadline, rechecks the pending count after every wakeup and preserves the first I/O error. A timeout, interrupt, failed flush or failed file close prevents the worker from reporting commit success. The same worker code serves ordinary and retained shuffles. Spark still verifies accepted attempts against the committed file groups before publishing a seal.
 
 When a worker requests a hard split, a background commit can already own some of the files. The final reduce-stage commit excludes those files from its own requests. It therefore joins all outstanding batches before using their locations. Each batch records an exception before releasing its count, even when a later batch succeeds. The last completion wakes the finalizer. A failed batch, interruption or expiry of `celeborn.client.push.stageEnd.timeout` marks the stage lost and completes pending file-group requests with data loss. A late response cannot turn that stage into a successful seal. This deadline bounds the drain after the final worker RPCs, which have their own timeouts.
+
+### Distributed registration for a single destination
+
+For a pre-registered, single-destination native range with scheduler election, the driver can ship the registered primary and its peer information inside Spark's task binary. The executor checks the producer, shuffle ID and mapper count before installing the route. A live route always wins over a copied route, including after a revive. Only an existing authenticated operation can enable this path. The task carries no extra credential. Worker channels still authenticate with the attempt's SASL password, and encryption and winner checks remain mandatory.
+
+The executor creates a private manager RPC environment on its first control operation. A missing location, a split, or a revive still uses the authenticated manager. A complete retained read uses the locations from the journal seal. The registration wait before Spark task submission is visible as `spark_ha_route_wait_seconds_total`, and `spark_ha_task_routes_total` counts submitted routes. The deployment can set `spark.ha.taskRoutes.enabled=false` to restore eager executor control handshakes. The local Spark path has no remote control connection to avoid.

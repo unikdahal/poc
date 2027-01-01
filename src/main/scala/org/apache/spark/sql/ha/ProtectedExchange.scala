@@ -119,7 +119,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
       // Pin the semantic contract, roots and fixed layout under a single
       // owner fence. Start the service RPC only after that commit returns.
       val sc = SparkSession.active.sparkContext
-      val conf = sc.getConf
+      val conf = sc.conf
       val eager = !policy.adaptive && conf.getBoolean("spark.ha.overlapRegistration", true) &&
         conf.getBoolean("spark.ha.earlyRegistration", true)
       val candidate = initial match {
@@ -289,7 +289,7 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
     }
     val format = if (native) "comet-ipc" else "spark-row"
     val sc = SparkSession.active.sparkContext
-    val overlap = sc.getConf.getBoolean("spark.ha.overlapRegistration", true)
+    val overlap = sc.conf.getBoolean("spark.ha.overlapRegistration", true)
     val finished = pipeline.run(spec.starts, SparkSession.active) { first =>
       val saved = hits.get(first) match {
         case Some(hit) =>

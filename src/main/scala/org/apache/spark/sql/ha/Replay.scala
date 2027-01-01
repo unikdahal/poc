@@ -56,12 +56,14 @@ private[ha] object Replay {
     "spark_partition_id", "monotonically_increasing_id", "uuid", "rand", "randn",
     "first", "last", "any_value", "collect_list", "collect_set", "min_by", "max_by")
 
+  private val relativeDate =
+    """(?i)['"]\s*(?:now|today|tomorrow|yesterday)(?:\s+[^'"]*)?\s*['"]""".r
+
   def checkText(query: String): Unit = {
     // Spark substitutes variables before parsing and resolves special typed
     // datetime literals during parsing, before a logical-plan check can see them.
     require(!query.contains("${"), "SQL variable substitution is not replayable")
-    require(!"""(?i)['"]\s*(?:now|today|tomorrow|yesterday)(?:\s+[^'"]*)?\s*['"]""".r
-      .findFirstIn(query).isDefined, "Use a fixed date or timestamp")
+    require(relativeDate.findFirstIn(query).isEmpty, "Use a fixed date or timestamp")
   }
 
   def checkParsed(plan: LogicalPlan, spark: SparkSession, inputs: Set[String]): Unit = {
@@ -194,7 +196,9 @@ private[ha] object Replay {
     val conf = spark.sessionState.conf
     require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles,
       "Replay cannot skip missing or corrupt input files")
-    val engine = spark.sparkContext.getConf.getAll.filter(p => semanticSetting(p._1)).sorted
+    // getAll already snapshots the entries. Re-read them on every attempt
+    // without cloning all SparkConf settings into another mutable map first.
+    val engine = spark.sparkContext.conf.getAll.filter(p => semanticSetting(p._1)).sorted
     val sql = conf.getAllConfs.iterator.filter(p => semanticSetting(p._1)).toVector.sorted
     Codec.digest((spark.version, org.apache.iceberg.IcebergBuild.fullVersion(), engine, sql,
       conf.sessionLocalTimeZone, conf.ansiEnabled, conf.caseSensitiveAnalysis,

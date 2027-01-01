@@ -225,7 +225,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
         val lease = new LeaseMonitor(leaseMs, started)
         val loss = new AtomicReference[Throwable]()
         var timer: java.util.concurrent.ScheduledFuture[_] = null
-        val shuffle = new DriverShuffle(db.applicationId, owner.term, conf, key)
+        val shuffle = new DriverShuffle(db.applicationId, owner.term, conf, key, Some(client))
         try {
           sc.setJobGroup(group, "Recoverable SQL", interruptOnCancel = true)
           timer = EngineAdmission.renewals.scheduleWithFixedDelay(new Runnable {

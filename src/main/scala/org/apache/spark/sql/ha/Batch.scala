@@ -231,8 +231,11 @@ private[ha] object DriverShuffle {
 
 /** Each authenticated attempt owns a separate Celeborn writer. The master's
   * heartbeat renews earlier terms of this same run, even on an all-hit retry. */
-private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef) {
-  private val settings = Batch.shuffleSettings(conf)
+private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkConf, key: KeyRef,
+    template: Option[org.apache.celeborn.common.CelebornConf] = None) {
+  // SqlOperations already validated its engine configuration at construction.
+  // Never share the mutable client configuration or its manager between terms.
+  private val settings = template.fold(Batch.shuffleSettings(conf))(_.clone)
   private val secure = settings.authEnabledOnClient
   val app = if (secure) RetainedApplication.name(run, term) else run
   private var manager: Option[(LifecycleManager, Endpoint)] = None

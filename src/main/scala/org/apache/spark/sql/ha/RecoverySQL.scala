@@ -64,9 +64,9 @@ object RecoverySQL {
     val (data, replay) = RecoveryMetrics.timed("planning") {
       Replay.checkText(query)
       val semantics = Replay.settings(spark)
-      val parser = spark.sessionState.sqlParser
-      parser.parsePlan(query)
-      val parsed = CTESubstitution(parser.parseQuery(query))
+      // The single-query entry point consumes the complete statement. Do not
+      // parse it first as a command and throw that entire syntax tree away.
+      val parsed = CTESubstitution(spark.sessionState.sqlParser.parseQuery(query))
       prepareInputs(parsed)
       Replay.checkParsed(parsed, spark, inputs)
       val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)

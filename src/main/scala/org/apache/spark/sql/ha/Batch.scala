@@ -43,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/7b5da7fabb5f4c3f663c569154637655fb08c4b7",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/f9b009edf7e7e0bb574cbbf4817eb512c885d90c",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -156,6 +156,10 @@ private[ha] object Batch {
     // authenticated endpoint, manager state and SASL credential.
     val reuse = "celeborn.client.retained.reuseListener.enabled"
     if (!ce.contains(reuse)) ce.set(reuse, "true")
+    // Only authenticated outbound-only environments qualify. The worker
+    // pool never owns channels, operation credentials or pending RPCs.
+    val rpc = "celeborn.client.retained.shareRpcWorkers.enabled"
+    if (!ce.contains(rpc)) ce.set(rpc, "true")
     val interval = "celeborn.client.push.limit.inFlight.sleepInterval"
     if (!ce.contains(interval)) ce.set(interval, "1ms")
     // Each retained query has a private manager, service RPC environment and

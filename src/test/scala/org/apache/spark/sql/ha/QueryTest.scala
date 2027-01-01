@@ -23,6 +23,10 @@ class QueryTest {
     val key = "spark.celeborn.client.push.limit.inFlight.sleepInterval"
     val settings = new org.apache.spark.SparkConf(false).setMaster("local[2]")
     assertEquals(1L, Batch.clientSettings(settings).clientPushLimitInFlightSleepDeltaMs)
+    val shareRpc = "celeborn.client.retained.shareRpcWorkers.enabled"
+    assertTrue(Batch.clientSettings(settings).getBoolean(shareRpc, false))
+    assertFalse(Batch.clientSettings(settings.clone().set("spark." + shareRpc, "false"))
+      .getBoolean(shareRpc, true))
     val dispatcher = "spark.celeborn.rpc.dispatcher.threads"
     val threads = Batch.clientSettings(settings).rpcDispatcherNumThreads(64)
     assertTrue(threads >= 3 && threads <= 8)

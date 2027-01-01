@@ -39,10 +39,10 @@ jobs:
           # at most ten keys, including the primary key. Verify the bundle,
           # control revision and optimized Comet below before reuse.
           restore-keys: |
+            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-d657b70fee850e9a52bb9f17786b2eca00c305599006018c7c972245ac8faca9
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-50b5653868408cf1e38b722b0c1ae6a4f9641ceb576bf9755585d954032a3567
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-b29ea31b289e4825d9b68f344bedb710c9a89b535754a61140908cb9d430d3a8
             release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-e9e2ffd317410f4fb58103e47b177737c2a7ae35f46efe70049bcf4468934481
-            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-c978dc7f3810929e2a45de2d3d8f012f9c02f11e688adfeb4c705e8892124ecc
           path: fork-bundle
       - name: Build optimized native and JVM libraries from pinned sources
         if: steps.cache.outputs.cache-hit != 'true'
@@ -131,8 +131,8 @@ jobs:
           git checkout --detach "$sha"
           "$GITHUB_WORKSPACE/bin/ci-maven" -pl client,master,worker -am -Pspark-3.5 \
             -Dscalastyle.skip=true -Dspotless.check.skip=true \
-            -DwildcardSuites=org.apache.celeborn.service.deploy.worker.storage.TierWriterSuite,org.apache.celeborn.common.write.PushDrainSuite,org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
-            -Dtest=ClientLoopsSuiteJ,TransportClientFactoryInterruptSuiteJ,DefaultMetaSystemSuiteJ#testRetainedExpiryComparesObservedHeartbeat,ChunkStreamManagerSuiteJ,FlushNotifierSuiteJ,DiskReducePartitionDataWriterSuiteJ#closeWaitsForAdmittedWriteWithoutHoldingItsMonitor,TierWriterSuite,PushDrainSuite,RetainedApplicationSuite,RpcCompletionSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+            -DwildcardSuites=org.apache.celeborn.service.deploy.worker.storage.TierWriterSuite,org.apache.celeborn.common.write.PushDrainSuite,org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.OutboxSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
+            -Dtest=ClientLoopsSuiteJ,TransportClientFactoryInterruptSuiteJ,DefaultMetaSystemSuiteJ#testRetainedExpiryComparesObservedHeartbeat,ChunkStreamManagerSuiteJ,FlushNotifierSuiteJ,DiskReducePartitionDataWriterSuiteJ#closeWaitsForAdmittedWriteWithoutHoldingItsMonitor,TierWriterSuite,PushDrainSuite,RetainedApplicationSuite,RpcCompletionSuite,OutboxSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
           grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt
           grep -q 'testRetainedExpiryComparesObservedHeartbeat' master/target/surefire-reports/TEST-*DefaultMetaSystemSuiteJ.xml
           grep -q 'onlyFinalFlushReleasesCommit' worker/target/surefire-reports/TEST-*FlushNotifierSuiteJ.xml
@@ -142,6 +142,8 @@ jobs:
           grep -q concurrentOwnersAndIdleExpiry common/target/surefire-reports/TEST-*ClientLoopsSuiteJ.xml
           grep 'PushDrainSuite' common/target/surefire-reports/TestSuite.txt
           grep 'RetainedApplicationSuite' common/target/surefire-reports/TestSuite.txt
+          grep -q 'retained outbound workers isolate' common/target/surefire-reports/TestSuite.txt
+          grep -q 'an expired queued call' common/target/surefire-reports/TestSuite.txt
           grep 'NettyRpcEnvSuite' common/target/surefire-reports/TestSuite.txt
   validate:
     needs: forks

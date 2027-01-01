@@ -290,7 +290,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/7b5da7fabb5f4c3f663c569154637655fb08c4b7/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/f9b009edf7e7e0bb574cbbf4817eb512c885d90c/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram
@@ -566,6 +566,12 @@ A single-destination native exchange can begin SASL negotiation while Comet scan
 Only the primary push address from the registered partition may be warmed. The attempt creates no batch or mapper acknowledgement and does not select a winner. An I/O failure opening the speculative connection leaves retry and revival to the regular push. The client checks the current location and channel liveness again on that push. Set `spark.ha.overlapPushHandshake=false` on the Spark application to revert to demand connection setup.
 
 Protobuf initialization runs once per Celeborn classloader. An outbound client has no RPC inbox, so it needs no queue metrics cleanup thread. A single-destination reservation or commit submits its asynchronous RPC directly. Requests to multiple workers retain parallel submission and the same completion and retry checks.
+
+### Outbound RPC capacity
+
+Retained client environments with no listening socket share a JVM pool of up to 64 blocking connection workers, 128 queued connects and two separate deadline threads. Each connection still performs SASL. Channels, promises and routing belong to one environment. Shutdown fails that environment’s pending asks and removes its timers. A saturated queue fails the affected outbox immediately. The next request can open a new one. An RPC that expires in the connection queue is skipped when the channel opens. A timeout after dispatch still has an ambiguous outcome.
+
+The shared threads start without inherited tenant thread-local state. They use the Celeborn class loader. An explicit nondefault connect thread count or a JVM without this thread constructor uses private executors. Set `spark.celeborn.client.retained.shareRpcWorkers.enabled=false` on the driver and executors to restore private execution pools. The fork leaves sharing off outside the HA client settings.
 
 ### Worker commit and drain
 

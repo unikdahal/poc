@@ -291,7 +291,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/dc33996bdd7176e8d37e88ca40425ba1346fff2b/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/f07ea978d725ff30a0d6caa38b2cff4617bde775/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram
@@ -579,3 +579,5 @@ The shared threads start without inherited tenant thread-local state. They use t
 The worker marks a partition closing before draining pending writes. A push reserves its write before the final closed check. A late push drops the reservation and follows Celeborn's split handling. A previously admitted push must be able to enter the writer, so the closer waits outside the monitor used by writes and eviction. Only one closer can perform this sequence for a partition.
 
 After the last accepted write completes, the worker locks the current storage tier, submits the final flush and waits for the last flush completion. The wait uses a monotonic deadline, rechecks the pending count after every wakeup and preserves the first I/O error. A timeout, interrupt, failed flush or failed file close prevents the worker from reporting commit success. The same worker code serves ordinary and retained shuffles. Spark still verifies accepted attempts against the committed file groups before publishing a seal.
+
+When a worker requests a hard split, a background commit can already own some of the files. The final reduce-stage commit excludes those files from its own requests. It therefore joins all outstanding batches before using their locations. Each batch records an exception before releasing its count, even when a later batch succeeds. The last completion wakes the finalizer. A failed batch, interruption or expiry of `celeborn.client.push.stageEnd.timeout` marks the stage lost and completes pending file-group requests with data loss. A late response cannot turn that stage into a successful seal. This deadline bounds the drain after the final worker RPCs, which have their own timeouts.

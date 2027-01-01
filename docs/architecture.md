@@ -290,7 +290,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/e6ec875e2317bd672e209d3efa7c078379c4217e/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/7b5da7fabb5f4c3f663c569154637655fb08c4b7/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram
@@ -566,3 +566,9 @@ A single-destination native exchange can begin SASL negotiation while Comet scan
 Only the primary push address from the registered partition may be warmed. The attempt creates no batch or mapper acknowledgement and does not select a winner. An I/O failure opening the speculative connection leaves retry and revival to the regular push. The client checks the current location and channel liveness again on that push. Set `spark.ha.overlapPushHandshake=false` on the Spark application to revert to demand connection setup.
 
 Protobuf initialization runs once per Celeborn classloader. An outbound client has no RPC inbox, so it needs no queue metrics cleanup thread. A single-destination reservation or commit submits its asynchronous RPC directly. Requests to multiple workers retain parallel submission and the same completion and retry checks.
+
+### Worker commit and drain
+
+The worker marks a partition closing before draining pending writes. A push reserves its write before the final closed check. A late push drops the reservation and follows Celeborn's split handling. A previously admitted push must be able to enter the writer, so the closer waits outside the monitor used by writes and eviction. Only one closer can perform this sequence for a partition.
+
+After the last accepted write completes, the worker locks the current storage tier, submits the final flush and waits for the last flush completion. The wait uses a monotonic deadline, rechecks the pending count after every wakeup and preserves the first I/O error. A timeout, interrupt, failed flush or failed file close prevents the worker from reporting commit success. The same worker code serves ordinary and retained shuffles. Spark still verifies accepted attempts against the committed file groups before publishing a seal.

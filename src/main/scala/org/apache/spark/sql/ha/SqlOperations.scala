@@ -157,9 +157,7 @@ final class SqlOperations(parent: SparkSession, store: String => RunStore, key: 
       session.conf.set("spark.sql.ha.ordinary.adaptiveFanout.enabled", value.toBoolean))
     session.withActive {
       sc.setJobGroup(id.run + "-ordinary", "Interactive planning", interruptOnCancel = true)
-      Replay.checkText(sql)
-      val plan = org.apache.spark.sql.catalyst.analysis.CTESubstitution(
-        session.sessionState.sqlParser.parseQuery(sql))
+      val plan = Replay.parseRead(session, sql)
       authorizedInputs(plan).foreach { case (name, path) =>
         session.read.parquet(path).createOrReplaceTempView(name)
       }

@@ -112,13 +112,20 @@ class OperationsTest {
       // Reject trailing statements and commands even when their first
       // statement is a valid read. Exercise both real session parser paths.
       Seq("SELECT 1; SELECT 2", "SET spark.sql.shuffle.partitions=17",
-          "SELECT 1; DROP TABLE other").foreach { text =>
+          "SELECT 1; DROP TABLE other", "SELECT 1; /* hidden */ SELECT 3",
+          "SELECT 1; -- comment\nSELECT 4").foreach { text =>
         Seq(StreamMode.Ordinary, StreamMode.ShuffleOnly).foreach { mode =>
           val request = a.copy(handle = UUID.randomUUID())
           assertThrows(classOf[org.apache.spark.sql.catalyst.parser.ParseException], () =>
             ops.stream(request, text, mode)(_ => fail("Command delivered rows")))
         }
       }
+      Seq(StreamMode.Ordinary, StreamMode.ShuffleOnly).foreach { mode =>
+        val valid = "SELECT 'a;b' AS text /* ; */ ; -- trailing comment"
+        assertEquals(1L, ops.stream(a.copy(handle = UUID.randomUUID()), valid, mode)(_ => ()).rows)
+      }
+      assertThrows(classOf[org.apache.spark.sql.catalyst.parser.ParseException], () =>
+        routed.interactive(a, "SELECT 1; SELECT 2"))
       assertTrue(routed.interactive(a, "SELECT id FROM range(100)").isDefined)
       assertTrue(routed.interactive(a, "SELECT id FROM range(2000000)").isEmpty)
       assertTrue(routed.interactive(a, "SELECT count(*) FROM range(100)").isEmpty)

@@ -5,7 +5,6 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.CTESubstitution
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.SQLExecution
 
@@ -62,11 +61,8 @@ object RecoverySQL {
     // parsing the SQL. Optional first attempts stay lazy for cheap reads.
     if (required || owner.term > 1) shuffle.prepare()
     val (data, replay) = RecoveryMetrics.timed("planning") {
-      Replay.checkText(query)
       val semantics = Replay.settings(spark)
-      // The single-query entry point consumes the complete statement. Do not
-      // parse it first as a command and throw that entire syntax tree away.
-      val parsed = CTESubstitution(spark.sessionState.sqlParser.parseQuery(query))
+      val parsed = Replay.parseRead(spark, query)
       prepareInputs(parsed)
       Replay.checkParsed(parsed, spark, inputs)
       val bound = IcebergSnapshots.bind(parsed, spark, db, owner, step, options)

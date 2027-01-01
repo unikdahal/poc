@@ -8,7 +8,7 @@ import scala.collection.mutable
 import org.apache.iceberg.spark.source.SparkTable
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, PlanWithUnresolvedIdentifier, RelationTimeTravel, TableFunctionRegistry, UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, FunctionRegistry, PlanWithUnresolvedIdentifier, RelationTimeTravel, TableFunctionRegistry, UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, ExprId, Expression, Literal, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, Range, UnresolvedWith}
@@ -64,6 +64,17 @@ private[ha] object Replay {
     // datetime literals during parsing, before a logical-plan check can see them.
     require(!query.contains("${"), "SQL variable substitution is not replayable")
     require(relativeDate.findFirstIn(query).isEmpty, "Use a fixed date or timestamp")
+  }
+
+  /** Spark 3.5.8 parseQuery accepts a query prefix. singleStatement (parsePlan)
+    * enforces end-of-input but also accepts commands. Require both entry points
+    * before resolving inputs, applying CTE substitution or creating a Dataset.
+    */
+  def parseRead(spark: SparkSession, sql: String): LogicalPlan = {
+    checkText(sql)
+    val parser = spark.sessionState.sqlParser
+    parser.parsePlan(sql)
+    CTESubstitution(parser.parseQuery(sql))
   }
 
   def checkParsed(plan: LogicalPlan, spark: SparkSession, inputs: Set[String]): Unit = {

@@ -31,18 +31,27 @@ jobs:
           restore-keys: |
             celeborn-maven-${{ runner.arch }}-
             setup-java-Linux-x64-maven-ad7b08367a9d8b9a6e578ca2b7a5677012e2bf8095923a8b9bf78ba46f74825c
+      - name: Identify reusable optimized control inputs
+        id: control
+        run: |
+          # Only the candidate Celeborn pin can differ. The Comet pin, reference
+          # revision, compiler flags and all build commands remain part of this key.
+          test "$(grep -Ec '^celeborn=[0-9a-f]{40}$' bin/build-forks)" = 1
+          digest=$(sed -E 's/^(celeborn=)[0-9a-f]{40}$/\1/' bin/build-forks | sha256sum | cut -d' ' -f1)
+          platform="release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}"
+          echo "prefix=$platform-control-$digest-" >> "$GITHUB_OUTPUT"
+          # Bootstrap only from the verified release at 841e3cb with the
+          # identical normalized script. hashFiles hashes the binary file digest.
+          if [[ $digest == a4ebd0f24fe07b269d561e1ef9a0bfbf5b1584d9a24c5ab7c95a15e9ef7c87ce ]]; then
+            echo "previous=$platform-1c76e4141b7c8f8e611a3e09a193d45aefb0b553dfdb3827f81e8bf457f0870c" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         id: cache
         with:
-          key: release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('bin/build-forks') }}
-          # Keep the four recent verified controls. Cache restore supports
-          # at most ten keys, including the primary key. Verify the bundle,
-          # control revision and optimized Comet below before reuse.
+          key: ${{ steps.control.outputs.prefix }}${{ hashFiles('bin/build-forks') }}
           restore-keys: |
-            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-d657b70fee850e9a52bb9f17786b2eca00c305599006018c7c972245ac8faca9
-            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-50b5653868408cf1e38b722b0c1ae6a4f9641ceb576bf9755585d954032a3567
-            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-b29ea31b289e4825d9b68f344bedb710c9a89b535754a61140908cb9d430d3a8
-            release-ubuntu24-${{ runner.arch }}-jdk17.0.21-2-rust${{ env.RUSTUP_TOOLCHAIN }}-e9e2ffd317410f4fb58103e47b177737c2a7ae35f46efe70049bcf4468934481
+            ${{ steps.control.outputs.prefix }}
+            ${{ steps.control.outputs.previous }}
           path: fork-bundle
       - name: Build optimized native and JVM libraries from pinned sources
         if: steps.cache.outputs.cache-hit != 'true'
@@ -86,7 +95,17 @@ jobs:
           cd fork-bundle
           find dist forks -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
           (cd reference && find dist client.jar -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
-      - run: cd fork-bundle && sha256sum --quiet -c SHA256SUMS
+      - name: Verify candidate and independent reference even on exact cache hits
+        run: |
+          candidate=$(sed -n 's/^celeborn=//p' bin/build-forks)
+          (cd fork-bundle && sha256sum --quiet -c SHA256SUMS)
+          (cd fork-bundle/reference && sha256sum --quiet -c SHA256SUMS)
+          test "$(cat fork-bundle/dist/REVISION)" = "$candidate"
+          test "$(cat fork-bundle/reference/dist/REVISION)" = 3a696bb4af49fc6d3adfdc750969e839e05e6e03
+          test -s fork-bundle/forks/celeborn-client-spark-3-shaded_2.12/0.7.0-zero-copy-${candidate:0:8}/*.jar
+          test -s fork-bundle/reference/client.jar
+          unzip -Z1 fork-bundle/forks/comet-spark-spark3.5_2.12/1.2.0-zero-copy-c0ed423f/*.jar |
+            grep -E '^org/apache/comet/linux/(amd64|x86_64|aarch64)/libcomet.so$'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: forks-${{ github.sha }}

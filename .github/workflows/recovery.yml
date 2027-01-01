@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     # Only one writer on a cold cache. Do not cancel an in-progress release build.
-    concurrency: forks-${{ github.ref }}
+    concurrency: forks-control-${{ github.ref }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -152,6 +152,7 @@ jobs:
             -Dscalastyle.skip=true -Dspotless.check.skip=true \
             -DwildcardSuites=org.apache.celeborn.service.deploy.worker.storage.TierWriterSuite,org.apache.celeborn.common.write.PushDrainSuite,org.apache.celeborn.common.protocol.RetainedApplicationSuite,org.apache.celeborn.client.RpcCompletionSuite,org.apache.celeborn.common.rpc.netty.OutboxSuite,org.apache.celeborn.common.rpc.netty.NettyRpcEnvSuite \
             -Dtest=ClientLoopsSuiteJ,TransportClientFactoryInterruptSuiteJ,DefaultMetaSystemSuiteJ#testRetainedExpiryComparesObservedHeartbeat,ChunkStreamManagerSuiteJ,FlushNotifierSuiteJ,DiskReducePartitionDataWriterSuiteJ#closeWaitsForAdmittedWriteWithoutHoldingItsMonitor,TierWriterSuite,PushDrainSuite,RetainedApplicationSuite,RpcCompletionSuite,OutboxSuite,NettyRpcEnvSuite -Dsurefire.failIfNoSpecifiedTests=false test
+          grep -q 'retained winner election is complete' client/target/surefire-reports/TestSuite.txt
           grep 'RpcCompletionSuite' client/target/surefire-reports/TestSuite.txt
           grep -q 'testRetainedExpiryComparesObservedHeartbeat' master/target/surefire-reports/TEST-*DefaultMetaSystemSuiteJ.xml
           grep -q 'onlyFinalFlushReleasesCommit' worker/target/surefire-reports/TEST-*FlushNotifierSuiteJ.xml

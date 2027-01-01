@@ -20,7 +20,19 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, UnsafeProjection, U
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition}
 
 case class Endpoint(app: String, host: String, port: Int, tenant: String, user: String, key: KeyRef,
-    wrapped: String = "") {
+    wrapped: String = "", schedulerWinners: Boolean = false) {
+  require(!schedulerWinners || wrapped.nonEmpty, "Scheduler election requires a retained credential")
+  private[ha] def finish(client: ShuffleClient, shuffle: Int, map: Int, attempt: Int,
+      maps: Int, reducers: Int, empty: Boolean): Unit = {
+    if (schedulerWinners) {
+      // Empty attempts need no worker channel. The driver always joins
+      // registration before the election, even for a fully empty stage.
+      client.asInstanceOf[ShuffleClientImpl].drainRetainedAttempt(shuffle, map, attempt)
+    } else {
+      if (empty) client.getPartitionLocation(shuffle, maps, reducers)
+      client.mapperEnd(shuffle, map, attempt, maps, reducers)
+    }
+  }
   override def toString: String = s"Endpoint($app,$host,$port)"
   def client: ShuffleClient = Endpoint.acquire(this, TaskContext.get()).client
   def taskClient(ctx: TaskContext): ShuffleClient = Endpoint.acquire(this, ctx).client
@@ -355,10 +367,7 @@ object CelebornIO {
       }
       while (!buffers.isEmpty) flush(buffers.keySet().iterator().next())
       authorize(context)
-      // A nonempty push waits for registration. Empty maps must explicitly
-      // cross the same barrier before MapperEnd, including on other executors.
-      if (sequence == 0) client.getPartitionLocation(shuffle, maps, reducers)
-      client.mapperEnd(shuffle, map, attempt, maps, reducers)
+      endpoint.finish(client, shuffle, map, attempt, maps, reducers, sequence == 0)
       Receipt(map, attempt, totals)
     } finally client.cleanup(shuffle, map, attempt)
   }

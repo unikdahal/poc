@@ -187,6 +187,7 @@ def retained_lease(master):
                     "org.apache.spark.sql.ha.RetainedLeaseIT", str(master)])
     output = "".join(lines(process, "lease.log", timeout=120))
     assert process.returncode == 0 and "HA STALE_HEARTBEAT_REJECTED" in output
+    assert "HA SCHEDULER_WINNERS_PASSED" in output
     producer, idle = re.search(r"HA RENEWED producer=(\w+) idle=(\w+)", output).groups()
     def expired(app):
         return f"Cleaned up expired shuffle {app}-1" in (WORK / "worker.log").read_text()

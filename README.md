@@ -51,7 +51,7 @@ Use Linux, JDK 17, Maven 3, Git, Bash, Rust with Cargo, a C/C++ toolchain, proto
 | Component | Fork branch | Pinned revision |
 | --- | --- | --- |
 | DataFusion Comet 1.2.0 | [release-1.2.0-celeborn-zero-copy](https://github.com/unikdahal/datafusion-comet/tree/release-1.2.0-celeborn-zero-copy) | [c0ed423f](https://github.com/unikdahal/datafusion-comet/commit/c0ed423ffd07b9965703b1af94740c71b31dab10) |
-| Celeborn 0.7.0 client, master and worker | [feat/retained-shuffle-0.7.0-zero-copy](https://github.com/unikdahal/celeborn/tree/feat/retained-shuffle-0.7.0-zero-copy) | [f9b009ed](https://github.com/unikdahal/celeborn/commit/f9b009edf7e7e0bb574cbbf4817eb512c885d90c) |
+| Celeborn 0.7.0 client, master and worker | [feat/retained-shuffle-0.7.0-zero-copy](https://github.com/unikdahal/celeborn/tree/feat/retained-shuffle-0.7.0-zero-copy) | [dc33996b](https://github.com/unikdahal/celeborn/commit/dc33996bdd7176e8d37e88ca40425ba1346fff2b) |
 
 ```bash
 export JAVA_HOME=/path/to/jdk-17

@@ -264,9 +264,10 @@ sequenceDiagram
     and Computation
         D->>E: Run maps for this range
         E->>C: Push encrypted frames
-        E->>L: End authorized mapper attempts
-        E-->>D: Accepted IDs and reducer proofs
+        E->>E: Check Spark authorization and drain all pushes
+        E-->>D: Spark accepts one receipt per map
     end
+    D->>L: Elect complete vector of accepted attempts locally
     L->>C: Commit files
     C-->>L: Committed locations
     L-->>D: Winners and reducer file groups
@@ -278,7 +279,7 @@ sequenceDiagram
 
 1. The driver persists the layout before launch. It allocates an ID from a database counter. Worker-backed ranges register even when all maps are empty. Abandoned IDs are never reassigned.
 2. Comet-native producers evaluate their partition expressions in DataFusion. On the row path [CelebornIO](../src/main/scala/org/apache/spark/sql/ha/CelebornIO.scala) evaluates Spark's own hash partition expression and converts rows into `UnsafeRow`. Each push has a range-local map ID and the exact Spark task attempt ID. Overflow in the 32-bit Celeborn attempt representation fails the producer.
-3. Spark's accepted results are folded into one winner vector and one array of reducer totals. Duplicates, gaps, conflicting winners, failed-batch exclusions or a nonempty reducer without file locations fail acceptance. A lone `mapperEnd` acknowledgment is insufficient.
+3. Spark's accepted results are folded into one winner vector and one array of reducer totals. Duplicates, gaps, conflicting winners, failed-batch exclusions or a nonempty reducer without file locations fail acceptance. A lone `mapperEnd` acknowledgment is insufficient. Authenticated tasks drain all pushes before returning a receipt. A failed batch requires a new attempt. After Spark returns all receipts and registration succeeds, the driver calls the local lifecycle manager once per range. Under the mapper lock it replaces a pristine winner vector with a copy of Spark’s choices, including empty maps. It rejects a partial or second election, an existing individual vote, or a closed stage. The regular Celeborn stage commit and file-group verification still run. A lost task result can leave bytes in a worker file. The winning attempt ID filters them during reads, and the frame verifier checks it again. The driver exposes no remote bulk-election RPC. `spark.ha.schedulerWinners.enabled=false` restores per-task mapper completion and still requires exact winner equality before sealing.
 4. [RunStore.seal](../src/main/scala/org/apache/spark/sql/ha/RunStore.scala) commits the producer application, shuffle ID, range start, exact winners, reducer proofs and serialized partition locations under the owning term. No payload enters the journal or driver receipts. Data integrity is checked when reading. A seal records a committed location and proof, without promising that a future read will succeed.
 
 | Crash boundary | What a successor may do |
@@ -290,7 +291,7 @@ sequenceDiagram
 
 ### Cross-application Celeborn reads
 
-The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/f9b009edf7e7e0bb574cbbf4817eb512c885d90c/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
+The database creates a random namespace such as `ha` followed by 32 hexadecimal digits. The authenticated Celeborn application ID is `rha1_<namespace>_<term>`. Every term has a fresh SASL credential. [RetainedApplication](https://github.com/unikdahal/celeborn/blob/dc33996bdd7176e8d37e88ca40425ba1346fff2b/common/src/main/java/org/apache/celeborn/common/protocol/RetainedApplication.java) validates the namespace and bounds the term to 1–100. Ordinary registration cannot claim this prefix.
 
 ```mermaid
 sequenceDiagram

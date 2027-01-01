@@ -113,8 +113,7 @@ private[ha] object NativeFrames {
     override def finish(): Array[Long] = synchronized {
       require(!closed.get && !committed && !ctx.isInterrupted())
       CelebornIO.authorize(ctx)
-      if (sequence == 0) client.getPartitionLocation(id, maps, reducers)
-      client.mapperEnd(id, map, attempt, maps, reducers)
+      remote.finish(client, id, map, attempt, maps, reducers, sequence == 0)
       committed = true
       sizes
     }

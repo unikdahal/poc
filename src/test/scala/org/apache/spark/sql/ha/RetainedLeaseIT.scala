@@ -23,6 +23,7 @@ object RetainedLeaseIT {
     val active = "ha" + "a" * 32
     val idle = "ha" + "b" * 32
     val payload = Array.tabulate[Byte](4096)(_.toByte)
+    var elected: ArrayList[PartitionLocation] = null
     def produce(run: String): (String, ArrayList[PartitionLocation]) = {
       val manager = new DriverShuffle(run, 1, conf, key)
       try {
@@ -42,6 +43,30 @@ object RetainedLeaseIT {
           require(files.mapAttempts.sameElements(Array(0)))
           val locations = new ArrayList[PartitionLocation](files.partitionGroups.get(0))
           require(!locations.isEmpty)
+          if (run == active) {
+            require(endpoint.schedulerWinners)
+            client.getPartitionLocation(2, 2, 1)
+            def push(attempt: Int, data: Array[Byte]): Unit = try {
+              require(client.pushData(2, 0, attempt, 0, data, 0, data.length, 2, 1) > 0)
+              client.drainRetainedAttempt(2, 0, attempt)
+            } finally client.cleanup(2, 0, attempt)
+            // The worker accepted both writes. Spark discarded the first
+            // task's result and accepted the retry and an empty second map.
+            push(5, Array.fill[Byte](4096)(77))
+            push(6, payload)
+            client.drainRetainedAttempt(2, 1, 7)
+            def reject(ids: Array[Int]): Unit = try {
+              manager.elect(endpoint, 2, ids)
+              throw new AssertionError("Invalid mapper election accepted")
+            } catch { case _: IllegalArgumentException => () }
+            reject(Array(5))
+            reject(Array(5, -1))
+            manager.elect(endpoint, 2, Array(6, 7))
+            val groups = client.updateFileGroup(2, 0)
+            require(groups.mapAttempts.sameElements(Array(6, 7)))
+            reject(Array(5, 7))
+            elected = new ArrayList[PartitionLocation](groups.partitionGroups.get(0))
+          }
           endpoint.app -> locations
         } finally client.shutdown()
       } finally manager.close()
@@ -57,6 +82,10 @@ object RetainedLeaseIT {
         RunStore.use(reader.readRetainedPartition(owner, 1, 0, 0, 0L,
           new ArrayList[PartitionLocation](files), Array(0), CelebornIO.noMetrics))(_.readAllBytes())
       require(read(producer, locations).sameElements(payload))
+      val recovered = RunStore.use(reader.readRetainedPartition(producer, 2, 0, 0, 0L,
+        elected, Array(6, 7), CelebornIO.noMetrics))(_.readAllBytes())
+      require(recovered.sameElements(payload), "A discarded mapper attempt leaked into recovery")
+      println("HA SCHEDULER_WINNERS_PASSED")
       try {
         read(other, foreign)
         throw new AssertionError("Retained client accepted another run")

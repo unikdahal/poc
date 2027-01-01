@@ -43,7 +43,7 @@ private[ha] final class Batch(config: String, val id: String) {
   private val localFile = sys.env.get("HA_KEY_FILE").orElse(options.get("keyFile"))
   val key: KeyRef = KeyRef.admit(localFile.getOrElse(
     throw new IllegalArgumentException("Mount HA_KEY_FILE at the same absolute path on every node")))
-  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/f9b009edf7e7e0bb574cbbf4817eb512c885d90c",
+  val hash: String = Digest(Codec.encode(("retained-v1/3.5.8/c0ed423ffd07b9965703b1af94740c71b31dab10/dc33996bdd7176e8d37e88ca40425ba1346fff2b",
     key.fingerprint, options.toSeq.sorted, Distribution.identity)))
   val steps: Seq[String] = options("steps").split(",").map(_.trim).toVector
   val requireProtection: Set[String] = options.get("requireProtection").toSeq
@@ -280,7 +280,8 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
       val lm = RecoveryMetrics.timed("manager_init")(new LifecycleManager(app, settings))
       try {
         val user = lm.getUserIdentifier
-        val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped)
+        val current = lm -> Endpoint(app, lm.getHost, lm.getPort, user.tenantId, user.name, key, wrapped,
+          secure && conf.getBoolean("spark.ha.schedulerWinners.enabled", true))
         if (secure) {
           Endpoint.install(current._2, lm.newRetainedDriverClient())
           try RecoveryMetrics.timed("initial_ack")(lm.acquireRetention()) catch {
@@ -294,6 +295,13 @@ private[ha] final class DriverShuffle(val run: String, term: Long, conf: SparkCo
         case t: Throwable => RunStore.preserve(t)(lm.stop()); throw t
       }
     }._2
+  }
+
+  def elect(remote: Endpoint, id: Int, accepted: Array[Int]): Unit = synchronized {
+    val (lm, endpoint) = manager.getOrElse(throw new IllegalStateException("No active shuffle owner"))
+    require(!closed && endpoint == remote && endpoint.schedulerWinners, "Wrong election owner")
+    lm.completeRetainedStage(id, accepted)
+    RecoveryMetrics.electedMaps.add(accepted.length)
   }
 
   def close(): Unit = synchronized {

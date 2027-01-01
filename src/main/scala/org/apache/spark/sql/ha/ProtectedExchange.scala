@@ -330,7 +330,12 @@ private[ha] final class Recovery(val step: String, shuffle: DriverShuffle, store
                 }
               }(produce())
             }
-            RecoveryMetrics.timed("commit")(receipts.commit(remote, id, first))
+            RecoveryMetrics.timed("commit") {
+              // Both runJob and registration have returned successfully. Never
+              // submit a partial result vector from inside the Spark listener.
+              if (remote.schedulerWinners) shuffle.elect(remote, id, receipts.attempts)
+              receipts.commit(remote, id, first)
+            }
           }
           val id = seal.shuffle
           val data = Codec.encode(seal)
